@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GPU/CPU 调试 - 语音控制红外发射系统</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=20260528l">
+    <script>
+        (function() {
+            var saved = localStorage.getItem('theme');
+            var preferDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            var theme = saved || (preferDark ? 'dark' : 'light');
+            document.documentElement.setAttribute('data-theme', theme);
+        })();
+    </script>
+    <style>
+        .gpu-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 24px;
+        }
+        .gpu-header h1 { margin: 0; }
+        .gpu-header-right { display: flex; align-items: center; gap: 16px; }
+
+        .gpu-row {
+            display: grid;
+            gap: 16px;
+            margin-bottom: 16px;
+        }
+        .gpu-row-2 { grid-template-columns: 1fr 1fr; }
+        .gpu-row-3 { grid-template-columns: repeat(3, 1fr); }
+
+        @media (max-width: 900px) {
+            .gpu-row-2, .gpu-row-3 { grid-template-columns: 1fr; }
+        }
+
+        .gpu-info-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 8px 0;
+            border-bottom: 1px solid var(--border-subtle);
+            font-size: 0.9rem;
+        }
+        .gpu-info-row:last-child { border-bottom: none; }
+        .gpu-info-label { color: var(--text-tertiary); }
+        .gpu-info-value { color: var(--text-primary); font-family: var(--font-mono); font-size: 0.85rem; }
+
+        .model-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 12px 16px;
+            background: var(--bg-base);
+            border-radius: var(--radius);
+            margin-bottom: 8px;
+        }
+        .model-row:last-child { margin-bottom: 0; }
+        .model-row-title { font-size: 0.92rem; font-weight: 600; color: var(--text-primary); }
+        .model-row-sub { font-size: 0.8rem; color: var(--text-tertiary); margin-top: 2px; }
+
+        .gpu-actions {
+            display: flex;
+            gap: 10px;
+            margin-top: 16px;
+        }
+    </style>
+</head>
+<body>
+    <div class="page-container">
+        <div class="gpu-header">
+            <h1>GPU / CPU 调试中心</h1>
+            <div class="gpu-header-right">
+                <a href="/" class="back-link">&larr; 返回主控制台</a>
+                <button class="theme-toggle" onclick="toggleThemeSub()" title="切换主题" aria-label="切换明暗主题">
+                    <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+                    <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                </button>
+            </div>
+        </div>
+
+        <div id="content">
+            <div class="loading">正在加载 GPU 信息...</div>
+        </div>
+    </div>
+
+    <div id="copy-toast" class="copy-toast">已复制到剪贴板</div>
+
+    <script>
+        let debugInfo = null;
+
+        async function loadGpuInfo() {
+            try {
+                const res = await fetch('/api/gpu_debug');
+                debugInfo = await res.json();
+                renderDebugInfo(debugInfo);
+            } catch (e) {
+                document.getElementById('content').innerHTML =
+                    '<div class="card"><h2>加载失败</h2>' +
+                    '<p>无法获取 GPU 信息: ' + escapeHtml(e.message) + '</p>' +
+                    '<div class="gpu-actions"><button class="btn btn-primary" onclick="loadGpuInfo()">重试</button></div></div>';
+            }
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function infoRow(label, value) {
+            return '<div class="gpu-info-row"><span class="gpu-info-label">' + label +
+                   '</span><span class="gpu-info-value">' + value + '</span></div>';
+        }
+
+        function badge(text, type) {
+            return '<span class="status-badge ' + type + '">' + text + '</span>';
+        }
+
+        function renderDebugInfo(info) {
+            var h = '';
+
+            // --- Row 1: GPU + System info ---
+            h += '<div class="gpu-row gpu-row-2">';
+
+            // NVIDIA GPU
+            if (info.nvidia_gpu && info.nvidia_gpu.length > 0) {
+                var gpu = info.nvidia_gpu[0];
+                var mpct = (gpu.memory_used_mb / gpu.memory_total_mb * 100).toFixed(1);
+                h += '<div class="card gpu-card"><h2>NVIDIA GPU</h2>';
+                h += infoRow('型号', escapeHtml(gpu.name));
+                h += infoRow('驱动版本', escapeHtml(gpu.driver_version));
+                h += '<div style="margin-top:12px"><div class="gpu-info-label" style="margin-bottom:6px">显存使用</div>';
+                h += '<div class="memory-bar"><div class="used" style="width:' + mpct + '%"></div>';
+                h += '<span class="text">' + gpu.memory_used_mb + ' / ' + gpu.memory_total_mb + ' MB (' + mpct + '%)</span></div></div>';
+                h += '</div>';
+            } else {
+                h += '<div class="card"><h2>GPU 状态</h2>';
+                h += '<div style="text-align:center;padding:24px 0">';
+                h += badge('未检测到 NVIDIA GPU', 'warning');
+                h += '<p style="margin-top:10px;color:var(--text-tertiary)">系统将使用 CPU 进行推理</p></div></div>';
+            }
+
+            // --- System info ---
+            h += '<div class="card"><h2>系统信息</h2>';
+            h += infoRow('操作系统', escapeHtml(info.system.platform));
+            h += infoRow('Python 版本', escapeHtml(info.system.python_version));
+            h += '</div>';
+
+            h += '</div>'; // close row 1
+
+            // --- Row 2: PyTorch + ONNX + Model bindings ---
+            h += '<div class="gpu-row gpu-row-3">';
+
+            // --- PyTorch ---
+            h += '<div class="card"><h2>PyTorch</h2>';
+            h += infoRow('状态', info.pytorch.installed ? badge('已安装', 'success') : badge('未安装', 'error'));
+            h += infoRow('版本', info.pytorch.version || 'N/A');
+            h += infoRow('CUDA 支持', info.pytorch.cuda_available ? badge('可用', 'success') : badge('不可用', 'warning'));
+            if (info.pytorch.cuda_available) {
+                h += infoRow('CUDA 版本', escapeHtml(info.pytorch.cuda_version || ''));
+                h += infoRow('设备', escapeHtml(info.pytorch.device_name || ''));
+            }
+            h += '</div>';
+
+            // --- ONNX Runtime ---
+            h += '<div class="card"><h2>ONNX Runtime</h2>';
+            var prov = info.onnxruntime.gpu_provider || 'CPU';
+            var provBadge = 'warning';
+            if (prov === 'CUDA' || prov === 'TensorRT') provBadge = 'success';
+            else if (prov === 'DirectML') provBadge = 'info';
+            h += infoRow('状态', info.onnxruntime.installed ? badge('已安装', 'success') : badge('未安装', 'error'));
+            h += infoRow('版本', info.onnxruntime.version || 'N/A');
+            h += infoRow('GPU Provider', badge(escapeHtml(prov), provBadge));
+            if (info.onnxruntime.available_providers && info.onnxruntime.available_providers.length > 0) {
+                h += '<div style="margin-top:12px"><div class="gpu-info-label" style="margin-bottom:8px">可用提供者</div>';
+                h += '<div class="provider-list">';
+                info.onnxruntime.available_providers.forEach(function(p) {
+                    var active = p.includes('CUDA') || p.includes('Tensorrt') ? ' active' : '';
+                    h += '<span class="provider-chip' + active + '">' + escapeHtml(p.replace('ExecutionProvider', '')) + '</span>';
+                });
+                h += '</div></div>';
+            }
+            h += '</div>';
+
+            // --- Model bindings ---
+            h += '<div class="card"><h2>模型设备绑定</h2>';
+            var asr = info.models.asr;
+            h += '<div class="model-row"><div><div class="model-row-title">' + escapeHtml(asr.name) + '</div>';
+            h += '<div class="model-row-sub">语音识别 (ASR)</div></div><div>';
+            h += asr.loaded
+                ? badge(asr.device === 'GPU' ? 'GPU' : 'CPU', asr.device === 'GPU' ? 'success' : 'info')
+                : badge('未加载', 'warning');
+            h += '</div></div>';
+
+            var vp = info.models.voiceprint;
+            h += '<div class="model-row"><div><div class="model-row-title">' + escapeHtml(vp.name) + '</div>';
+            h += '<div class="model-row-sub">声纹识别</div></div><div>';
+            h += vp.loaded
+                ? badge(vp.device === 'cuda' ? 'CUDA' : 'CPU', vp.device === 'cuda' ? 'success' : 'info')
+                : badge('未加载', 'warning');
+            h += '</div></div></div>';
+
+            h += '</div>'; // close row 2
+
+            // --- Recommendations (if any, below grid) ---
+            if (info.recommendations && info.recommendations.length > 0) {
+                h += '<div class="card full-width" style="margin-top:4px"><h2>优化建议</h2>';
+                info.recommendations.forEach(function(r) {
+                    h += '<div class="recommendation ' + r.type + '"><div class="content">';
+                    h += '<div class="message">' + escapeHtml(r.message) + '</div>';
+                    if (r.action) {
+                        h += '<code class="action" onclick="copyToClipboard(\'' + escapeHtml(r.action) + '\')">' + escapeHtml(r.action) + '</code>';
+                    }
+                    h += '</div></div>';
+                });
+                h += '</div>';
+            }
+
+            // --- Actions ---
+            h += '<div class="gpu-actions">';
+            h += '<button class="btn btn-primary" onclick="loadGpuInfo()">刷新状态</button>';
+            h += '<button class="btn btn-' + (autoRefreshOn ? 'primary' : 'secondary') + '" id="auto-refresh-btn" onclick="toggleAutoRefresh()">自动刷新: ' + (autoRefreshOn ? '开' : '关') + '</button>';
+            h += '<button class="btn btn-secondary" onclick="copyDebugInfo()">复制调试信息</button>';
+            h += '</div>';
+
+            document.getElementById('content').innerHTML = h;
+        }
+
+        function copyToClipboard(text) {
+            navigator.clipboard.writeText(text).then(function() { showToast(); });
+        }
+
+        function copyDebugInfo() {
+            var text = JSON.stringify(debugInfo, null, 2);
+            navigator.clipboard.writeText(text).then(function() { showToast(); });
+        }
+
+        function showToast() {
+            var toast = document.getElementById('copy-toast');
+            toast.classList.add('show');
+            setTimeout(function() { toast.classList.remove('show'); }, 2000);
+        }
+
+        loadGpuInfo();
+
+        var autoRefreshOn = false;
+        function doAutoRefresh() {
+            if (!autoRefreshOn) return;
+            loadGpuInfo().then(function() {
+                if (autoRefreshOn) setTimeout(doAutoRefresh, 1000);
+            });
+        }
+        function toggleAutoRefresh() {
+            var btn = document.getElementById('auto-refresh-btn');
+            autoRefreshOn = !autoRefreshOn;
+            if (autoRefreshOn) {
+                btn.textContent = '自动刷新: 开';
+                btn.className = 'btn btn-primary';
+                doAutoRefresh();
+            } else {
+                btn.textContent = '自动刷新: 关';
+                btn.className = 'btn btn-secondary';
+            }
+        }
+
+        function toggleThemeSub() {
+            var html = document.documentElement;
+            var current = html.getAttribute('data-theme') || 'dark';
+            var next = current === 'dark' ? 'light' : 'dark';
+            html.setAttribute('data-theme', next);
+            localStorage.setItem('theme', next);
+            updateThemeIconSub(next);
+        }
+        function updateThemeIconSub(theme) {
+            var sun = document.getElementById('theme-icon-sun');
+            var moon = document.getElementById('theme-icon-moon');
+            if (sun && moon) {
+                sun.style.display = theme === 'light' ? 'none' : 'block';
+                moon.style.display = theme === 'light' ? 'block' : 'none';
+            }
+        }
+        (function() {
+            var theme = document.documentElement.getAttribute('data-theme') || 'dark';
+            updateThemeIconSub(theme);
+        })();
+    </script>
+</body>
+</html>

@@ -1,0 +1,640 @@
+"""SQLite database storage layer.
+
+Replaces JSON file storage with SQLite for:
+- Data consistency (ACID transactions)
+- Concurrent access safety (built-in locking)
+- Query performance (indexed lookups)
+- Single file database (easy backup/transfer)
+
+Migration: automatically imports existing JSON data on first run.
+"""
+import glob
+import json
+import re
+import logging
+import os
+import sqlite3
+import threading
+import atexit
+from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
+
+DB_PATH = "data/data.db"
+
+_local = threading.local()
+# thread_id -> conn: 便于回收已消亡线程(如录音线程)遗留的连接
+_connection_registry: dict = {}
+_registry_lock = threading.Lock()
+
+
+def _get_conn() -> sqlite3.Connection:
+    """Thread-local database connection with registry tracking.
+    Dead-thread connections are reaped here so WAL handles don't leak."""
+    # 回收已消亡线程的连接（录音线程反复启停时避免句柄泄漏）
+    me = threading.get_ident()
+    with _registry_lock:
+        dead = [tid for tid in _connection_registry if tid != me and not _is_thread_alive(tid)]
+        for tid in dead:
+            conn = _connection_registry.pop(tid)
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if not hasattr(_local, 'conn') or _local.conn is None:
+        _local.conn = sqlite3.connect(DB_PATH, timeout=10)
+        _local.conn.row_factory = sqlite3.Row
+        _local.conn.execute("PRAGMA journal_mode=WAL")
+        _local.conn.execute("PRAGMA foreign_keys=ON")
+        with _registry_lock:
+            _connection_registry[me] = _local.conn
+    return _local.conn
+
+
+def _is_thread_alive(tid: int) -> bool:
+    for t in threading.enumerate():
+        if t.ident == tid:
+            return True
+    return False
+
+
+def _close_connection():
+    """Close thread-local connection."""
+    if hasattr(_local, 'conn') and _local.conn is not None:
+        try:
+            _local.conn.close()
+        except Exception as e:
+            logger.debug(f"Connection close error: {e}")
+        finally:
+            with _registry_lock:
+                _connection_registry.discard(_local.conn)
+            _local.conn = None
+
+
+def close_all_connections():
+    """Close all registered database connections."""
+    with _registry_lock:
+        connections = list(_connection_registry.values())
+    for conn in connections:
+        try:
+            conn.close()
+        except Exception as e:
+            logger.debug(f"Connection close error: {e}")
+    with _registry_lock:
+        _connection_registry.clear()
+
+
+# Register cleanup on exit
+atexit.register(close_all_connections)
+
+
+def init_db():
+    """Create tables if they don't exist."""
+    conn = _get_conn()
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            voiceprint_meta TEXT  -- JSON blob
+        );
+
+        CREATE TABLE IF NOT EXISTS prompts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            UNIQUE(username, prompt),
+            FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS ir_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            ir_code TEXT NOT NULL,
+            UNIQUE(username, prompt),
+            FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS ppt_bindings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            page_number INTEGER NOT NULL,
+            UNIQUE(username, prompt),
+            FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        -- 演示模式脚本分段 (顺序锚点 -> PPT 页码+动画步数)
+        CREATE TABLE IF NOT EXISTS presentation_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            position INTEGER NOT NULL,
+            anchor TEXT NOT NULL,
+            page INTEGER NOT NULL,
+            click INTEGER NOT NULL DEFAULT 0
+        );
+    """)
+    # 存量库迁移: ppt_bindings 增加动画步数列 (0=到页即止)
+    try:
+        conn.execute("ALTER TABLE ppt_bindings ADD COLUMN click INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # 列已存在
+    # 演示脚本段增加独立匹配阈值列 + 归属用户列
+    try:
+        conn.execute("ALTER TABLE presentation_segments ADD COLUMN threshold REAL NOT NULL DEFAULT 0.65")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE presentation_segments ADD COLUMN username TEXT NOT NULL DEFAULT ''")
+        # 存量脚本归到首个用户(单用户系统常规), 避免合并后"消失"
+        first_user = conn.execute("SELECT username FROM users ORDER BY username LIMIT 1").fetchone()
+        if first_user:
+            conn.execute("UPDATE presentation_segments SET username = ? WHERE username = ''",
+                         (first_user["username"],))
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+    # Preserve legacy PPT bindings by materializing their prompts.
+    conn.execute("""
+        INSERT OR IGNORE INTO prompts (username, prompt)
+        SELECT username, prompt FROM ppt_bindings
+    """)
+    conn.commit()
+    logger.info("Database initialized")
+
+
+# --- Migration from JSON ---
+
+def migrate_from_json():
+    """Import existing JSON data into SQLite (one-time migration)."""
+    conn = _get_conn()
+    # Check if already migrated
+    count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    if count > 0:
+        return  # Already has data
+
+    logger.info("Migrating JSON data to SQLite...")
+
+    # Import users
+    if os.path.exists('users.json'):
+        with open('users.json', 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        for username, info in data.get('users', {}).items():
+            vp_meta = info.get('voiceprints')
+            conn.execute(
+                "INSERT OR IGNORE INTO users (username, created_at, voiceprint_meta) VALUES (?, ?, ?)",
+                (username, datetime.now(timezone.utc).isoformat(),
+                 json.dumps(vp_meta, ensure_ascii=False) if vp_meta else None)
+            )
+            # Import prompts
+            for prompt in info.get('prompts', []):
+                conn.execute(
+                    "INSERT OR IGNORE INTO prompts (username, prompt) VALUES (?, ?)",
+                    (username, prompt)
+                )
+            # Import IR codes
+            for prompt, code in info.get('ir_codes', {}).items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO ir_codes (username, prompt, ir_code) VALUES (?, ?, ?)",
+                    (username, prompt, code)
+                )
+
+    # Import per-user prompt files
+    prompts_dir = 'prompts'
+    if os.path.isdir(prompts_dir):
+        for fname in os.listdir(prompts_dir):
+            if not fname.endswith('.json'):
+                continue
+            username = fname[:-5]
+            filepath = os.path.join(prompts_dir, fname)
+            with open(filepath, 'r', encoding='utf-8') as f:
+                prompts = json.load(f)
+            # Ensure user exists
+            conn.execute("INSERT OR IGNORE INTO users (username, created_at) VALUES (?, ?)",
+                         (username, datetime.now(timezone.utc).isoformat()))
+            for p in prompts:
+                conn.execute("INSERT OR IGNORE INTO prompts (username, prompt) VALUES (?, ?)",
+                             (username, p))
+
+    # Import per-user IR code files
+    ir_dir = 'ir_codes'
+    if os.path.isdir(ir_dir):
+        for fname in os.listdir(ir_dir):
+            if not fname.endswith('.json'):
+                continue
+            username = fname[:-5]
+            filepath = os.path.join(ir_dir, fname)
+            with open(filepath, 'r', encoding='utf-8') as f:
+                codes = json.load(f)
+            conn.execute("INSERT OR IGNORE INTO users (username, created_at) VALUES (?, ?)",
+                         (username, datetime.now(timezone.utc).isoformat()))
+            for prompt, code in codes.items():
+                conn.execute("INSERT OR IGNORE INTO ir_codes (username, prompt, ir_code) VALUES (?, ?, ?)",
+                             (username, prompt, code))
+
+    # Import PPT bindings
+    if os.path.exists('ppt_bindings.json'):
+        with open('ppt_bindings.json', 'r', encoding='utf-8') as f:
+            ppt_data = json.load(f)
+        for username, bindings in ppt_data.get('users', {}).items():
+            conn.execute("INSERT OR IGNORE INTO users (username, created_at) VALUES (?, ?)",
+                         (username, datetime.now(timezone.utc).isoformat()))
+            for b in bindings:
+                conn.execute(
+                    "INSERT OR IGNORE INTO ppt_bindings (username, prompt, page_number) VALUES (?, ?, ?)",
+                    (username, b['prompt'], b['page'])
+                )
+
+    conn.commit()
+    logger.info("JSON migration complete")
+
+
+# --- User operations ---
+
+def get_users() -> list[str]:
+    conn = _get_conn()
+    rows = conn.execute("SELECT username FROM users ORDER BY username").fetchall()
+    return [r['username'] for r in rows]
+
+
+def get_user_details(username: str) -> dict | None:
+    conn = _get_conn()
+    row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    if not row:
+        return None
+    prompts = [r['prompt'] for r in
+               conn.execute("SELECT prompt FROM prompts WHERE username = ?", (username,)).fetchall()]
+    ir_rows = conn.execute("SELECT prompt, ir_code FROM ir_codes WHERE username = ?", (username,)).fetchall()
+    ir_codes = {r['prompt']: r['ir_code'] for r in ir_rows}
+    vp_meta = json.loads(row['voiceprint_meta']) if row['voiceprint_meta'] else None
+    return {"prompts": prompts, "ir_codes": ir_codes, "voiceprints": vp_meta}
+
+
+def add_user(username: str) -> tuple[bool, str]:
+    conn = _get_conn()
+    try:
+        conn.execute("INSERT INTO users (username, created_at) VALUES (?, ?)",
+                     (username, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        return True, "User added"
+    except sqlite3.IntegrityError:
+        conn.rollback()  # 失败的 INSERT 已隐式开启事务，不回滚会长期持有 WAL 写锁
+        return False, "User already exists"
+
+
+def rename_user(old_username: str, new_username: str) -> tuple[bool, str]:
+    """Rename a user across all tables + voiceprint files + train sample dirs.
+
+    DB updates run in one transaction; filesystem renames happen only after
+    the transaction commits (a failed file rename is logged but non-fatal —
+    the voiceprint can be re-registered under the new name).
+    """
+    for u in (old_username, new_username):
+        if not u or '..' in u or '/' in u or '\\' in u:
+            return False, "Invalid username"
+    if old_username == new_username:
+        return True, "Username unchanged"
+    conn = _get_conn()
+    # 目标名已存在(或旧名不存在)时直接失败, 避免先动文件再回滚
+    if conn.execute("SELECT 1 FROM users WHERE username = ?", (new_username,)).fetchone():
+        return False, f"用户「{new_username}」已存在"
+    if not conn.execute("SELECT 1 FROM users WHERE username = ?", (old_username,)).fetchone():
+        return False, "User not found"
+
+    tables = ("users", "prompts", "ir_codes", "ppt_bindings", "presentation_segments")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        # 子表 FK 指向 users.username 且即时强制, 先改父行必违反约束;
+        # defer_foreign_keys 把检查推迟到 COMMIT, 届时父子行已全部指向新名
+        conn.execute("PRAGMA defer_foreign_keys = ON")
+        for t in tables:
+            conn.execute(f"UPDATE {t} SET username = ? WHERE username = ?",
+                         (new_username, old_username))
+        conn.commit()
+    except sqlite3.Error as e:
+        conn.rollback()
+        return False, f"Rename failed: {e}"
+
+    # 声纹文件: <old>__<family>.pt -> <new>__<family>.pt (双下划线前缀, 无前缀碰撞)
+    renamed_vp = 0
+    for vp_path in glob.glob(os.path.join('data/voiceprints', f'{old_username}__*.pt')):
+        new_path = os.path.join(
+            'data/voiceprints',
+            os.path.basename(vp_path).replace(
+                f'{old_username}__', f'{new_username}__', 1))
+        try:
+            os.replace(vp_path, new_path)
+            renamed_vp += 1
+        except OSError as e:
+            logger.warning(f"Voiceprint rename failed {vp_path}: {e}")
+    # 训练样本目录: <old>_YYYYMMDD_HHMMSS (严格正则, 防 "Data" 误匹配 "DataX_..." 前缀)
+    ts_pattern = re.compile(rf'^{re.escape(old_username)}_(\d{{8}}_\d{{6}})$')
+    if os.path.isdir('data/train_samples'):
+        for d in os.listdir('data/train_samples'):
+            m = ts_pattern.match(d)
+            if m:
+                try:
+                    os.rename(os.path.join('data/train_samples', d),
+                              os.path.join('data/train_samples',
+                                           f'{new_username}_{m.group(1)}'))
+                except OSError as e:
+                    logger.warning(f"Train sample dir rename failed {d}: {e}")
+    # 元数据里的 file_path 指向旧文件名, 一并修正
+    row = conn.execute("SELECT voiceprint_meta FROM users WHERE username = ?",
+                       (new_username,)).fetchone()
+    if row and row['voiceprint_meta']:
+        try:
+            meta = json.loads(row['voiceprint_meta'])
+            if isinstance(meta, dict) and old_username in str(meta.get('file_path', '')):
+                meta['file_path'] = str(meta.get('file_path', '')).replace(
+                    old_username, new_username)
+                conn.execute("UPDATE users SET voiceprint_meta = ? WHERE username = ?",
+                             (json.dumps(meta, ensure_ascii=False), new_username))
+                conn.commit()
+        except (ValueError, TypeError) as e:
+            logger.warning(f"Voiceprint meta fixup failed for {new_username}: {e}")
+    return True, f"已改名 {old_username} → {new_username}" + \
+        (f"（迁移 {renamed_vp} 份声纹文件）" if renamed_vp else "")
+
+
+def delete_user(username: str) -> tuple[bool, str]:
+    # Safety check at storage layer — defense in depth
+    if not username or '..' in username or '/' in username or '\\' in username:
+        return False, "Invalid username"
+    conn = _get_conn()
+    # Delete file first — if DB delete succeeds but file removal fails we'd
+    # otherwise leave a dangling voiceprint that re-applies on next registration.
+    # Per-model files use <username>__<family>.pt naming (see VoiceprintManager).
+    vp_removed = True
+    for pattern in (f'{username}.pt', f'{username}__*.pt'):
+        for vp_path in glob.glob(os.path.join('data/voiceprints', pattern)):
+            try:
+                os.remove(vp_path)
+            except OSError as e:
+                logger.warning(f"Failed to remove voiceprint file {vp_path}: {e}")
+                vp_removed = False
+    cursor = conn.execute("DELETE FROM users WHERE username = ?", (username,))
+    conn.commit()
+    if cursor.rowcount == 0:
+        return False, "User not found"
+    if not vp_removed:
+        return True, f"User deleted (voiceprint file removal failed: {vp_path})"
+    return True, "User deleted"
+
+
+# --- Prompt operations ---
+
+def get_prompts(username: str) -> list[str]:
+    conn = _get_conn()
+    rows = conn.execute("SELECT prompt FROM prompts WHERE username = ? ORDER BY id", (username,)).fetchall()
+    return [r['prompt'] for r in rows]
+
+
+def add_prompt(username: str, prompt: str) -> tuple[bool, str]:
+    conn = _get_conn()
+    try:
+        conn.execute("INSERT INTO prompts (username, prompt) VALUES (?, ?)", (username, prompt))
+        conn.commit()
+        return True, "Prompt added"
+    except sqlite3.IntegrityError as e:
+        conn.rollback()
+        err = str(e)
+        if 'FOREIGN KEY' in err:
+            return False, "User not found"
+        return False, "Prompt already exists"
+
+
+def delete_prompt(username: str, prompt: str) -> tuple[bool, str]:
+    conn = _get_conn()
+    # Atomic transaction — delete prompt + cascade bindings together.
+    # Python sqlite3 auto-opens a transaction on the first DELETE here
+    # (isolation_level="" legacy mode); explicit BEGIN would error with
+    # "cannot start a transaction within a transaction".
+    try:
+        cursor = conn.execute(
+            "DELETE FROM prompts WHERE username = ? AND prompt = ?",
+            (username, prompt))
+        if cursor.rowcount == 0:
+            conn.rollback()
+            return False, "Prompt not found"
+        conn.execute("DELETE FROM ir_codes WHERE username = ? AND prompt = ?",
+                     (username, prompt))
+        conn.execute("DELETE FROM ppt_bindings WHERE username = ? AND prompt = ?",
+                     (username, prompt))
+        conn.commit()
+        return True, "Prompt deleted"
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error(f"delete_prompt failed: {e}")
+        return False, "删除失败，请查看服务器日志"
+
+
+# --- IR code operations ---
+
+def get_ir_codes(username: str) -> dict:
+    conn = _get_conn()
+    rows = conn.execute("SELECT prompt, ir_code FROM ir_codes WHERE username = ?", (username,)).fetchall()
+    return {r['prompt']: r['ir_code'] for r in rows}
+
+
+def bind_ir_code(username: str, prompt: str, ir_code: str) -> tuple[bool, str]:
+    conn = _get_conn()
+    # Verify the prompt exists for this user
+    row = conn.execute("SELECT 1 FROM prompts WHERE username = ? AND prompt = ?",
+                       (username, prompt)).fetchone()
+    if not row:
+        return False, "Prompt not found for this user"
+    try:
+        conn.execute(
+            "INSERT INTO ir_codes (username, prompt, ir_code) VALUES (?, ?, ?) "
+            "ON CONFLICT(username, prompt) DO UPDATE SET ir_code = excluded.ir_code",
+            (username, prompt, ir_code)
+        )
+        conn.commit()
+        return True, "IR code bound"
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        return False, "User not found"
+
+
+# --- Settings (key-value, e.g. persisted model choices) ---
+
+def get_setting(key: str, default=None):
+    conn = _get_conn()
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row['value'] if row else default
+
+
+def set_setting(key: str, value: str):
+    conn = _get_conn()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value)
+    )
+    conn.commit()
+
+
+# --- Voiceprint operations ---
+
+def get_voiceprint_meta(username: str) -> dict | None:
+    conn = _get_conn()
+    row = conn.execute("SELECT voiceprint_meta FROM users WHERE username = ?", (username,)).fetchone()
+    if row and row['voiceprint_meta']:
+        return json.loads(row['voiceprint_meta'])
+    return None
+
+
+def update_voiceprint_meta(username: str, metadata: dict | None):
+    conn = _get_conn()
+    meta_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
+    conn.execute("UPDATE users SET voiceprint_meta = ? WHERE username = ?",
+                 (meta_json, username))
+    conn.commit()
+
+
+# --- PPT binding operations ---
+
+def get_ppt_bindings(username: str) -> list[dict]:
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT prompt, page_number, click FROM ppt_bindings WHERE username = ? ORDER BY page_number",
+        (username,)
+    ).fetchall()
+    return [{"prompt": r['prompt'], "page": r['page_number'],
+             "click": r['click'] or 0} for r in rows]
+
+
+def get_all_ppt_bindings() -> list[dict]:
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT username, prompt, page_number, click FROM ppt_bindings ORDER BY username, page_number"
+    ).fetchall()
+    return [{"username": r['username'], "prompt": r['prompt'], "page": r['page_number'],
+             "click": r['click'] or 0} for r in rows]
+
+
+def add_ppt_binding(username: str, prompt: str, page_number: int, click: int = 0) -> tuple[bool, str]:
+    conn = _get_conn()
+    if page_number < 1:
+        return False, "Page number must be >= 1"
+    if click < 0:
+        return False, "Click must be >= 0"
+    try:
+        conn.execute("INSERT OR IGNORE INTO prompts (username, prompt) VALUES (?, ?)",
+                     (username, prompt))
+        conn.execute(
+            "INSERT INTO ppt_bindings (username, prompt, page_number, click) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(username, prompt) DO UPDATE SET page_number = excluded.page_number, "
+            "click = excluded.click",
+            (username, prompt, page_number, click)
+        )
+        conn.commit()
+        return True, "PPT binding added"
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        return False, "User not found"
+
+
+def delete_ppt_binding(username: str, prompt: str) -> tuple[bool, str]:
+    conn = _get_conn()
+    cursor = conn.execute(
+        "DELETE FROM ppt_bindings WHERE username = ? AND prompt = ?",
+        (username, prompt)
+    )
+    conn.commit()
+    return cursor.rowcount > 0, "Binding deleted" if cursor.rowcount > 0 else "Not found"
+
+
+# --- Presentation mode script ---
+
+def get_presentation_segments(username: str = None) -> list[dict]:
+    """Script segments (optionally filtered by user):
+    [{position, anchor, page, click, threshold, username}]."""
+    conn = _get_conn()
+    if username:
+        rows = conn.execute(
+            "SELECT position, anchor, page, click, threshold, username "
+            "FROM presentation_segments WHERE username = ? ORDER BY position",
+            (username,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT position, anchor, page, click, threshold, username "
+            "FROM presentation_segments ORDER BY username, position").fetchall()
+    return [{"position": r["position"], "anchor": r["anchor"],
+             "page": r["page"], "click": r["click"],
+             "threshold": r["threshold"], "username": r["username"]} for r in rows]
+
+
+def save_presentation_segments(segments: list, username: str = '') -> tuple[bool, str]:
+    """Atomically rewrite one user's script (delete + insert in one txn)."""
+    conn = _get_conn()
+    try:
+        for i, seg in enumerate(segments):
+            anchor = str(seg.get("anchor", "")).strip()
+            page = int(seg.get("page", 1))
+            click = int(seg.get("click", 0))
+            threshold = float(seg.get("threshold", 0.65))
+            if not anchor:
+                return False, f"第 {i + 1} 段锚点台词为空"
+            if page < 1:
+                return False, f"第 {i + 1} 段页码无效（须 ≥1）"
+            if click < 0:
+                return False, f"第 {i + 1} 段动画步数无效（须 ≥0）"
+            if not (0.3 <= threshold <= 1.0):
+                return False, f"第 {i + 1} 段阈值须在 0.3~1.0 之间"
+        conn.execute("DELETE FROM presentation_segments WHERE username = ?", (username,))
+        for i, seg in enumerate(segments):
+            conn.execute(
+                "INSERT INTO presentation_segments (position, anchor, page, click, threshold, username) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (i, str(seg["anchor"]).strip(), int(seg["page"]),
+                 int(seg.get("click", 0)), float(seg.get("threshold", 0.65)), username))
+        conn.commit()
+        return True, f"已保存 {len(segments)} 段台词脚本"
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error(f"save_presentation_segments failed: {e}")
+        return False, "脚本保存失败，请查看服务器日志"
+
+
+# --- Binding relations (for overview page) ---
+
+def get_binding_relations() -> list[dict]:
+    conn = _get_conn()
+    rows = conn.execute("""
+        SELECT u.username, u.voiceprint_meta,
+               p.prompt, i.ir_code
+        FROM users u
+        LEFT JOIN prompts p ON u.username = p.username
+        LEFT JOIN ir_codes i ON u.username = i.username AND p.prompt = i.prompt
+        ORDER BY u.username, p.prompt
+    """).fetchall()
+
+    relations = []
+    for r in rows:
+        vp = json.loads(r['voiceprint_meta']) if r['voiceprint_meta'] else None
+        score = vp.get('quality_score', 0) if vp else 0
+        has_prompt = r['prompt'] is not None
+        has_ir = r['ir_code'] is not None
+        relations.append({
+            "username": r['username'],
+            "prompt": r['prompt'] if has_prompt else "-",
+            "ir_code": r['ir_code'] if has_ir else ("未绑定" if has_prompt else "-"),
+            "voiceprint_status": "已注册" if vp else "未注册",
+            "quality_score": score
+        })
+
+    return relations

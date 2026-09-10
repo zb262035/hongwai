@@ -48,13 +48,18 @@
 
 **匹配 `handle_text`**：
 - 全段扫描，每段用**自己的阈值**（默认 0.65）；
-- 锚点是当前文本的子串 = 满分 1.0；否则 SequenceMatcher 相似度；
+- 锚点是当前文本的子串 = 满分 1.0；否则 SequenceMatcher 相似度（整句 + 滑窗取大）；
 - **短锚点（≤4 字）只认子串**，防误触；
 - 多段同时命中取最高分；
 - **窗口约束**：目标段须在当前进度 ±window 页内；`forward_only` 时 (页,步) 必须严格大于当前进度——永不回退，防误念旧词跳回去；
 - **进度单调推进**：pointer 只走 max，重复讲旧段不回退显示；
-- 未过阈值但落在 NEAR_MISS_BAND 内 → **边际命中**上报导播台（console.html），人工点确认可 `confirm_near_miss()` 补跳；
+- 未过阈值但落在 NEAR_MISS_BAND 内 → **边际命中**上报导播台（console.html），人工点确认可 `confirm_near_miss()` 补跳；**同一段连续两次边际且分数不降 → 自动确认**（seg 带 `auto_confirmed` 标志）；
 - `voice_paused`：导播台可暂停语音跟页（人手翻页时用）。
+
+**流式先行命中 `handle_live_text`**（2pass pass-1 加速）：
+- 演示模式下，流式字幕增量文本里**锚点完整出现即跳转**（包含式判定，不做模糊分），不等断句/SenseVoice/声纹；
+- dry_run / voice_paused / 角色隔离 / 窗口 / forward_only 约束与 handle_text 一致；多角色模式下无近期识别说话人时不先行（留给 pass-2 用声纹判定）；
+- pass-2 对同段的重复匹配被 forward_only 和"同页不重跳"自然吸收；每句最多先行一次（listen 循环 `live_anchored` 标志）。
 
 **后台轮询线程**（0.5s，常驻）：
 - **漂移对齐**：实际页 ≠ 进度锚连续 DRIFT_CONFIRM_TICKS 次一致 → 判定人工翻页，自动重锚（两次确认是为了过滤"语音刚跳转、实际页还没更新"的瞬态）；
@@ -95,8 +100,8 @@ save_script() → 可人工编辑 → start() 进入正式演示模式
 
 ## 八、线程模型速查
 
-- 识别管线（executor 线程）→ `_ppt_goto` → 桥（`run_coroutine_threadsafe` 到 uvicorn 事件循环）或 COM（每次 CoInitialize/CoUninitialize）；
-- presentation poller：独立 daemon 线程，0.5s 一次；
+- 识别管线（executor 线程）→ `_ppt_goto` → 桥（`run_coroutine_threadsafe` 到 uvicorn 事件循环）或 COM（**实例按线程缓存** + 廉价探针校验，失效自动重建；省掉每次 GetActiveObject 的几十毫秒）；
+- presentation poller：独立 daemon 线程，0.5s 一次（桥每 tick 查，COM 探测每 4 tick≈2s 一次）；
 - 桥连接生命周期（attach/detach/on_status）在事件循环内，配 `threading.Lock`。
 
 ## 九、常见疑问对照

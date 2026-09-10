@@ -302,26 +302,51 @@ async function unbindPort() {
 }
 
 /* ---------- 用户 ---------- */
-async function loadUsers() {
+let lastUsersSig = '';
+
+function renderUserChips(users) {
   const box = document.getElementById('userChips');
+  if (!users.length) {
+    box.innerHTML = '<span class="empty">尚无注册用户 — 请先在<a href="/" target="_blank">主控台</a>注册</span>';
+    currentUser = null;
+    lastIRSig = '';
+    lastPptSig = '';
+    loadIR();
+    loadPptBindings();
+    return;
+  }
+  // 当前用户被主控台删除时回落到第一个, 否则保持选择不变
+  const keep = users.includes(currentUser) ? currentUser : users[0];
+  const selectionChanged = keep !== currentUser;
+  currentUser = keep;
+  box.innerHTML = '';
+  users.forEach(u => {
+    const chip = document.createElement('div');
+    chip.className = 'chip' + (u === currentUser ? ' active' : '');
+    chip.textContent = u;
+    chip.onclick = () => selectUser(u, chip);
+    box.appendChild(chip);
+  });
+  if (selectionChanged) {
+    loadIR();
+    loadPptBindings();
+  }
+}
+
+async function loadUsers() {
   try {
     const d = await api('/api/users');
     const users = d.users || [];
-    if (!users.length) {
-      box.innerHTML = '<span class="empty">尚无注册用户 — 请先在<a href="/" target="_blank">主控台</a>注册</span>';
-      return;
+    const sig = JSON.stringify(users);
+    if (sig !== lastUsersSig) {
+      lastUsersSig = sig;
+      renderUserChips(users);
     }
-    box.innerHTML = '';
-    users.forEach((u, i) => {
-      const chip = document.createElement('div');
-      chip.className = 'chip' + (i === 0 ? ' active' : '');
-      chip.textContent = u;
-      chip.onclick = () => selectUser(u, chip);
-      box.appendChild(chip);
-    });
-    selectUser(users[0], box.firstChild);
   } catch (e) {
-    box.innerHTML = `<span class="empty">加载失败: ${e.message}</span>`;
+    // 周期同步的瞬时失败保留上次渲染, 仅首次失败提示
+    if (!lastUsersSig) {
+      document.getElementById('userChips').innerHTML = `<span class="empty">加载失败: ${e.message}</span>`;
+    }
   }
 }
 
@@ -334,13 +359,19 @@ function selectUser(name, chip) {
 }
 
 /* ---------- 红外指令 ---------- */
+let lastIRSig = '';
+
 async function loadIR() {
   const grid = document.getElementById('irGrid');
-  if (!currentUser) { grid.innerHTML = '<span class="empty">请先选择用户</span>'; return; }
+  if (!currentUser) { grid.innerHTML = '<span class="empty">请先选择用户</span>'; lastIRSig = ''; return; }
   try {
     const d = await api(`/api/ir_codes/${encodeURIComponent(currentUser)}`);
     const codes = d.ir_codes || {};
     const prompts = Object.keys(codes);
+    const sig = currentUser + '|' + JSON.stringify(codes);
+    // 数据无变化不重渲染, 避免周期同步打断点击/发射中的按钮
+    if (sig === lastIRSig) return;
+    lastIRSig = sig;
     if (!prompts.length) {
       grid.innerHTML = '<span class="empty">该用户暂无绑定红外指令的提示词</span>';
       return;
@@ -358,7 +389,7 @@ async function loadIR() {
       grid.appendChild(btn);
     });
   } catch (e) {
-    grid.innerHTML = `<span class="empty">加载失败: ${e.message}</span>`;
+    if (!lastIRSig) grid.innerHTML = `<span class="empty">加载失败: ${e.message}</span>`;
   }
 }
 
@@ -392,12 +423,17 @@ async function pptJump() {
   pollPptStatus();
 }
 
+let lastPptSig = '';
+
 async function loadPptBindings() {
   const grid = document.getElementById('pptGrid');
-  if (!currentUser) { grid.innerHTML = ''; return; }
+  if (!currentUser) { grid.innerHTML = ''; lastPptSig = ''; return; }
   try {
     const d = await api(`/api/ppt_bindings/${encodeURIComponent(currentUser)}`);
     const bindings = d.bindings || [];
+    const sig = currentUser + '|' + JSON.stringify(bindings);
+    if (sig === lastPptSig) return;
+    lastPptSig = sig;
     grid.innerHTML = '';
     if (!bindings.length) return;
     bindings.forEach(b => {
@@ -627,8 +663,9 @@ function wsHost() {
 }
 
 function renderApiBaseStatus() {
-  document.getElementById('apiBaseStatus').textContent =
-    apiBase ? `当前后端: ${apiBase}` : '当前后端: 与本页面同源（默认）';
+  document.getElementById('apiBaseStatus').textContent = apiBase
+    ? `当前后端: ${apiBase}`
+    : '当前后端: 与本页面同源（默认）· 35788 与 35789 是同一服务，数据互通实时同步';
 }
 
 function applyApiBase() {
@@ -646,6 +683,9 @@ function applyApiBase() {
     delete b.dataset.lastSig;
   });
   currentUser = null;
+  lastUsersSig = '';
+  lastIRSig = '';
+  lastPptSig = '';
   connectLogWebSocket();
   loadPorts();
   loadUsers();
@@ -661,9 +701,12 @@ function resetApiBase() {
 
 let micShowAll = false;
 
+let micLoaded = false;
+
 async function refreshServerMics(forceRefresh) {
   const sel = document.getElementById('serverMicSelect');
   const statusEl = document.getElementById('serverMicStatus');
+  const prevChoice = sel.value;  // 周期刷新不打断操作者未完成的下拉选择
   try {
     const params = [];
     if (micShowAll) params.push('all=true');
@@ -677,13 +720,16 @@ async function refreshServerMics(forceRefresh) {
       sel.appendChild(opt);
     });
     if (d.current != null) sel.value = String(d.current);
+    if (prevChoice && [...sel.options].some(o => o.value === prevChoice)) sel.value = prevChoice;
     if (!sel.options.length) sel.innerHTML = '<option value="">无设备</option>';
     document.getElementById('micAllBtn').textContent = micShowAll ? '仅麦克风' : '全部';
     statusEl.textContent = d.current != null
       ? `监听设备: 已绑定 ${d.current_name || '设备 ' + d.current}`
       : '监听设备: 未绑定（使用系统默认麦克风）';
+    micLoaded = true;
   } catch (e) {
-    sel.innerHTML = '<option value="">查询失败</option>';
+    // 周期同步的瞬时失败保留上次设备列表, 状态行仍提示错误
+    if (!micLoaded) sel.innerHTML = '<option value="">查询失败</option>';
     statusEl.textContent = `监听设备查询失败: ${e.message}`;
   }
 }
@@ -726,6 +772,14 @@ async function unbindServerMic() {
   toast('已恢复系统默认录音设备', 'info');
 }
 
+/* ---------- 与主服务保持同步: 周期刷新用户/红外指令/PPT绑定/监听设备 ---------- */
+function syncAll() {
+  loadUsers();
+  loadIR();
+  loadPptBindings();
+  refreshServerMics(false);
+}
+
 /* ---------- 启动 ---------- */
 document.getElementById('apiBaseInput').value = apiBase;
 renderApiBaseStatus();
@@ -736,7 +790,9 @@ pollPptStatus();
 connectLogWebSocket();
 setInterval(fetchLogs, 1000);
 setInterval(pollPptStatus, 3000);
+setInterval(syncAll, 5000);
 setInterval(() => api('/api/com_ports_all').then(d => renderSerialStatus(d.status)).catch(() => {}), 5000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncAll(); });
 window.addEventListener('beforeunload', () => { if (logWebSocket) logWebSocket.close(); });
 </script>
 </body>

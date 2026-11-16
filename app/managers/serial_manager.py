@@ -1,6 +1,8 @@
 """Serial port management for IR transmitter."""
 import logging
 import threading
+import time
+
 import serial
 import serial.tools.list_ports
 
@@ -99,8 +101,13 @@ class SerialManager:
                 logger.info(f"[SerialManager] Sending IR data:")
                 logger.info(f"  Port: {self.current_port}")
                 logger.info(f"  Data length: {len(data)} bytes")
+                t0 = time.perf_counter()
                 bytes_written = self.serial_conn.write(data)
-                logger.info(f"[SerialManager] Sent {bytes_written} bytes successfully")
+                write_ms = (time.perf_counter() - t0) * 1000
+                # write 返回 = 字节已交给驱动; 波特率线路传输另计, 设备收满才发红外
+                wire_ms = len(data) * 10 / SERIAL_BAUD_RATE * 1000
+                logger.info(f"[SerialManager] Sent {bytes_written} bytes successfully "
+                            f"(write {write_ms:.1f}ms, 线上传输约 {wire_ms:.0f}ms @ {SERIAL_BAUD_RATE})")
                 return True, f"Sent {bytes_written} bytes via {self.current_port}"
             except ValueError as e:
                 logger.error(f"[SerialManager] Invalid hex format: {e}")

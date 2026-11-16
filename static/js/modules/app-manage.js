@@ -72,12 +72,15 @@ function hctrlCopySnippet() {
 }
 
 // --- 演示模式: 台词驱动帧级同步 ---
+let _presPollBusy = false;   // in-flight 守卫: 服务器变慢时防止轮询堆叠/旧响应乱序覆盖
 let _presPollTimer = null;
 
 // --- 演示模式台词表格（可增删行、行内编辑、上下移序） ---
-let _presRows = [];   // [{anchor,page,click}]
+let _presRows = [];       // [{anchor,page,click,threshold,username?}]
+let _presAllMode = false; // 全部视图: 合并所有讲者按页码排序, 行内可改角色, 批量保存
+let _presUsers = [];      // 已注册用户 (角色下拉选项)
 
-// 阈值 → 可容忍错字数估算: 相似度≈(字数-错字)/字数 → 错字≈字数×(1-阈值)
+// 阈值 → 容错预算: 可错字数 = 可漏字数 = floor(字数×(1-阈值)) (漏字仅≥6字锚点)
 function presUpdateTolerance(i) {
     const tolEl = document.getElementById(`pres-tol-${i}`);
     const anchor = document.getElementById(`pres-anchor-${i}`)?.value || '';
@@ -86,22 +89,39 @@ function presUpdateTolerance(i) {
     // 归一化后的有效字数(与后端口径一致: 只留中英文和数字)
     const n = (anchor.replace(/[^一-龥a-zA-Z0-9]/g, '')).length;
     if (!n || isNaN(th)) { tolEl.innerText = ''; return; }
-    const wrong = Math.floor(n * (1 - th));
-    tolEl.innerText = wrong <= 0 ? `${n}字·需基本准确` : `${n}字·可错${wrong}字`;
+    const k = Math.floor(n * (1 - th));
+    const base = k <= 0 ? `${n}字·需基本准确` : `${n}字·可错/漏${k}字`;
+    tolEl.innerText = n >= 6 ? base : `${base}(短锚不漏字)`;
 }
 
 function _presRenderTable() {
     const tbody = document.getElementById('pres-script-body');
     if (!tbody) return;
+    // 全部视图多一列「角色」: 表头动态重建
+    const headRow = document.querySelector('#pres-script-table thead tr');
+    if (headRow) {
+        headRow.innerHTML = '<th>台词（建议每段 6-12 字独有片段）</th>' +
+            '<th style="width:70px">页码</th><th style="width:64px">动画步</th>' +
+            '<th style="width:86px">阈值</th>' +
+            (_presAllMode ? '<th style="width:110px">角色</th>' : '') +
+            '<th style="width:40px"></th>';
+    }
     tbody.innerHTML = '';
     if (!_presRows.length) {
         const tr = document.createElement('tr');
-        tr.innerHTML = '<td colspan="5" style="color:var(--text-secondary)">暂无段落，点击下方「+ 添加一段」</td>';
+        tr.innerHTML = `<td colspan="${_presAllMode ? 6 : 5}" style="color:var(--text-secondary)">暂无段落，点击下方「+ 添加一段」</td>`;
         tbody.appendChild(tr);
         return;
     }
     _presRows.forEach((row, i) => {
         const tr = document.createElement('tr');
+        const roleCell = _presAllMode
+            ? `<td><select id="pres-user-${i}" style="width:100%">` +
+              (_presUsers.length ? _presUsers.map(u =>
+                  `<option value="${escapeHtml(u)}"${u === row.username ? ' selected' : ''}>${escapeHtml(u)}</option>`).join('')
+                  : `<option value="${escapeHtml(row.username || '')}">${escapeHtml(row.username || '（无用户）')}</option>`) +
+              `</select></td>`
+            : '';
         tr.innerHTML =
             `<td><div style="display:flex;align-items:center;gap:6px"><span style="color:var(--text-tertiary);font-size:0.8rem;min-width:16px;text-align:right">${i + 1}</span>` +
             `<input type="text" id="pres-anchor-${i}" value="${escapeHtml(row.anchor)}" placeholder="如：系统架构分为三层"></div></td>` +
@@ -109,6 +129,7 @@ function _presRenderTable() {
             `<td><input type="number" id="pres-click-${i}" value="${row.click || 0}" min="0" title="动画步数，0=到页即止"></td>` +
             `<td><input type="number" id="pres-th-${i}" value="${row.threshold || 0.65}" min="0.3" max="1" step="0.05" title="该段独立匹配阈值，越低越容易命中">` +
             `<div id="pres-tol-${i}" style="font-size:0.72em;color:var(--text-secondary);margin-top:2px;white-space:nowrap"></div></td>` +
+            roleCell +
             `<td style="white-space:nowrap;text-align:right">` +
             `<a href="javascript:void(0)" onclick="presRowMove(${i},-1)" title="上移" style="text-decoration:none;padding:0 3px">↑</a>` +
             `<a href="javascript:void(0)" onclick="presRowMove(${i},1)" title="下移" style="text-decoration:none;padding:0 3px">↓</a>` +
@@ -130,13 +151,27 @@ function _presCollect() {
         page: parseInt(document.getElementById(`pres-page-${i}`)?.value) || row.page,
         click: parseInt(document.getElementById(`pres-click-${i}`)?.value) || 0,
         threshold: parseFloat(document.getElementById(`pres-th-${i}`)?.value) || row.threshold || 0.65,
+        username: _presAllMode
+            ? (document.getElementById(`pres-user-${i}`)?.value ?? row.username ?? '')
+            : row.username,
     }));
+}
+
+// 按页码稳定排序并重绘 (添加/导入后自动归位)
+function presSortRows() {
+    _presCollect();
+    _presRows.sort((a, b) => a.page - b.page);
+    _presRenderTable();
 }
 
 function addPresRow() {
     _presCollect();
     const last = _presRows[_presRows.length - 1];
-    _presRows.push({ anchor: '', page: last ? last.page : 1, click: 0, threshold: last ? last.threshold : 0.65 });
+    _presRows.push({
+        anchor: '', page: last ? last.page : 1, click: 0,
+        threshold: last ? last.threshold : 0.65,
+        username: _presAllMode ? (last?.username || _presUsers[0] || '') : undefined,
+    });
     _presRenderTable();
     // 聚焦新行锚点输入
     const el = document.getElementById(`pres-anchor-${_presRows.length - 1}`);
@@ -177,12 +212,15 @@ function importPresLines() {
         added++;
     }
     ta.value = '';
-    _presRenderTable();
-    showToast(`已导入 ${added} 段（未保存，请点「保存」）`, 'success');
+    if (added) presSortRows(); else _presRenderTable();
+    showToast(`已导入 ${added} 段（按页码排序，未保存请点「保存」）`, 'success');
 }
 
 async function loadPresentationScript() {
     const user = document.getElementById('ppt-user-select')?.value;
+    _presAllMode = false;
+    const hint = document.getElementById('pres-mode-hint');
+    if (hint) hint.innerText = '';
     if (!user) {
         _presRows = [];
         _presRenderTable();
@@ -200,6 +238,31 @@ async function loadPresentationScript() {
     } catch (e) { console.error(e); }
 }
 
+// 全部视图: 合并所有讲者的段落, 按页码排序, 行内可改「角色」后批量保存
+async function loadAllPresScript() {
+    try {
+        if (!_presUsers.length) {
+            const u = await getJSON('/api/users');
+            _presUsers = (u && u.users) || [];
+        }
+        const d = await getJSON('/api/presentation/script');
+        if (!d) return;
+        _presAllMode = true;
+        _presRows = (d.segments || [])
+            .slice().sort((a, b) => a.page - b.page)
+            .map(s => ({ anchor: s.anchor, page: s.page, click: s.click || 0,
+                         threshold: s.threshold || 0.65, username: s.username || '' }));
+        _presRenderTable();
+        const n = _presRows.length;
+        const speakers = new Set(_presRows.map(r => r.username).filter(Boolean)).size;
+        const hint = document.getElementById('pres-mode-hint');
+        if (hint) hint.innerText = n
+            ? `全部模式 · ${n} 段按页码排序 · ${speakers} 位讲者 · 可在「角色」列改归属，「保存」写回各讲者`
+            : '全部模式 · 还没有任何讲者的台词，先选中某用户导入或用「+ 添加一段」';
+        showToast(n ? `已载入全部 ${n} 段（${speakers} 位讲者，按页码排序）` : '还没有任何讲者的台词', n ? 'info' : 'warn');
+    } catch (e) { showToast('载入失败: ' + e.message, 'error'); }
+}
+
 async function savePresentationScript() {
     _presCollect();
     const segments = [];
@@ -211,12 +274,24 @@ async function savePresentationScript() {
         segments.push(r);
     }
     if (!segments.length) { showToast('脚本为空', 'warn'); return; }
-    const user = document.getElementById('ppt-user-select')?.value;
-    if (!user) { showToast('请先选择用户', 'warn'); return; }
     try {
-        const res = await post('/api/presentation/script', { username: user, segments });
+        let res;
+        if (_presAllMode) {
+            // 全部视图: 每行按「角色」列写回对应讲者
+            if (segments.some(r => !r.username)) {
+                showToast('有段落未设置角色，请在「角色」列为每行选择用户', 'error'); return;
+            }
+            res = await post('/api/presentation/script/all', { segments });
+        } else {
+            const user = document.getElementById('ppt-user-select')?.value;
+            if (!user) { showToast('请先选择用户', 'warn'); return; }
+            res = await post('/api/presentation/script', { username: user, segments });
+        }
         if (res.status === 'success') {
             showToast(res.message, 'success');
+            // 保存后按服务端页码排序重载, 显示归位后的顺序
+            if (_presAllMode) await loadAllPresScript();
+            else await loadPresentationScript();
             refreshPresStatus();
         } else {
             showToast('保存失败: ' + (res.error || res.detail || ''), 'error');
@@ -226,11 +301,11 @@ async function savePresentationScript() {
 
 async function startPresentation() {
     const user = document.getElementById('ppt-user-select')?.value || null;  // 空=多角色模式
-    const window = parseInt(document.getElementById('pres-window')?.value ?? '2');
+    const window = parseInt(document.getElementById('pres-window')?.value ?? '0');
     const forwardOnly = document.getElementById('pres-forward')?.checked ?? true;
     try {
         const res = await post('/api/presentation/start',
-            { username: user, position: 0, window, forward_only: forwardOnly });
+            { username: user, position: 0, window, forward_only: forwardOnly, max_step: 1 });
         if (res.status === 'success') {
             showToast(res.message, 'success');
             refreshPresStatus();
@@ -271,24 +346,28 @@ async function rehearsalStart() {
 
 async function rehearsalTick() {
     const el = document.getElementById('rehearsal-status');
+    let d = null;
     try {
-        const d = await getJSON('/api/presentation/rehearsal/status');
-        if (!d || !d.active) {
-            if (_rehearsalTimer) {
-                trackedClearInterval(_rehearsalTimer);
-                _rehearsalTimer = null;
-            }
-            const sb = document.getElementById('rehearsal-start-btn');
-            const eb = document.getElementById('rehearsal-stop-btn');
-            if (sb) sb.disabled = false;
-            if (eb) eb.disabled = true;
-            if (el) el.innerText = '未在排练';
-            return;
+        d = await getJSON('/api/presentation/rehearsal/status');
+    } catch (e) {
+        // 网络抖动: 保留定时器仅跳过本轮, 不误判排练已结束
+        return;
+    }
+    if (!d || !d.active) {
+        if (_rehearsalTimer) {
+            trackedClearInterval(_rehearsalTimer);
+            _rehearsalTimer = null;
         }
-        if (el) el.innerHTML =
-            `🎙 排练中 ${d.elapsed_s}s · 已捕获 <b>${d.events}</b> 次翻页 · ${d.utterances} 句` +
-            (d.last_text ? ` · 最近: ${escapeHtml(d.last_text.slice(0, 14))}` : '');
-    } catch (e) { console.error(e); }
+        const sb = document.getElementById('rehearsal-start-btn');
+        const eb = document.getElementById('rehearsal-stop-btn');
+        if (sb) sb.disabled = false;
+        if (eb) eb.disabled = true;
+        if (el) el.innerText = '未在排练';
+        return;
+    }
+    if (el) el.innerHTML =
+        `🎙 排练中 ${d.elapsed_s}s · 已捕获 <b>${d.events}</b> 次翻页 · ${d.utterances} 句` +
+        (d.last_text ? ` · 最近: ${escapeHtml(d.last_text.slice(0, 14))}` : '');
 }
 
 async function rehearsalStop() {
@@ -322,6 +401,7 @@ async function pptStep(dir) {
             showToast(res.error || res.detail || res.message || '操作失败', 'warn');
         }
         refreshPPTStatus();
+        refreshPresStatus();   // 立即刷新顶部页码总进度条 (服务端缓存已失效)
     } catch (e) { showToast('操作失败: ' + e.message, 'error'); }
 }
 
@@ -330,51 +410,101 @@ async function refreshPresStatus() {
     const startBtn = document.getElementById('pres-start-btn');
     const stopBtn = document.getElementById('pres-stop-btn');
     if (!el) return;
+    if (_presPollBusy) return;  // 上一轮未返回: 跳过本轮, 防堆叠与旧响应乱序覆盖
+    _presPollBusy = true;
     try {
         const d = await getJSON('/api/presentation/status');
         if (!d) { el.innerText = '状态查询失败'; return; }
+        // PPT 页码总进度条: 以实际文稿页为准 (放映中或 WPS 编辑模式均可); 常驻显示
+        try {
+            const p = await getJSON('/api/ppt_status');
+            const box = document.getElementById('pres-deck-bar');
+            if (box) {
+                box.style.display = '';
+                const fill = document.getElementById('pres-deck-fill');
+                const txt = document.getElementById('pres-deck-text');
+                if (p && p.running && p.current_slide && p.total_slides) {
+                    if (fill) fill.style.width = Math.round(p.current_slide / p.total_slides * 100) + '%';
+                    if (txt) txt.textContent =
+                        `第 ${p.current_slide} / ${p.total_slides} 页 · ${p.slideshow_active ? '放映中' : '编辑模式'}` +
+                        (p.presentation_name ? ` · ${p.presentation_name}` : '');
+                } else {
+                    if (fill) fill.style.width = '0%';
+                    if (txt) txt.textContent = 'PPT 未打开（打开 WPS/PowerPoint 文稿后自动显示）';
+                }
+            }
+        } catch (e) { /* 查询失败时保留最近状态 */ }
         if (d.active) {
+            const multi = !d.user;
             const t = d.waiting_target;
-            const target = t ? `第${t.page}页${t.click ? ` 第${t.click}步` : ''}` : '（台词已播完）';
-            const win = d.window ? ` · 前方${d.window}页` : ' · 不限页';
-            const fwd = d.forward_only ? ' · 只前进' : ' · 可回退';
-            const anchor = d.current_page ? ` · 进度:第${d.current_page}页` : '';
-            el.innerHTML = `🟢 运行中 · ${escapeHtml(d.user || '多角色')}${win}${fwd}${anchor} · 已触发 <b>${Math.min(d.current + 1, d.total)}/${d.total}</b> 段` +
+            const win = d.window ? ` · 前后${d.window}页` : ' · 不限页(只前进)';
+            const nu = d.next_up;
+            const anchor = d.deck_page ? ` · 进度:第${d.deck_page}页` : '';
+            const who = multi
+                ? `多角色 · 当前讲者: <b>${escapeHtml(d.speaker || '待声纹识别')}</b>`
+                : escapeHtml(d.user);
+            const prog = multi ? '' : ` · 已触发 <b>${Math.min(d.current + 1, d.total)}/${d.total}</b> 段`;
+            const nextTxt = nu
+                ? `下一关键字: <b>「${escapeHtml(nu.anchor)}」</b>· ${escapeHtml(nu.username || '?')} → 第${nu.page}页`
+                : '全部台词已播完';
+            el.innerHTML = `🟢 运行中 · ${who}${win}${anchor}${prog}` +
                 (d.last_matched ? ` · 最近命中: <b>${escapeHtml(d.last_matched.slice(0, 12))}</b>` : '') +
-                ` · 下一参考: ${escapeHtml(d.waiting_anchor || '—')} → ${target}` +
+                ` · ${nextTxt}` +
                 ` <a href="javascript:void(0)" onclick="presResyncPrompt()" style="margin-left:8px">重置进度</a>`;
             el.style.color = 'var(--success)';
             if (startBtn) startBtn.disabled = true;
             if (stopBtn) stopBtn.disabled = false;
-            if (!_presPollTimer) _presPollTimer = trackedSetInterval(refreshPresStatus, 2000);
         } else {
             el.innerText = d.total ? `未激活（脚本 ${d.total} 段就绪）` : '未激活（脚本为空）';
             el.style.color = '';
             if (startBtn) startBtn.disabled = false;
             if (stopBtn) stopBtn.disabled = true;
-            if (_presPollTimer) { trackedClearInterval(_presPollTimer); _presPollTimer = null; }
         }
         renderPresUsersProgress(d.users || []);
-    } catch (e) { console.error(e); }
+    } catch (e) { console.error(e); } finally {
+        _presPollBusy = false;
+        // 持续轮询放 finally 装配: 首刷失败(如服务器重启窗口)也不会漏启动
+        if (!_presPollTimer) _presPollTimer = trackedSetInterval(refreshPresStatus, 2000);
+    }
 }
 
-// 各用户台词进度条 (done/total, 只前进)
+// 各用户台词进度条 (done/total, 只前进); 最上方一根全部讲者合计的总进度条
 function renderPresUsersProgress(users) {
     const box = document.getElementById('pres-users-progress');
     if (!box) return;
     if (!users.length) { box.innerHTML = ''; return; }
-    box.innerHTML = '';
+    const rows = [];
+    const total = users.reduce((s, u) => s + (u.total || 0), 0);
+    const done = users.reduce((s, u) => s + (u.done || 0), 0);
+    if (total > 0) {
+        const pct = Math.round(done / total * 100);
+        rows.push(
+            `<div style="display:flex;align-items:center;gap:10px;margin:6px 0">` +
+            `<span style="min-width:90px;font-size:0.88rem;font-weight:600;color:var(--accent-blue,#3B82F6)">📊 总进度</span>` +
+            `<div style="flex:1;height:12px;background:rgba(128,128,128,.2);border-radius:6px;overflow:hidden">` +
+            `<div style="height:100%;width:${pct}%;background:var(--accent-blue,#3B82F6);transition:width .3s"></div></div>` +
+            `<span style="min-width:70px;font-size:0.82rem;color:var(--text-secondary);text-align:right">${done}/${total} 段</span></div>`);
+    }
     users.forEach(u => {
         const pct = u.total ? Math.round(u.done / u.total * 100) : 0;
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;align-items:center;gap:10px;margin:6px 0';
-        row.innerHTML =
+        rows.push(
+            `<div style="display:flex;align-items:center;gap:10px;margin:6px 0">` +
             `<span style="min-width:90px;font-size:0.88rem">${escapeHtml(u.username)}</span>` +
             `<div style="flex:1;height:10px;background:rgba(128,128,128,.2);border-radius:5px;overflow:hidden">` +
             `<div style="height:100%;width:${pct}%;background:var(--success);transition:width .3s"></div></div>` +
-            `<span style="min-width:70px;font-size:0.82rem;color:var(--text-secondary);text-align:right">${u.done}/${u.total} 段</span>`;
-        box.appendChild(row);
+            `<span style="min-width:70px;font-size:0.82rem;color:var(--text-secondary);text-align:right">${u.done}/${u.total} 段</span></div>`);
     });
+    box.innerHTML = rows.join('');
+}
+
+// 手动同步: 重载脚本 + 以实际页重导进度 (改完提示词保存后点一下即可生效)
+async function presManualSync() {
+    try {
+        const res = await post('/api/presentation/sync', {});
+        const ok = res.status === 'success';
+        showToast(res.message || (ok ? '已同步' : '同步失败'), ok ? 'success' : 'error', 3500);
+        refreshPresStatus();
+    } catch (e) { showToast('同步失败: ' + e.message, 'error'); }
 }
 
 function presResyncPrompt() {
@@ -663,8 +793,7 @@ function showPage(pageId, evt) {
         refreshPPTStatus();
         loadPresentationScript();
         refreshPresStatus();
-        fetch('/api/presentation/status').then(r => r.json())
-            .then(d => renderPresUsersProgress(d.users || [])).catch(() => {});
+        // 用户进度渲染已由 refreshPresStatus 内部完成, 不再重复请求
     }
 }
 
@@ -879,9 +1008,7 @@ async function loadVpMatrix() {
             let cells = `<td><strong>${escapeHtml(user)}</strong></td>`;
             VP_MATRIX_MODELS.forEach(m => {
                 if (registered.includes(m)) {
-                    const score = (meta.voiceprint_model === m && meta.quality_score != null)
-                        ? ` <span style="color:var(--success)">(${meta.quality_score}分)</span>` : '';
-                    cells += `<td style="color:var(--success)">✓ 已注册${score} ` +
+                    cells += `<td style="color:var(--success)">✓ 已注册 ` +
                         `<a href="javascript:void(0)" style="color:var(--danger)" ` +
                         `onclick="deleteVoiceprintModel('${user}','${m}')" title="删除此模型声纹">✕</a></td>`;
                 } else {

@@ -31,6 +31,10 @@ class KwsStream:
     feed(chunk) returns the prompt texts whose keyword fired in it.
     """
 
+    # 模块级单例缓存: (绑定提示词集合) -> (spotter, keyword_map)。
+    # spotter 与 keywords 文件绑定, 提示词没变就无需重建 (省 0.5~2s 重建)。
+    _spotter_cache: dict = {}
+
     def __init__(self):
         self._spotter = None
         self._stream = None
@@ -69,27 +73,35 @@ class KwsStream:
         with open(KWS_KEYWORDS_FILE, 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines) + '\n')
 
-        import sherpa_onnx
-        self._spotter = sherpa_onnx.KeywordSpotter(
-            tokens=tokens_path,
-            encoder=os.path.join(KWS_MODEL_DIR, 'encoder-epoch-99-avg-1.int8.onnx'),
-            decoder=os.path.join(KWS_MODEL_DIR, 'decoder-epoch-99-avg-1.onnx'),
-            joiner=os.path.join(KWS_MODEL_DIR, 'joiner-epoch-99-avg-1.int8.onnx'),
-            keywords_file=KWS_KEYWORDS_FILE,
-            num_threads=2, sample_rate=TARGET_SAMPLE_RATE, feature_dim=80,
-            keywords_score=KWS_KEYWORDS_SCORE,
-            keywords_threshold=KWS_KEYWORDS_THRESHOLD,
-            provider=SHERPA_PROVIDER,
-        )
+        cache_key = frozenset(lines)
+        cached = KwsStream._spotter_cache.get(cache_key)
+        if cached is not None:
+            self._spotter, self._keyword_map = cached
+        else:
+            import sherpa_onnx
+            self._spotter = sherpa_onnx.KeywordSpotter(
+                tokens=tokens_path,
+                encoder=os.path.join(KWS_MODEL_DIR, 'encoder-epoch-99-avg-1.int8.onnx'),
+                decoder=os.path.join(KWS_MODEL_DIR, 'decoder-epoch-99-avg-1.onnx'),
+                joiner=os.path.join(KWS_MODEL_DIR, 'joiner-epoch-99-avg-1.int8.onnx'),
+                keywords_file=KWS_KEYWORDS_FILE,
+                num_threads=2, sample_rate=TARGET_SAMPLE_RATE, feature_dim=80,
+                keywords_score=KWS_KEYWORDS_SCORE,
+                keywords_threshold=KWS_KEYWORDS_THRESHOLD,
+                provider=SHERPA_PROVIDER,
+            )
+            # 检出返回的是去空格后的 token 串, 可能与提示词有轻微出入 (首字偶尔被
+            # 吞), 记录映射: 关键词串/提示词互相包含即可归位到原提示词。
+            self._keyword_map = {}
+            for line in lines:
+                norm = line.replace(' ', '')
+                self._keyword_map[norm] = norm
+                for p in prompt_texts:
+                    if norm in p.replace(' ', '') or p.replace(' ', '') in norm:
+                        self._keyword_map[norm] = p
+            KwsStream._spotter_cache = {cache_key: (self._spotter, self._keyword_map)}
+        # 每次监听会话用全新 stream, 不带入上一会话的解码状态
         self._stream = self._spotter.create_stream()
-        # 检出返回的是去空格后的 token 串, 可能与提示词有轻微出入 (首字偶尔被
-        # 吞), 记录映射: 关键词串/提示词互相包含即可归位到原提示词。
-        for line in lines:
-            norm = line.replace(' ', '')
-            self._keyword_map[norm] = norm
-            for p in prompt_texts:
-                if norm in p.replace(' ', '') or p.replace(' ', '') in norm:
-                    self._keyword_map[norm] = p
 
     @property
     def chunk_samples(self):

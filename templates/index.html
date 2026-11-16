@@ -269,7 +269,19 @@
                 </div>
                 <div class="control-group">
                     <button onclick="captureAmbientNoise()" id="ambient-btn" class="secondary">🔊 采集环境噪声 (5s)</button>
-                    <span class="status-text" style="margin:0">在识别环境安静时录 5 秒底噪，注册增强将用它模拟真实噪声</span>
+                    <button onclick="captureServerAmbient()" id="server-ambient-btn" class="secondary">🔊 服务端采底噪 (5s)</button>
+                    <button onclick="document.getElementById('ambient-upload').click()" id="ambient-upload-btn" class="secondary">上传环境音</button>
+                    <input type="file" id="ambient-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                           hidden onchange="uploadAmbientNoise(this)">
+                    <button onclick="deleteAmbientNoise()" id="ambient-delete-btn" class="secondary">删除环境音</button>
+                    <span class="status-text" style="margin:0" id="ambient-status">环境音: 检测中…</span>
+                </div>
+                <div class="status-text">环境音用于注册/增强的数据增强（合成带真实底噪的样本）；上传文件建议 5~30 秒纯底噪，超过 30 秒自动截取中段</div>
+                <div class="control-group">
+                    <button onclick="document.getElementById('register-manuscript-upload').click()" id="register-manuscript-btn" class="secondary">📄 长录音导入注册</button>
+                    <input type="file" id="register-manuscript-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                           hidden onchange="uploadManuscriptRegister(this)">
+                    <span class="status-text" style="margin:0">上传一整段录音（≤17分钟），服务器自动切分为训练样本并注册（仅限未注册用户）</span>
                 </div>
                 <div class="control-group">
                     <button onclick="startEnhancementRecording()" id="enhance-record-btn" class="secondary">增强录制
@@ -278,6 +290,7 @@
                     <input type="file" id="enhance-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
                            multiple hidden onchange="uploadEnhanceSamples(this)">
                     <button onclick="enhanceVoiceprint()" id="enhance-btn" disabled class="secondary">二次增强</button>
+                    <span class="status-text" style="margin:0">录实际口令短句，每条 ≤4 秒归入「短指令域」（≥4 秒会归入长段域）</span>
                 </div>
                 <div class="control-group">
                     <button onclick="document.getElementById('manuscript-upload').click()" id="manuscript-btn" class="secondary">📄 完整稿件增强</button>
@@ -346,15 +359,16 @@
             <section class="card full-width">
                 <h2>PPT 台词绑定与演示</h2>
                 <div class="status-text" style="margin-bottom:10px">
-                    每行一段台词：说出命中（按该行独立阈值）即跳转到对应<b>页码+动画步</b>。
-                    开启总开关后按<b>声纹区分角色</b>——每人只触发自己的台词；<b>进度窗口</b>只允许
-                    命中当前页附近 ±N 页内的段落，导入全部台词也不会被远处的相似句误触。
+                    每行一段台词：说出命中即跳转到对应<b>页码+动画步</b>。识别<b>只认关键词、不区分说话人</b>，
+                    <b>严格逐段推进</b>：每个关键词只生效一次，页码只向前一步步走。每段的<b>阈值</b>统一控制容错预算：
+                    可错字数 = 可漏字数 = 字数 × (1−阈值)（漏字仅 ≥6 字锚点启用）。
                 </div>
                 <div class="control-group" style="margin-bottom:10px">
                     <label>用户：</label>
                     <select id="ppt-user-select" onchange="onPPTUserChanged()">
-                        <option value="">请选择用户...</option>
+                        <option value="">多角色：全员按声纹各讲各的</option>
                     </select>
+                    <span class="status-text" style="margin:0">编辑/保存某人的脚本需先选中该用户；开启总开关时留空 = 多角色</span>
                 </div>
                 <details style="margin-bottom:10px">
                     <summary style="cursor:pointer;color:var(--accent-blue,#3B82F6)">📥 导入完整台词（每行一段，可带页码）</summary>
@@ -395,11 +409,13 @@
                     <span style="flex:1"></span>
                     <button onclick="savePresentationScript()" class="primary">保存</button>
                     <button onclick="loadPresentationScript()" class="secondary">重新载入</button>
+                    <button onclick="loadAllPresScript()" class="secondary"
+                        title="合并所有讲者的台词为一张表, 按页码排序, 每行可在「角色」列改归属后批量保存">📋 全部显示</button>
                     <label style="white-space:nowrap">进度</label>
-                    <select id="pres-window" title="跟随前进: 只命中进度前方N页内的台词且永不回退; 不限制: 全量匹配">
-                        <option value="1">前进±1页</option>
-                        <option value="2" selected>前进±2页</option>
-                        <option value="3">前进±3页</option>
+                    <select id="pres-window" title="严格逐段推进: 只识别未用过的关键词, 且目标页须在当前页前方 N 页以内 (第一步到第二步, 不跨页); 不限制: 全量匹配+只前进约束">
+                        <option value="1" selected>前进1页</option>
+                        <option value="2">前进2页</option>
+                        <option value="3">前进3页</option>
                         <option value="0">不限制</option>
                     </select>
                     <label style="white-space:nowrap;display:flex;align-items:center;gap:4px" title="开启后进度只向前推进，说回旧台词不会跳转">
@@ -408,6 +424,18 @@
                     <button onclick="startPresentation()" id="pres-start-btn">开启总开关</button>
                     <button onclick="stopPresentation()" id="pres-stop-btn" class="secondary" disabled>关闭</button>
                 </div>
+                <div id="pres-deck-bar" style="margin-top:10px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85rem;margin-bottom:4px">
+                        <span>📈 PPT 总进度（按实际页码）
+                            <button onclick="presManualSync()" class="small-btn" title="改完提示词保存后点一下: 重载脚本并按实际页码重导进度, 无需关闭重开演示">🔄 手动同步</button>
+                        </span>
+                        <span id="pres-deck-text" style="color:var(--text-secondary)">检测中…</span>
+                    </div>
+                    <div style="height:12px;background:rgba(128,128,128,.2);border-radius:6px;overflow:hidden">
+                        <div id="pres-deck-fill" style="height:100%;width:0%;background:var(--accent-blue,#3B82F6);transition:width .3s"></div>
+                    </div>
+                </div>
+                <div id="pres-mode-hint" class="status-text" style="margin-top:6px"></div>
                 <div id="pres-status" class="status-text">未激活</div>
                 <div id="pres-users-progress" style="margin-top:10px"></div>
             </section>
@@ -426,11 +454,11 @@
         el.style.background = 'linear-gradient(to right, #3B82F6 0%, #3B82F6 ' + pct + '%, ' + track + ' ' + pct + '%, ' + track + ' 100%)';
     }
     </script>
-    <script src="/static/js/modules/app-core.js?v=20260910a"></script>
-    <script src="/static/js/modules/app-manage.js?v=20260910a"></script>
-    <script src="/static/js/modules/app-voiceprint.js?v=20260908a"></script>
-    <script src="/static/js/modules/app-listen.js?v=20260908a"></script>
-    <script src="/static/js/modules/app-utils.js?v=20260908a"></script>
+    <script src="/static/js/modules/app-core.js?v=20260918f"></script>
+    <script src="/static/js/modules/app-manage.js?v=20260918i"></script>
+    <script src="/static/js/modules/app-voiceprint.js?v=20260912d"></script>
+    <script src="/static/js/modules/app-listen.js?v=20260918g"></script>
+    <script src="/static/js/modules/app-utils.js?v=20260918a"></script>
     <script>
     function toggleTheme() {
         var html = document.documentElement;
@@ -453,6 +481,8 @@
         var theme = document.documentElement.getAttribute('data-theme') || 'dark';
         updateThemeIcon(theme);
         document.querySelectorAll('.slider-filled').forEach(updateSliderFill);
+        // PPT 总进度条/演示状态首刷 (之后由 refreshPresStatus 内部 2s 持续轮询)
+        if (typeof refreshPresStatus === 'function') refreshPresStatus();
     });
     </script>
 

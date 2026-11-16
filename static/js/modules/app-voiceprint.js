@@ -110,9 +110,12 @@ async function startRecordingSamples() {
 }
 
 // --- 声纹录制弹窗状态机 (注册/增强共用) ---
-// 每段最长 15s 自动停, 可随时提前结束本段; 「录制完成」保留全部已录样本,
+// 每段最长自动停, 可随时提前结束本段; 「录制完成」保留全部已录样本,
 // 「放弃全部」需二次确认才清空 (修复原 confirm 链取消即清空的问题)
+// 注册段 15s (长段素材), 增强段 3.5s (短口令域, < VP_ROW_DOMAIN_SHORT_S=4s
+// 的服务端分界, 录一句口令自动成段)
 const VP_REC_SEGMENT_MS = 15000;
+const VP_REC_ENHANCE_SEGMENT_MS = 3500;
 const VP_REC_MIN_SEGMENT_MS = 3000;
 const VP_REC = {
     kind: 'register',      // 'register' | 'enhance'
@@ -125,6 +128,9 @@ const VP_REC = {
 function vpRecSamples() { return VP_REC.kind === 'enhance' ? enhanceSamples : audioSamples; }
 function vpRecMin() { return VP_REC.kind === 'enhance' ? 2 : 3; }
 function vpRecLabel() { return VP_REC.kind === 'enhance' ? '增强样本' : '声纹样本'; }
+function vpRecSegmentMs() {
+    return VP_REC.kind === 'enhance' ? VP_REC_ENHANCE_SEGMENT_MS : VP_REC_SEGMENT_MS;
+}
 
 function vpRecOpen(kind) {
     VP_REC.kind = kind;
@@ -132,9 +138,9 @@ function vpRecOpen(kind) {
     VP_REC.ctrl = null;
     document.getElementById('vp-rec-title').innerText =
         kind === 'enhance' ? '录制增强样本' : '录制声纹样本';
-    document.getElementById('vp-rec-hint').innerHTML =
-        `每段最长 15 秒（可提前结束）。建议前几段念自然长句，` +
-        `再录 1~2 段日常会说的<b>短指令</b>（说完点「结束本段」）——短句样本能显著提升指令识别的置信度。`;
+    document.getElementById('vp-rec-hint').innerHTML = kind === 'enhance'
+        ? `每段说<b>一句实际口令</b>（约 2~3 秒），说完自动成段——短口令样本单独归入「短指令域」，用于现场短指令的识别。`
+        : `每段最长 15 秒（可提前结束）。建议念自然长句——长段样本归入「长段域」。`;
     document.getElementById('vp-rec-overlay').style.display = 'flex';
     vpRecRefresh();
 }
@@ -151,7 +157,7 @@ function vpRecRefresh() {
         segBtn.classList.remove('primary');
         count.innerText = `正在录制第 ${n + 1} 段…（已录 ${n} 段）`;
     } else {
-        timer.innerText = `00.0s / ${VP_REC_SEGMENT_MS / 1000}s`;
+        timer.innerText = `00.0s / ${vpRecSegmentMs() / 1000}s`;
         bar.style.width = '0%';
         segBtn.innerText = `🎙 ${n >= vpRecMin() ? '再录一段' : '开始录制'}`;
         segBtn.classList.add('primary');
@@ -164,11 +170,12 @@ function vpRecRefresh() {
 
 function vpRecTick() {
     const elapsed = Date.now() - VP_REC.startTs;
-    const secs = Math.min(elapsed, VP_REC_SEGMENT_MS) / 1000;
+    const segMs = vpRecSegmentMs();
+    const secs = Math.min(elapsed, segMs) / 1000;
     document.getElementById('vp-rec-timer').innerText =
-        `${secs.toFixed(1)}s / ${VP_REC_SEGMENT_MS / 1000}s`;
+        `${secs.toFixed(1)}s / ${segMs / 1000}s`;
     document.getElementById('vp-rec-bar').style.width =
-        Math.min(100, elapsed / VP_REC_SEGMENT_MS * 100) + '%';
+        Math.min(100, elapsed / segMs * 100) + '%';
 }
 
 async function vpRecSegmentBtn() {
@@ -191,7 +198,7 @@ async function vpRecSegmentBtn() {
 async function vpRecStartSegment() {
     let ctrl;
     try {
-        ctrl = recordSegmentController(VP_REC_SEGMENT_MS);
+        ctrl = recordSegmentController(vpRecSegmentMs());
     } catch (e) {
         showToast('无法启动录音: ' + e.message, 'error');
         return;
@@ -284,6 +291,7 @@ async function captureAmbientNoise() {
         const res = await post('/api/save_ambient', { audio: base64 }, 30000);
         if (res.status === 'success') {
             showToast(res.message || '环境噪声已保存', 'success', 5000);
+            refreshAmbientStatus();
         } else {
             showToast('保存失败: ' + (res.error || res.detail || '未知错误'), 'error');
         }
@@ -291,6 +299,86 @@ async function captureAmbientNoise() {
         showToast('噪声采集失败: ' + e.message, 'error');
     } finally {
         if (btn) { btn.disabled = false; btn.innerText = oldText || '🔊 采集环境噪声 (5s)'; }
+    }
+}
+
+// --- 服务端麦克风采底噪: 与运行时识别同一采集通道, 底噪谱系最准 ---
+async function captureServerAmbient() {
+    const btn = document.getElementById('server-ambient-btn');
+    const oldText = btn?.innerText;
+    if (btn) { btn.disabled = true; btn.innerText = '🔊 服务端录音中(保持安静)...'; }
+    try {
+        showToast('服务端采音 5 秒中，请保持环境安静…', 'info', 4000);
+        const res = await post('/api/capture_server_ambient', {}, 30000);
+        if (res.status === 'success') {
+            showToast(res.message || '服务端底噪已保存', 'success', 6000);
+            refreshAmbientStatus();
+        } else {
+            showToast('保存失败: ' + (res.error || res.detail || '未知错误'), 'error');
+        }
+    } catch (e) {
+        showToast('服务端底噪采集失败: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerText = oldText || '🔊 服务端采底噪 (5s)'; }
+    }
+}
+
+// --- 环境音: 上传文件 / 删除 / 状态 (注册与增强的数据增强共用同一份环境音) ---
+async function refreshAmbientStatus() {
+    try {
+        const d = await getJSON('/api/ambient_status');
+        const el = document.getElementById('ambient-status');
+        if (!el) return;
+        el.innerText = d && d.exists
+            ? `环境音: 已采集 ${d.duration_s ?? '?'}s（注册与增强的数据增强都使用）`
+            : '环境音: 未采集（注册/增强将用合成噪声）';
+    } catch (e) { /* 状态刷新失败不打扰 */ }
+}
+
+async function uploadAmbientNoise(input) {
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    const btn = document.getElementById('ambient-upload-btn');
+    const oldText = btn?.innerText;
+    try {
+        if (btn) { btn.disabled = true; btn.innerText = '转码中…'; }
+        const wavBlob = await convertToWav(file);
+        if (wavBlob.size < 64000) {
+            showToast('文件过短（需至少 2 秒有效音频）', 'warn');
+            return;
+        }
+        const base64 = await blobToBase64(wavBlob);
+        if (btn) btn.innerText = '保存中...';
+        const res = await post('/api/save_ambient', { audio: base64 }, 60000);
+        if (res.status === 'success') {
+            showToast(res.message || '环境音已保存', 'success', 5000);
+            refreshAmbientStatus();
+        } else {
+            showToast('保存失败: ' + (res.error || res.detail || '未知错误'), 'error');
+        }
+    } catch (e) {
+        showToast('环境音上传失败: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerText = oldText || '上传环境音'; }
+    }
+}
+
+async function deleteAmbientNoise() {
+    const btn = document.getElementById('ambient-delete-btn');
+    if (btn) btn.disabled = true;
+    try {
+        const res = await post('/api/delete_ambient', {});
+        if (res.status === 'success') {
+            showToast(res.message || '环境音已删除', 'info', 5000);
+            refreshAmbientStatus();
+        } else {
+            showToast('删除失败: ' + (res.error || res.detail || '未知错误'), 'error');
+        }
+    } catch (e) {
+        showToast('删除失败: ' + e.message, 'error');
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 
@@ -385,6 +473,53 @@ async function uploadManuscriptEnhance(input) {
         showToast('稿件增强失败: ' + e.message, 'error', 6000);
     } finally {
         if (btn) { btn.disabled = false; btn.innerText = oldText || '📄 完整稿件增强'; }
+    }
+}
+
+// --- 长录音导入注册: 与稿件增强同一套服务端切分管线, 免逐条录制的首次注册 ---
+async function uploadManuscriptRegister(input) {
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    if (!currentUser) { showToast('请先选择用户', 'warn'); return; }
+    const btn = document.getElementById('register-manuscript-btn');
+    const oldText = btn?.innerText;
+    try {
+        // 前置: 未注册才能注册 (已有声纹引导走稿件增强, 注册会整体覆盖)
+        try {
+            const res = await fetch(`/api/voiceprint_status/${currentUser}`);
+            const d = await res.json();
+            if (d.registered_models && d.registered_models.length) {
+                showToast('该用户已有声纹，请使用「完整稿件增强」追加训练', 'warn');
+                return;
+            }
+        } catch (e) { /* 交给后端校验 */ }
+
+        if (btn) { btn.disabled = true; btn.innerText = '📄 转码中…'; }
+        const wavBlob = await convertToWav(file);
+        if (wavBlob.size < 2000) {
+            showToast('文件内容过短或不是有效音频', 'warn');
+            return;
+        }
+        if (wavBlob.size > MANUSCRIPT_MAX_WAV_BYTES) {
+            const mins = (wavBlob.size / 32000 / 60).toFixed(1);
+            showToast(`转换后 ${mins} 分钟，超过 17 分钟上限，请剪辑后重试`, 'warn', 6000);
+            return;
+        }
+        const base64 = await blobToBase64(wavBlob);
+        if (btn) btn.innerText = '📄 切分注册中（约半分钟）…';
+        const res = await post('/api/register_from_manuscript',
+            { username: currentUser, audio: base64, source_name: file.name }, 180000);
+        if (res.status === 'success') {
+            showToast(res.message || '长录音注册完成', 'success', 6000);
+            loadVoiceprintStatus();
+        } else {
+            showToast('长录音注册失败: ' + (res.error || res.detail || '未知错误'), 'error', 6000);
+        }
+    } catch (e) {
+        showToast('长录音注册失败: ' + e.message, 'error', 6000);
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerText = oldText || '📄 长录音导入注册'; }
     }
 }
 

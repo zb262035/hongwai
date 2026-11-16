@@ -75,6 +75,12 @@
             <span id="progress-text" style="color:var(--muted)">0 / 0 段</span>
             <div class="bar"><div id="progress-bar" style="width:0%"></div></div>
         </div>
+        <div id="deck-line" style="margin-top:10px">
+            <div style="display:flex;justify-content:space-between;font-size:0.8rem;color:var(--muted)">
+                <span>📈 PPT 总进度（按页码）</span><span id="deck-text">—</span>
+            </div>
+            <div class="bar"><div id="deck-bar" style="width:0%;background:#3B82F6"></div></div>
+        </div>
     </div>
 
     <div class="card nm" id="nm-card">
@@ -123,7 +129,14 @@ function chip(el, text, cls) {
     el.className = 'chip' + (cls ? ' ' + cls : '');
 }
 
+let _tickBusy = false;
 async function tick() {
+    if (_tickBusy) return;  // in-flight 守卫: 导播台常开时防慢响应堆叠/乱序刷新
+    _tickBusy = true;
+    try { await tickOnce(); } finally { _tickBusy = false; }
+}
+
+async function tickOnce() {
     let d;
     try { d = await api('/api/presentation/status'); } catch (e) { return; }
 
@@ -143,17 +156,30 @@ async function tick() {
 
     chip($('chip-page'), `页 ${d.current_page ?? '—'} / 步 ${d.current_click ?? '—'}`);
 
-    const t = d.waiting_target;
+    const nu = d.next_up;
     $('anchor-main').innerText = d.active
-        ? (d.waiting_anchor || '（台词已播完）')
+        ? (nu ? `「${nu.anchor}」` : '（全部台词已播完）')
         : '演示未开启';
     $('anchor-sub').innerHTML = d.active
-        ? `目标: <b>第 ${t ? t.page : '—'} 页</b>${t && t.click ? ' · 第 ' + t.click + ' 步' : ''}` +
-          ` · 窗口 ±${d.window} 页${d.forward_only ? ' · 只前进' : ''}`
+        ? (nu
+            ? `角色: <b>${esc(nu.username || '?')}</b> · 目标: <b>第 ${nu.page} 页</b>${nu.click ? ' · 第 ' + nu.click + ' 步' : ''}` +
+              ` · 全局进度: 第 ${d.deck_page ?? '—'} 页 · 窗口 ±${d.window} 页`
+            : '')
         : '在主控制台开启演示总开关后，这里实时显示待说台词';
     const done = Math.min(d.current + 1, d.total);
     $('progress-text').innerText = `${done} / ${d.total} 段`;
     $('progress-bar').style.width = (d.total ? done / d.total * 100 : 0) + '%';
+
+    // PPT 页码总进度条 (实际文稿页; 放映或 WPS 编辑模式均可)
+    try {
+        const p = await api('/api/ppt_status');
+        if (p && p.running && p.current_slide && p.total_slides) {
+            $('deck-line').style.display = '';
+            $('deck-bar').style.width = Math.round(p.current_slide / p.total_slides * 100) + '%';
+            $('deck-text').textContent =
+                `第 ${p.current_slide} / ${p.total_slides} 页 · ${p.slideshow_active ? '放映中' : '编辑模式'}`;
+        } else { $('deck-line').style.display = 'none'; }
+    } catch (e) { $('deck-line').style.display = 'none'; }
 
     const nm = d.near_miss;
     if (d.active && nm) {
@@ -194,14 +220,20 @@ async function toggleVoice() {
 }
 
 async function step(dir) {
-    await api(dir > 0 ? '/api/ppt/next_step' : '/api/ppt/prev_step', {});
+    try {
+        const r = await api(dir > 0 ? '/api/ppt/next_step' : '/api/ppt/prev_step', {});
+        if (r && r.status === 'error') chip($('chip-page'), r.message || '操作失败', 'err');
+    } catch (e) { chip($('chip-page'), '操作失败', 'err'); }
     tick();
 }
 
 async function jump() {
     const p = parseInt($('jump-page').value);
     if (!p || p < 1) return;
-    await api('/api/ppt/jump', { page: p });
+    try {
+        const r = await api('/api/ppt/jump', { page: p });
+        if (r && r.status === 'error') chip($('chip-page'), r.message || '跳页失败', 'err');
+    } catch (e) { chip($('chip-page'), '跳页失败', 'err'); }
     tick();
 }
 

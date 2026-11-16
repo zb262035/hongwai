@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import queue
 import re
 import threading
 import time
@@ -111,6 +112,7 @@ class ListenManager:
         self.logs = []
         self.transcript = []
         self.emit_logs = []
+        self._log_seq = 0             # 日志单调序号 (/api/logs?after= 增量拉取)
 
         # ASR 引擎 (模型装载/切换/转写, 见 asr_engine.ASREngine)
         self._asr = ASREngine()
@@ -122,6 +124,8 @@ class ListenManager:
         self._last_chunk_had_speech = False  # M1: 静音块日志去重
         self._highlight_cache = []           # L2: 高亮提示词缓存
         self._highlight_cache_ts = 0.0
+        self._all_bound_cache = []           # 全用户绑定提示词 (30s TTL, KWS/流式匹配用)
+        self._all_bound_cache_ts = 0.0
         # 会话平滑(仅演示模式): 连续同一说话人上下文内, 边际分数接续
         self._last_speaker = None
         self._speaker_streak = 0
@@ -133,12 +137,98 @@ class ListenManager:
         self._server_listening = False
         self._server_stream = None
         self._server_thread = None
+        # 识别/执行队列: 采集循环只入队, dispatcher 线程消费,
+        # 识别期间 VAD/KWS/字幕继续喂入不停摆 (start 时创建)
+        self._segment_queue = None
+        self._dispatch_thread = None
         self._audio_buffer = []
         self._buffer_lock = threading.Lock()
         self._server_volume = 0
         self._server_lock = threading.Lock()
         self._audio_event = threading.Event()
         self._prompt_cache_lock = threading.Lock()  # Protect prompt cache
+        self._pres_auto_latch = False  # 演示模式自动开启闩: 一次监听会话只自动开一次
+        self._pres_auto_lock = threading.Lock()  # 闩锁竞态保护 (看门狗线程 vs 路由线程)
+        self._dispatch_gen = 0         # dispatcher 代际: stop 超时残留旧线程时防止双线程消费
+        self._ppt_watch_enabled = threading.Event()  # lifespan 就绪后才放行看门狗
+        # PPT 联动看门狗: 检测到 PowerPoint/WPS 打开文稿即自动开启服务器监听
+        threading.Thread(target=self._ppt_watch_loop, name="ppt-watch", daemon=True).start()
+
+    def _auto_start_presentation(self):
+        """联动开启演示模式 (服务器监听开启时调用, PPT 已打开才有意义)。
+        一次性闩: 真正尝试开启后置闩——用户在「PPT绑定」页手动关闭后不被反抢;
+        PPT 关闭或监听重新开启时闩复位。PPT 尚未打开时不消耗闩 (看门狗会在
+        PPT 打开后再触发, 覆盖「先开录音后开 PPT」的时序)。"""
+        with self._pres_auto_lock:
+            if self._pres_auto_latch:
+                return
+            pres = self._presentation_manager
+            if pres is None:
+                return
+            if pres.active:
+                self._pres_auto_latch = True  # 本就在运行: 本会话不再自动动它
+                return
+            ppt_ok = False
+            try:
+                st = self._ppt_manager.get_status() if self._ppt_manager else {}
+                ppt_ok = bool(st.get("running") and st.get("presentation_count"))
+            except Exception:
+                ppt_ok = False
+            if not ppt_ok:
+                # 不消耗闩: 看门狗会在 PPT 打开后再触发 (覆盖先录音后开 PPT)
+                self.log("[自动] 服务器监听已开启，未检测到打开的 PPT/WPS 文稿，"
+                         "演示模式待 PPT 打开后自动开启")
+                return
+            self._pres_auto_latch = True  # 锁内置位, 并发方不会再进入
+        try:
+            ok, msg = pres.start()  # 默认只认关键词 + 按页码跟页(前进窗口)
+            if ok:
+                self.log("[自动] 服务器监听已开启，演示模式（只认关键词·按页码跟页）已自动开启；"
+                         "可在「PPT绑定」页手动关闭")
+            else:
+                self.log(f"[自动] 演示模式自动开启失败: {msg}")
+        except Exception as e:
+            logger.warning(f"auto presentation start failed: {e}")
+
+    def _ppt_watch_loop(self):
+        """探测 PPT 开启状态, 打开即自动录音 (AUTO_LISTEN_WITH_PPT)。
+        只探测已运行实例 (allow_launch=False), 绝不拉起进程;
+        lifespan 就绪前挂起(_ppt_watch_enabled), 关闭路径置回防止复活监听;
+        PPT 不在场时探测退避到 3 倍间隔, 降低常态后台开销。
+        手动停止后同一份 PPT 不再自动重启 (latch), 关闭 PPT 后复位。"""
+        from app.config import AUTO_LISTEN_WITH_PPT, PPT_WATCH_INTERVAL_S
+        latched = False
+        while True:
+            if not self._ppt_watch_enabled.is_set():
+                time.sleep(1.0)
+                continue
+            time.sleep(PPT_WATCH_INTERVAL_S)
+            try:
+                if not AUTO_LISTEN_WITH_PPT or self._ppt_manager is None:
+                    continue
+                st = self._ppt_manager.get_status()
+                ppt_open = bool(st.get("running") and st.get("presentation_count"))
+                if not ppt_open:
+                    latched = False
+                    with self._pres_auto_lock:
+                        self._pres_auto_latch = False  # PPT 关闭: 联动闩复位
+                    # 闲时退避: PPT 持续不在场时探测间隔 ×3, 探测到即恢复快节奏
+                    time.sleep(PPT_WATCH_INTERVAL_S * 2)
+                    continue
+                if self.server_listening:
+                    # 监听先于 PPT 打开的时序: PPT 一开就补开演示模式 (闩内一次性)
+                    self._auto_start_presentation()
+                    continue
+                if latched:
+                    continue
+                latched = True  # 先置位防重入/防失败后每 3s 刷屏
+                ok, msg = self.start_server_listen()  # 内部联动自动开演示模式
+                if ok:
+                    self.log("[自动] 检测到 PPT/WPS 已打开文稿，服务器监听已自动开启")
+                else:
+                    self.log(f"[自动] 检测到 PPT/WPS 已打开文稿，但服务器监听启动失败: {msg}")
+            except Exception as e:
+                logger.warning(f"ppt watch error: {e}")
 
     @property
     def is_listening(self):
@@ -237,7 +327,9 @@ class ListenManager:
 
     def log(self, message):
         with self._process_lock:
-            entry = {"time": time.strftime("%H:%M:%S"), "message": message}
+            self._log_seq += 1
+            entry = {"time": time.strftime("%H:%M:%S"), "message": message,
+                     "seq": self._log_seq}
             self.logs.append(entry)
             if len(self.logs) > MAX_LOG_ENTRIES:
                 self.logs = self.logs[-MAX_LOG_ENTRIES:]
@@ -246,7 +338,9 @@ class ListenManager:
     def _ws_push(self, msg_type, data):
         """Push structured data to frontend via WebSocket log queue."""
         try:
-            from app.main import _log_queue
+            # 必须从 routes 取: routes 是叶子模块; 从 app.main 取会把 app.main
+            # 整个再导入一遍 (python -m app.main 下触发双份管理器实例化)
+            from app.api.routes import _log_queue
             _log_queue.put_nowait("\x00JSON:" + json.dumps({"type": msg_type, "data": data}))
         except Exception:
             pass
@@ -349,6 +443,12 @@ class ListenManager:
         with self._process_lock:
             return list(reversed(self.logs[-200:]))
 
+    def get_logs_after(self, after_seq):
+        """增量日志: seq > after_seq 的条目 (最新在前, 截断 200), 附当前最大 seq。"""
+        with self._process_lock:
+            items = [e for e in self.logs if e.get('seq', 0) > after_seq]
+            return list(reversed(items[-200:])), self._log_seq
+
     def _asr_job(self, audio_bytes, waveform):
         """executor 任务: ASR 转写, 返回 (text, 耗时ms); 异常就地捕获。"""
         t0 = time.perf_counter()
@@ -375,9 +475,10 @@ class ListenManager:
             logger.error(f"VP error: {e}")
             return None, (time.perf_counter() - t0) * 1000
 
-    def process_audio_array(self, audio_np):
+    def process_audio_array(self, audio_np, speech_segments=None):
         """Process numpy audio array directly (for server-side capture).
-        Skips base64/WAV encoding/decoding and VAD (already done by caller)."""
+        Skips base64/WAV encoding/decoding and VAD (already done by caller).
+        speech_segments: 调用方已算好的 Silero 段边界, 免去分句时的二次全段推理。"""
         if not self._server_listening:
             return {"status": "ignored", "reason": "Server listening stopped"}
 
@@ -389,7 +490,7 @@ class ListenManager:
 
         # 粘句切分: 连续语流粘成的长段在内部停顿处切开, 逐句独立识别与匹配,
         # 口令不再等整段结束, 多遍口令各自触发, 混音也不再拖垮单句声纹。
-        parts = self._split_utterance(audio_np)
+        parts = self._split_utterance(audio_np, speech_segments)
         if len(parts) > 1:
             self.log(f"[分句] 长段按内部停顿切成 {len(parts)} 句")
         result = {"status": "processed", "text": ""}
@@ -425,23 +526,27 @@ class ListenManager:
 
         self.log(f"[{text}(asr{asr_ms:.0f}ms+vpr{vpr_ms:.0f}ms)]")
         prep_ms = (time.perf_counter() - t0) * 1000
-        return self._identify_and_execute(text, embedding, prep_ms=prep_ms)
+        return self._identify_and_execute(text, embedding, prep_ms=prep_ms,
+                                          utterance_s=len(audio_np) / TARGET_SAMPLE_RATE)
 
-    def _split_utterance(self, audio_np):
+    def _split_utterance(self, audio_np, speech_segments=None):
         """按内部真实停顿把长音频切成子句; 返回非空列表(至少原样一段)。
 
         句界取两段语音之间静音的中点, 切片连续覆盖原音频的每个样本,
         不丢任何音频; <200ms 的碎段(咳嗽等)并入前一句, 不单独成句。
+        speech_segments: 上游已算好的 Silero 段 (与整段复核共用一次推理)。
         """
         dur = len(audio_np) / TARGET_SAMPLE_RATE
         if dur < UTTERANCE_SPLIT_MIN_S:
             return [audio_np]
-        try:
-            from app.vad import get_speech_segments
-            segs = get_speech_segments(audio_np, sample_rate=TARGET_SAMPLE_RATE)
-        except Exception as e:
-            logger.warning(f"utterance split VAD failed, keep whole: {e}")
-            return [audio_np]
+        segs = speech_segments
+        if segs is None:
+            try:
+                from app.vad import get_speech_segments
+                segs = get_speech_segments(audio_np, sample_rate=TARGET_SAMPLE_RATE)
+            except Exception as e:
+                logger.warning(f"utterance split VAD failed, keep whole: {e}")
+                return [audio_np]
         if not segs or len(segs) < 2:
             return [audio_np]  # VAD 认为整段是一句连续语音, 不强行切
         min_gap = int(UTTERANCE_SPLIT_GAP_S * TARGET_SAMPLE_RATE)
@@ -525,7 +630,8 @@ class ListenManager:
         # 经典格式：识别文字 + 两个模型各自的耗时
         self.log(f"[{text}(asr{asr_time:.0f}ms+vpr{voiceprint_time:.0f}ms)]")
 
-        return self._identify_and_execute(text, embedding)
+        return self._identify_and_execute(
+            text, embedding, utterance_s=waveform.shape[-1] / TARGET_SAMPLE_RATE)
 
     def _fire_ir_for_prompt(self, identified_user, matched_prompt):
         """IR 发射链: 查绑定 → 防抖 → 串口发送。常规匹配路径与 KWS 命中路径共用。
@@ -562,27 +668,51 @@ class ListenManager:
         return {"type": "IR", "success": False, "error": msg}
 
     def _all_bound_prompts(self):
-        """全部用户绑定的去重提示词列表 (KWS 关键词来源)。"""
+        """全部用户绑定的去重提示词列表 (KWS 关键词来源)。
+        30s TTL 缓存: 流式字幕每条增量都会调用, 不缓存则每秒数十次 DB 读;
+        提示词/用户变更时由 invalidate_prompt_cache 一并失效。"""
+        now = time.time()
+        if self._all_bound_cache and now - self._all_bound_cache_ts < 30:
+            return self._all_bound_cache
         from app import storage
         prompts = set()
         for user in storage.get_users():
             prompts.update(storage.get_prompts(user))
-        return sorted(prompts)
+        self._all_bound_cache = sorted(prompts)
+        self._all_bound_cache_ts = now
+        return self._all_bound_cache
+
+    def _prompt_exclusive_to(self, prompt_text, username):
+        """提示词是否仅绑定在 username 名下 (他人也绑了同一提示词则 False)。"""
+        try:
+            from app import storage
+            for u in storage.get_users():
+                if u != username and prompt_text in storage.get_prompts(u):
+                    return False
+        except Exception:
+            return False
+        return True
 
     def _execute_kws_hit(self, prompt_text, source='KWS', audio=None):
-        """旁路命中 (KWS 声学 / 流式文本): 复用会话平滑的最近说话人,
+        """旁路命中 (KWS 声学 / 流式文本): 归属只信本次命中的音频声纹,
         走与常规路径相同的发射链 (防抖兜住多路重复触发)。
-        audio: 命中时刻当前句已积累的音频; 无近期说话人时就地提取声纹
-        识别归属, 让监听开始后的第一句口令也能句中即时发射。"""
+
+        audio: 命中时刻当前句已积累的音频。多用户可绑定同一提示词,
+        无条件复用"最近说话人"会把 B 的口令记到 A 头上发射 A 的红外码
+        (恶性误发), 故复用仅限两种安全情形: 本次音频声纹复核通过; 或
+        音频不可用且该提示词仅绑定在最近说话人名下 (发射结果与说话人
+        无关)。其余交由常规管线按整句归属。"""
         user = None
-        if (self._last_speaker
-                and time.time() - self._speaker_last_ts <= KWS_SPEAKER_MAX_AGE_S):
-            user = self._last_speaker
-        if not user and audio is not None and len(audio) >= 8000:  # >=0.5s 才够声纹
+        if audio is not None and len(audio) >= 8000:  # >=0.5s 才够声纹
             user = self._identify_from_audio(audio)
             if user:
-                self.log(f"[{source}] 无近期说话人, 就地声纹识别 → {user}")
-        if not user:
+                self.log(f"[{source}] 就地声纹识别 → {user}")
+        if user is None and (self._last_speaker
+                             and time.time() - self._speaker_last_ts <= KWS_SPEAKER_MAX_AGE_S
+                             and self._prompt_exclusive_to(prompt_text, self._last_speaker)):
+            user = self._last_speaker
+            self.log(f"[{source}] 音频不可用, 复用最近说话人 → {user} (提示词仅其绑定)")
+        if user is None:
             self.log(f"[{source}] 命中「{prompt_text}」, 无法归属说话人, 交由常规管线")
             return
         # 用该用户的绑定做一次模糊校验 (旁路文本可能与口令有轻微出入)
@@ -608,9 +738,16 @@ class ListenManager:
                 return None
             norm = audio_np / max_val * AUDIO_NORMALIZE_PEAK
             tensor = torch.from_numpy(norm).float().unsqueeze(0)
-            embedding = self._vp_manager.extract_embedding(tensor)
-            user = self._vp_manager.identify_speaker(
-                embedding, threshold=self.similarity_threshold)
+            # 声纹提取提交 executor: 与常规路径的 _vp_job 排队共享 GPU,
+            # 避免调用线程直接在 voiceprint RLock 上硬等一次 GPU 推理
+            embedding, _vpr_ms = self._executor.submit(self._vp_job, tensor).result(timeout=10)
+            if embedding is None:
+                return None
+            # identify_speaker 的契约是返回 (user|None, score) 元组 —— 必须解包,
+            # 否则元组被当作用户名污染 _last_speaker 并在 DB 绑定处崩掉整条旁路
+            user, _score = self._vp_manager.identify_speaker(
+                embedding, threshold=self.similarity_threshold,
+                utterance_s=len(audio_np) / TARGET_SAMPLE_RATE)
             if user:
                 now = time.time()
                 if user == self._last_speaker:
@@ -627,16 +764,10 @@ class ListenManager:
     def _match_live_prompt(self, live_text):
         """流式字幕的即时口令检出: 提示词完整出现在增量文本中才算命中
         (包含式, 不做模糊阈值 —— 句子只说了一半时模糊分不可靠)。
-        无近期说话人时对全体绑定口令做检测 (归属交给就地声纹识别)。
+        匹配面覆盖全部用户的绑定: 按"最近说话人"收窄会漏掉其他用户绑定
+        的口令; 归属由 _execute_kws_hit 按本次音频声纹判定。
         返回命中的提示词, 未命中返回 None。"""
-        user = None
-        if (self._last_speaker
-                and time.time() - self._speaker_last_ts <= KWS_SPEAKER_MAX_AGE_S):
-            user = self._last_speaker
-        if user:
-            prompts_n = [(p, pn) for p, pn, _c, _py in self._get_cached_prompts(user)]
-        else:
-            prompts_n = [(p, _t_normalize(p)) for p in self._all_bound_prompts()]
+        prompts_n = [(p, _t_normalize(p)) for p in self._all_bound_prompts()]
         if not prompts_n:
             return None
         text_n = _t_normalize(live_text)
@@ -648,10 +779,10 @@ class ListenManager:
                 return prompt
         return None
 
-    def _identify_and_execute(self, text, embedding, prep_ms=None):
+    def _identify_and_execute(self, text, embedding, prep_ms=None, utterance_s=None):
         """Shared recognition tail: speaker ID → prompt match → IR/PPT execution.
         Used by both process_audio (browser path) and process_audio_array
-        (server-capture path)."""
+        (server-capture path). utterance_s: 语句时长, 声纹分域打分用。"""
         if not text or not text.strip():
             self.log("No valid speech content")
             return {"status": "processed", "text": ""}
@@ -666,7 +797,8 @@ class ListenManager:
 
         t0 = time.perf_counter()
         identified_user, speaker_score, raw_scores = self._vp_manager.identify_speaker(
-            embedding, threshold=self.similarity_threshold, return_scores=True)
+            embedding, threshold=self.similarity_threshold, return_scores=True,
+            utterance_s=utterance_s)
         t_id = (time.perf_counter() - t0) * 1000
 
         if not identified_user and speaker_score < self.similarity_threshold:
@@ -680,7 +812,11 @@ class ListenManager:
             identified_user = self._session_smooth_speaker(raw_scores)
 
         if not identified_user:
-            self.log(f"Speaker not identified (best: {speaker_score:.4f}, threshold: {self.similarity_threshold})")
+            # top2 带用户名与分差: 声纹贴近的用户对互相打架时一眼可辨
+            ranked = sorted(raw_scores.items(), key=lambda kv: kv[1], reverse=True)
+            top2 = ', '.join(f'{u}:{s:.3f}' for u, s in ranked[:2])
+            self.log(f"Speaker not identified (threshold: {self.similarity_threshold}, "
+                     f"top2: {top2})")
             self.add_transcript(text, None)
             return {"status": "processed", "text": text, "speaker_score": speaker_score}
 
@@ -740,7 +876,7 @@ class ListenManager:
                 self.log(f"[演示] 段落跳转: 第{matched_seg['page']}页"
                          f"第{matched_seg.get('click', 0)}步 ({'OK' if success else msg})")
                 self.add_emit_log(identified_user,
-                                  f"[PPT演示] {matched_seg['anchor'][:12]}…",
+                                  f"[PPT] 演示·{matched_seg['anchor'][:12]}…",
                                   success, ir_bytes=matched_seg["page"])
                 result["actions"].append({"type": "PPT", "success": success,
                                           "page": matched_seg["page"],
@@ -924,6 +1060,7 @@ class ListenManager:
 
     def invalidate_prompt_cache(self, username=None):
         """Invalidate prompt cache so next voice command sees fresh prompts."""
+        self._all_bound_cache = []   # 全用户绑定列表同步失效
         with self._prompt_cache_lock:
             if username:
                 self._prompt_cache.pop(username, None)
@@ -951,6 +1088,11 @@ class ListenManager:
         self._highlight_cache_ts = now
         return self._highlight_cache
 
+    def invalidate_highlight_cache(self):
+        """提示词增删/改名后清高亮缓存 (与 _prompt_cache 的失效纪律对齐)。"""
+        self._highlight_cache = []
+        self._highlight_cache_ts = 0.0
+
     def get_gpu_status(self):
         return self._gpu_available
 
@@ -959,7 +1101,12 @@ class ListenManager:
     def start_server_listen(self):
         """Start capturing audio from the server's microphone."""
         with self._server_lock:
-            return self._do_start_server_listen()
+            ok, msg = self._do_start_server_listen()
+        if ok and msg != "Already server-listening":
+            # 联动: 录音开起来即自动开演示模式 (PPT 已打开时; 闩内一次性,
+            # 可在「PPT绑定」页手动关闭不被反抢)
+            self._auto_start_presentation()
+        return ok, msg
 
     def _do_start_server_listen(self):
         try:
@@ -1004,6 +1151,16 @@ class ListenManager:
 
         self._server_thread = threading.Thread(target=self._server_listen_loop, daemon=True)
         self._server_thread.start()
+
+        # 识别/执行 dispatcher: 采集循环只入队, 识别不再阻塞 VAD/KWS/字幕喂入。
+        # 代际 +1 后旧代线程在下次循环自退 (stop join 超时的残留防线)
+        self._dispatch_gen += 1
+        gen = self._dispatch_gen
+        self._segment_queue = queue.Queue(maxsize=8)
+        self._dispatch_thread = threading.Thread(
+            target=self._segment_dispatcher_loop, args=(self._segment_queue, gen),
+            daemon=True)
+        self._dispatch_thread.start()
         self.log("Server-side listening started (browser-independent)")
         return True, "Server listening started"
 
@@ -1011,6 +1168,9 @@ class ListenManager:
         """Stop server-side audio capture."""
         with self._server_lock:
             self._server_listening = False
+            with self._pres_auto_lock:
+                self._pres_auto_latch = False  # 监听会话结束: 演示联动闩复位, 再开录音重新联动
+            self._dispatch_gen += 1  # 作废当代 dispatcher: join 超时残留的旧线程自退
             if self._server_stream:
                 try:
                     self._server_stream.stop()
@@ -1022,6 +1182,11 @@ class ListenManager:
                 # M4: 单轮处理(ASR 15s+VP 10s 超时)最长约 25s，join 需覆盖
                 self._server_thread.join(timeout=30)
                 self._server_thread = None
+            if self._dispatch_thread:
+                # 收尾段已入队, 等 dispatcher 排空再返回 (同样覆盖 25s 上限);
+                # 排空条件: listening=False 且队列空, 无残留任务泄漏
+                self._dispatch_thread.join(timeout=30)
+                self._dispatch_thread = None
             self._server_volume = 0
         self.log("Server-side listening stopped")
         return True, "Server listening stopped"
@@ -1095,7 +1260,7 @@ class ListenManager:
         kws (可选): 口令热词旁路, 与断句并行消费同一音频流。
         asr_stream (可选): 流式 Paraformer 实时字幕旁路 (2pass pass-1)。"""
         chunk_samples = vad.chunk_samples
-        PRE_SPEECH_MAX = 10      # ~300ms 句前音频, 防起音被削
+        PRE_SPEECH_MAX = 20      # 句前音频环 ~2s (100ms 块 × 20), 防起音被削
         SPEECH_TAIL_SAMPLES = int(0.12 * TARGET_SAMPLE_RATE)  # 句尾保留少量余量
         MAX_DURATION_S = VAD_MAX_SPEECH_MS / 1000.0  # 与浏览器通道一致(8s)
 
@@ -1135,14 +1300,14 @@ class ListenManager:
                     logger.warning(f"FSMN-VAD feed failed: {e}")
                     self.log("FSMN-VAD 流式异常, 本次监听回退两段式断句")
                     if speaking and speech_chunks:
-                        self._dispatch_server_segment(np.concatenate(speech_chunks))
+                        self._enqueue_work('segment', np.concatenate(speech_chunks))
                     return self._server_listen_loop_silero()
 
                 if kws is not None:
                     try:
                         for hit_prompt in kws.feed(chunk):
                             snap = np.concatenate(speech_chunks) if speaking and speech_chunks else None
-                            self._execute_kws_hit(hit_prompt, audio=snap)
+                            self._enqueue_work('kws', (hit_prompt, 'KWS', snap))
                     except Exception as e:
                         logger.warning(f"KWS feed failed: {e}")
                         self.log("[KWS] 流式异常, 本次监听停用热词旁路")
@@ -1161,7 +1326,7 @@ class ListenManager:
                                 if hit:
                                     live_fired = True
                                     snap = np.concatenate(speech_chunks) if speaking and speech_chunks else None
-                                    self._execute_kws_hit(hit, source='流式', audio=snap)
+                                    self._enqueue_work('kws', (hit, '流式', snap))
                             # 演示模式锚点先行跳页: 锚点完整出现在字幕中即跳,
                             # 不等断句确认; pass-2 的重复匹配由 forward_only 去重
                             if not live_anchored and self._presentation_manager is not None:
@@ -1172,15 +1337,8 @@ class ListenManager:
                                     seg = self._presentation_manager.handle_live_text(
                                         live_text, username=recent)
                                     if seg:
-                                        live_anchored = True
-                                        ok, msg = self._ppt_goto(
-                                            seg["page"], seg.get("click", 0))
-                                        self.log(f"[演示] 流式先行跳转: 第{seg['page']}页"
-                                                 f"第{seg.get('click', 0)}步 ({'OK' if ok else msg})")
-                                        self.add_emit_log(
-                                            recent or '',
-                                            f"[PPT演示·流式] {seg['anchor'][:12]}…",
-                                            ok, ir_bytes=seg["page"])
+                                        live_anchored = True  # 先置位防同句重复入队
+                                        self._enqueue_work('anchor', (seg, recent))
                                 except Exception as e:
                                     logger.warning(f"live anchor error: {e}")
                     except Exception as e:
@@ -1202,7 +1360,7 @@ class ListenManager:
                         live_fired = False
                         live_anchored = False
                         self._ws_push("live_text", {"text": ""})
-                        self._dispatch_server_segment(total[:end_idx])
+                        self._enqueue_work('segment', total[:end_idx])
 
                 if speaking:
                     total_samples = sum(len(c) for c in speech_chunks)
@@ -1214,9 +1372,9 @@ class ListenManager:
                         live_fired = False
                         live_anchored = False
                         self._ws_push("live_text", {"text": ""})
-                        self._dispatch_server_segment(total)
+                        self._enqueue_work('segment', total)
 
-        # 收尾: 停止监听时冲掉残余音频, 最后一句话不丢
+        # 收尾: 停止监听时冲掉残余音频, 最后一句话不丢 (入队, dispatcher 排空)
         try:
             if len(pending) > 0:
                 events = vad.feed(pending, is_final=True)
@@ -1226,13 +1384,13 @@ class ListenManager:
                         speech_chunks = list(pre_speech_chunks)
                     elif kind == 'end' and speaking:
                         total = np.concatenate(speech_chunks)
-                        self._dispatch_server_segment(total)
+                        self._enqueue_work('segment', total)
                         speech_chunks = []
                         speaking = False
         except Exception as e:
             logger.warning(f"FSMN-VAD final flush failed: {e}")
         if speaking and speech_chunks:
-            self._dispatch_server_segment(np.concatenate(speech_chunks))
+            self._enqueue_work('segment', np.concatenate(speech_chunks))
         self._ws_push("live_text", {"text": ""})  # 停止监听: 清掉页面上的实时字幕行
 
     def _server_listen_loop_silero(self):
@@ -1316,7 +1474,7 @@ class ListenManager:
                 speech_chunks.clear()
                 speaking = False
                 silence_chunks = 0
-                self._dispatch_server_segment(total)
+                self._enqueue_work('segment', total)
 
     def _dispatch_server_segment(self, total):
         """段级守门 + 分发, 两种断句后端 (FSMN/Silero) 共用:
@@ -1328,17 +1486,77 @@ class ListenManager:
         seg_peak = float(np.max(np.abs(total))) if total.size else 0.0
         if seg_peak < 0.01:
             return
-        # 整段 Silero 复核：能量 VAD 只判断起止，环境噪音(风扇等)也会
-        # 成段送 ASR，SenseVoice 对噪音会产生流畅的乱码幻觉转录刷屏。
-        # 发送前用 Silero 检查整段是否真的含语音，不含则丢弃。
+        # 整段 Silero 一次扫描: 同时产出降噪过滤(语音占比)与分句段边界,
+        # 取代原先 is_speech + get_speech_segments 的两遍全段窗口推理。
+        # 环境噪音(风扇等)会成段送 ASR, SenseVoice 对噪音会产生流畅的
+        # 乱码幻觉转录刷屏, 占比过低的段在这里丢弃。
         try:
-            from app.vad import is_speech
-            has_speech, ratio = is_speech(total, sample_rate=TARGET_SAMPLE_RATE, threshold=0.4)
-            if not has_speech:
+            from app.vad import get_speech_segments
+            segs = get_speech_segments(total, sample_rate=TARGET_SAMPLE_RATE, threshold=0.4)
+        except Exception:
+            segs = None  # Silero 不可用时退回原行为（不过滤, 分句内部再试）
+        if segs is not None:
+            speech_samples = sum(s['end'] - s['start'] for s in segs)
+            ratio = speech_samples / len(total) if len(total) else 0.0
+            if not segs or ratio <= 0.05:
                 self.log(f"VAD filtered noise segment ({duration:.1f}s, ratio={ratio:.2f})")
                 return
-        except Exception:
-            pass  # Silero 不可用时退回原行为（不做过滤）
 
         self.log(f"Server audio: {duration:.1f}s")
-        self.process_audio_array(total)
+        self.process_audio_array(total, speech_segments=segs)
+
+    def _enqueue_work(self, kind, payload):
+        """识别/执行任务入队 (采集线程调用, 永不阻塞采集)。
+        队满丢最旧 —— 与音频缓冲溢出同策略, 过载时保实时性。"""
+        try:
+            self._segment_queue.put_nowait((kind, payload))
+        except queue.Full:
+            try:
+                self._segment_queue.get_nowait()
+            except Exception:
+                pass
+            try:
+                self._segment_queue.put_nowait((kind, payload))
+            except Exception:
+                pass
+            self.log("识别队列积压, 丢弃最旧任务 (系统过载)")
+
+    def _segment_dispatcher_loop(self, seg_queue, gen):
+        """识别/执行专用线程: ASR 等待、PPT COM/桥跳转、就地声纹都在这里跑,
+        采集循环不被阻塞, 识别期间 VAD/KWS/字幕继续喂入。
+        退出条件: 监听已停止且队列排空 (保证收尾段不丢); 或代际更替——
+        stop join 超时残留的旧线程必须退出, 严禁与新一代线程并发消费。"""
+        while True:
+            try:
+                kind, payload = seg_queue.get(timeout=0.2)
+            except queue.Empty:
+                if not self._server_listening or self._dispatch_gen != gen:
+                    break
+                continue
+            if self._dispatch_gen != gen:
+                break
+            try:
+                if kind == 'segment':
+                    self._dispatch_server_segment(payload)
+                elif kind == 'kws':
+                    prompt_text, source, audio = payload
+                    self._execute_kws_hit(prompt_text, source=source, audio=audio)
+                elif kind == 'anchor':
+                    self._handle_live_anchor(payload)
+                else:
+                    logger.warning(f"unknown dispatcher task kind: {kind}")
+            except Exception as e:
+                logger.error(f"dispatcher task {kind} failed: {e}")
+
+    def _handle_live_anchor(self, payload):
+        """流式锚点先行跳页 (dispatcher 线程执行, COM/桥调用不阻塞采集)。"""
+        seg, recent = payload
+        try:
+            ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0))
+            self.log(f"[演示] 流式先行跳转: 第{seg['page']}页"
+                     f"第{seg.get('click', 0)}步 ({'OK' if ok else msg})")
+            self.add_emit_log(recent or '',
+                              f"[PPT] 演示·流式·{seg['anchor'][:12]}…",
+                              ok, ir_bytes=seg["page"])
+        except Exception as e:
+            logger.warning(f"live anchor error: {e}")

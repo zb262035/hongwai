@@ -66,8 +66,8 @@ function addEmitLogEntry(data) {
     let statusText, actionInfo;
 
     if (isPPT) {
-        statusText = data.success ? 'PPT跳转成功' : 'PPT跳转失败';
-        actionInfo = data.ir_bytes ? `<div>跳转到: 第 ${escapeHtml(String(data.ir_bytes))} 页</div>` : '';
+        statusText = data.success ? 'PPT切换成功' : 'PPT切换失败';
+        actionInfo = data.ir_bytes ? `<div>切换到: 第 ${escapeHtml(String(data.ir_bytes))} 页</div>` : '';
     } else {
         statusText = data.success ? '红外发射成功' : '红外发射失败';
         actionInfo = data.ir_bytes ? `<div>发送: ${escapeHtml(String(data.ir_bytes))} 字节</div>` : '';
@@ -585,6 +585,8 @@ async function startVADRecording() {
                 recordingChunks = [];
 
                 if (blob.size > 1000) {
+                    // 队列封顶: 服务端停摆时防止每段 >100KB 的 blob 无限堆积
+                    while (pendingAudioQueue.length >= 8) pendingAudioQueue.shift();
                     pendingAudioQueue.push(blob);
                     processAudioQueue();
                 }

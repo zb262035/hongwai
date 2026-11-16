@@ -71,7 +71,9 @@ class HtmlPptManager:
     # --- 命令下发 ---
 
     def _send(self, payload: dict) -> tuple:
-        """线程安全发送: 管线线程用 run_coroutine_threadsafe; 已在事件循环则直接发。"""
+        """线程安全发送: 管线线程用 run_coroutine_threadsafe; 已在事件循环则直接发。
+        超时 0.3s: 局域网内 send_json 正常 <10ms; 跳页是 best-effort,
+        不让演示页卡顿把识别/采集线程挂住 3s。"""
         with self._lock:
             ws, loop = self._ws, self._loop
         if ws is None:
@@ -79,7 +81,7 @@ class HtmlPptManager:
         try:
             fut = asyncio.run_coroutine_threadsafe(
                 ws.send_json(payload), loop)
-            fut.result(timeout=3)
+            fut.result(timeout=0.3)
             return True, "ok"
         except Exception as e:
             logger.warning(f"bridge send failed: {e}")

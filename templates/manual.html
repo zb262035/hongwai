@@ -140,6 +140,7 @@
     <h1>手动保底控制台</h1>
     <div class="sub">语音识别失效时的备用操控入口 · 直接发射红外 / 控制 PPT</div>
   </div>
+  <a href="/selfcheck.html" style="color:var(--accent);text-decoration:none;font-size:13px;margin-right:14px">自检控制台</a>
   <div class="pill" id="serialPill"><span class="dot"></span><span id="serialPillText">串口检测中…</span></div>
 </header>
 
@@ -199,6 +200,19 @@
     <div class="status-line" id="pptStatus">PPT 状态: 检测中…</div>
   </section>
 
+  <!-- PPT 演示进度 (与主控台绑定界面同款: 总进度 / 下一关键词 / 已触发 / 当前页) -->
+  <section class="card">
+    <h2>PPT 演示进度 <span class="tag">按实际页码 · 只认关键词</span></h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.88rem;margin-bottom:4px">
+      <span>📈 总进度</span><span id="presDeckText" style="color:var(--muted)">检测中…</span>
+    </div>
+    <div style="height:12px;background:rgba(128,128,128,.2);border-radius:6px;overflow:hidden;margin-bottom:10px">
+      <div id="presDeckFill" style="height:100%;width:0%;background:#3B82F6;transition:width .3s"></div>
+    </div>
+    <div class="status-line" id="presNextLine">下一关键词: —</div>
+    <div class="status-line" id="presHitLine">已触发: —</div>
+  </section>
+
   <!-- 实时日志 -->
   <section class="card">
     <h2>实时日志 <span class="tag">与主控台同款 · 转录 / 发射 / 系统</span></h2>
@@ -222,11 +236,14 @@
 
 <div id="toasts"></div>
 
+<script src="/static/js/log-panel.js?v=20260918g"></script>
 <script>
 'use strict';
 let currentUser = null;
 // 外部设置的后端地址: '' = 与本页面同源; 否则 http(s)://host:port, 持久化在 localStorage
 let apiBase = localStorage.getItem('manual_api_base') || '';
+// 实时日志面板 (log-panel.js) 的后端地址: 切换后端时同步更新
+window.__logApi = { base: apiBase };
 
 async function api(path, opts = {}) {
   const resp = await fetch(apiUrl(path), {
@@ -408,7 +425,8 @@ async function sendIR(btn, prompt, hex) {
 async function pptStep(dir) {
   try {
     const d = await api(`/api/ppt/${dir === 'next' ? 'next_step' : 'prev_step'}`, { method: 'POST' });
-    toast(d.message || (dir === 'next' ? '已下一页' : '已上一页'), 'success');
+    toast(d.message || (dir === 'next' ? '已下一页' : '已上一页'),
+          d.status === 'success' ? 'success' : 'error');
   } catch (e) { toast(`翻页失败: ${e.message}`, 'error'); }
   pollPptStatus();
 }
@@ -418,7 +436,7 @@ async function pptJump() {
   if (!page || page < 1) return toast('请输入有效页码', 'error');
   try {
     const d = await api('/api/ppt/jump', { method: 'POST', body: { page } });
-    toast(d.message || `已跳转第 ${page} 页`, 'success');
+    toast(d.message || `已跳转第 ${page} 页`, d.status === 'success' ? 'success' : 'error');
   } catch (e) { toast(`跳转失败: ${e.message}`, 'error'); }
   pollPptStatus();
 }
@@ -454,212 +472,62 @@ async function loadPptBindings() {
   } catch (e) { /* 静默: 绑定为空是常态 */ }
 }
 
+/* ---------- PPT 演示进度: 总进度/下一关键词/已触发/当前页 (与主控台绑定界面同款) ---------- */
+let _presPollBusy = false;
+async function pollPresStatus() {
+  if (_presPollBusy) return;  // in-flight 守卫: 防慢响应堆叠/乱序覆盖
+  _presPollBusy = true;
+  try {
+    const [ppt, d] = await Promise.all([
+      api('/api/ppt_status').catch(() => null),
+      api('/api/presentation/status').catch(() => null),
+    ]);
+    const fill = document.getElementById('presDeckFill');
+    const txt = document.getElementById('presDeckText');
+    if (ppt && ppt.running && ppt.current_slide && ppt.total_slides) {
+      fill.style.width = Math.round(ppt.current_slide / ppt.total_slides * 100) + '%';
+      txt.textContent = `第 ${ppt.current_slide} / ${ppt.total_slides} 页 · ${ppt.slideshow_active ? '放映中' : '编辑模式'}`;
+    } else {
+      fill.style.width = '0%';
+      txt.textContent = 'PPT 未打开（打开 WPS/PowerPoint 文稿后自动显示）';
+    }
+    const nextLine = document.getElementById('presNextLine');
+    const hitLine = document.getElementById('presHitLine');
+    if (d && d.active) {
+      const nu = d.next_up;
+      nextLine.textContent = nu
+        ? `下一关键词: 「${nu.anchor}」· ${nu.username || '?'} → 第${nu.page}页`
+        : '下一关键词: （全部台词已播完）';
+      const segsDone = Math.min(d.current + 1, d.total);
+      hitLine.textContent = `已触发: ${segsDone}/${d.total} 段` +
+        (d.last_matched ? ` · 最近命中: 「${String(d.last_matched).slice(0, 12)}…」` : '');
+    } else {
+      nextLine.textContent = '下一关键词: —（演示未开启）';
+      hitLine.textContent = d && d.total ? `已触发: 0/${d.total} 段（演示未开启）` : '已触发: —';
+    }
+  } catch (e) { /* 查询失败保留最近状态 */ }
+  finally { _presPollBusy = false; }
+}
+
 async function pollPptStatus() {
   const el = document.getElementById('pptStatus');
   try {
     const s = await api('/api/ppt_status');
-    if (!s.running) { el.textContent = 'PPT 状态: PowerPoint 未运行'; return; }
+    if (!s.running) { el.textContent = 'PPT 状态: PowerPoint/WPS 未运行'; return; }
     const parts = [`演示文稿: ${s.presentation_name || '未知'}`];
     if (s.total_slides) parts.push(`共 ${s.total_slides} 页`);
-    parts.push(s.slideshow_active ? '放映中' : '未放映');
+    if (s.slideshow_active) parts.push('放映中');
+    else if (s.current_slide) parts.push(`编辑模式·第${s.current_slide}页`);
+    else parts.push('未放映');
     el.textContent = 'PPT 状态: ' + parts.join(' · ');
   } catch (e) { el.textContent = 'PPT 状态: 获取失败'; }
 }
 
-/* ---------- 实时日志 (与主界面同源: /ws/logs JSON 推送 + /api/logs 轮询, WS 断开时走 HTTP 回退) ---------- */
-let logWebSocket = null;
-let logWsReconnectAttempts = 0;
-const MAX_LOG_WS_RECONNECT = 10;
-
-function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML.replace(/'/g, '&#39;').replace(/"/g, '&quot;');
-}
-
-function escapeRegex(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-
-function highlightPrompt(text, prompt) {
-  if (!prompt) return escapeHtml(text);
-  const safeText = escapeHtml(text);
-  const safePrompt = escapeHtml(prompt);
-  return safeText.replace(new RegExp(`(${escapeRegex(safePrompt)})`, 'gi'), '<span class="highlight-prompt">$1</span>');
-}
-
-function buildTranscriptEntry(entry, timestamp) {
-  const div = document.createElement('div');
-  div.className = 'transcript-entry';
-  let html = `<span class="time">[${timestamp}]</span> ` +
-    (entry.matched_prompt ? highlightPrompt(entry.text, entry.matched_prompt) : escapeHtml(entry.text || ''));
-  if (entry.status === 'executed') {
-    div.style.color = 'var(--success)';
-    const actionTexts = (entry.actions || []).map(a =>
-      a.type === 'IR' && a.success ? '红外发射'
-      : a.type === 'PPT' && a.success ? `PPT跳转第${a.page}页` : null).filter(Boolean);
-    html += actionTexts.length
-      ? ` <strong>→ ${actionTexts.join(' + ')} (${escapeHtml(entry.user || '')})</strong>`
-      : ` <strong>→ 指令已执行 (${escapeHtml(entry.user || '')})</strong>`;
-  } else if (entry.status === 'no_binding') {
-    div.style.color = 'var(--warn)';
-    html += ` <strong>→ 未绑定红外码或PPT</strong>`;
-  } else if (entry.user) {
-    html += ` <span style="color:#888">(识别: ${escapeHtml(entry.user)})</span>`;
-  }
-  div.innerHTML = html;
-  return div;
-}
-
-function addEmitLogEntry(data) {
-  const box = document.getElementById('emit-log-content');
-  const entry = document.createElement('div');
-  entry.className = `emit-entry ${data.success ? 'success' : 'failed'}`;
-  const isPPT = data.prompt && data.prompt.startsWith('[PPT]');
-  const statusText = isPPT
-    ? (data.success ? 'PPT跳转成功' : 'PPT跳转失败')
-    : (data.success ? '红外发射成功' : '红外发射失败');
-  const actionInfo = data.ir_bytes
-    ? `<div>${isPPT ? `跳转到: 第 ${escapeHtml(String(data.ir_bytes))} 页` : `发送: ${escapeHtml(String(data.ir_bytes))} 字节`}</div>`
-    : '';
-  entry.innerHTML = `
-    <div><span class="emit-time">[${new Date().toLocaleTimeString()}]</span>
-      <span class="emit-status">${data.success ? '✅' : '❌'} ${statusText}</span></div>
-    <div>用户: <span class="emit-user">${escapeHtml(data.user || '-')}</span></div>
-    <div>关键词: <span class="emit-prompt">${escapeHtml((data.prompt || '-').replace('[PPT] ', ''))}</span></div>
-    ${actionInfo}
-    ${data.error ? `<div style="color:red">错误: ${escapeHtml(data.error)}</div>` : ''}`;
-  box.insertBefore(entry, box.firstChild);
-  box.scrollTop = 0;
-  while (box.children.length > 30) box.removeChild(box.lastChild);
-}
-
-function connectLogWebSocket() {
-  if (logWebSocket && logWebSocket.readyState === WebSocket.OPEN) return;
-  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  logWebSocket = new WebSocket(`${protocol}//${wsHost()}/ws/logs`);
-  logWebSocket.onmessage = (event) => {
-    for (const line of event.data.split('\n')) {
-      if (!line.startsWith('\x00JSON:')) continue;
-      try {
-        const msg = JSON.parse(line.substring(6));
-        if (msg.type === 'transcript' && msg.data) {
-          const box = document.getElementById('transcript-content');
-          box.prepend(buildTranscriptEntry(msg.data, new Date().toLocaleTimeString()));
-          box.scrollTop = 0;
-          while (box.children.length > 50) box.removeChild(box.lastChild);
-        } else if (msg.type === 'live_text') {
-          // 流式字幕 (2pass pass-1): 句中实时增长, 句尾清空转正
-          const el = document.getElementById('live-caption');
-          const t = (msg.data && msg.data.text) || '';
-          el.textContent = t ? `⏳ ${t}` : '';
-          el.style.display = t ? 'block' : 'none';
-        } else if (msg.type === 'emit_log' && msg.data) {
-          if (msg.data.username && !msg.data.user) msg.data.user = msg.data.username;
-          addEmitLogEntry(msg.data);
-        }
-      } catch (e) { /* 忽略畸形推送行 */ }
-    }
-  };
-  logWebSocket.onopen = () => { logWsReconnectAttempts = 0; };
-  logWebSocket.onclose = (event) => {
-    logWebSocket = null;
-    if (event.code === 1000 || event.code === 1001) return;
-    if (logWsReconnectAttempts >= MAX_LOG_WS_RECONNECT) return;
-    const delay = Math.min(5000 * Math.pow(1.5, logWsReconnectAttempts), 30000);
-    logWsReconnectAttempts++;
-    setTimeout(connectLogWebSocket, delay);
-  };
-}
-
-async function clearTranscript() {
-  await api('/api/clear_transcript', { method: 'POST', body: {} }).catch(() => {});
-  document.getElementById('transcript-content').innerHTML = '';
-}
-
-async function clearEmitLog() {
-  await api('/api/clear_emit_log', { method: 'POST', body: {} }).catch(() => {});
-  document.getElementById('emit-log-content').innerHTML = '';
-}
-
-async function fetchLogs() {
-  try {
-    const logWsConnected = logWebSocket && logWebSocket.readyState === WebSocket.OPEN;
-    const requests = [fetch(apiUrl('/api/logs'))];
-    if (!logWsConnected) {
-      requests.push(fetch(apiUrl('/api/get_transcript')));
-      requests.push(fetch(apiUrl('/api/get_emit_logs')));
-    }
-    const responses = await Promise.all(requests);
-    const logsRes = responses[0];
-    const transcriptRes = logWsConnected ? null : responses[1];
-    const emitRes = logWsConnected ? null : responses[2];
-
-    // 系统日志 (/api/logs, 最新在前): 差量前插, 与主界面一致
-    if (logsRes.ok) {
-      const logs = (await logsRes.json()).logs || [];
-      const box = document.getElementById('log-content');
-      const keyOf = l => `${l.time || ''}|${l.message || ''}`;
-      const newTop = logs.length ? keyOf(logs[0]) : '';
-      if (box && box.dataset.lastTop !== newTop) {
-        const prevTop = box.dataset.lastTop;
-        let i = 0;
-        if (prevTop) { while (i < logs.length && keyOf(logs[i]) !== prevTop) i++; }
-        if (i > 0 && i <= 30) {
-          for (let k = i - 1; k >= 0; k--) {
-            const div = document.createElement('div');
-            div.innerText = `[${logs[k].time || ''}] ${logs[k].message || ''}`;
-            box.insertBefore(div, box.firstChild);
-          }
-        } else {
-          box.innerHTML = '';
-          logs.slice(0, 100).forEach(log => {
-            const div = document.createElement('div');
-            div.innerText = `[${log.time || ''}] ${log.message || ''}`;
-            box.appendChild(div);
-          });
-        }
-        while (box.children.length > 100) box.removeChild(box.lastChild);
-        box.dataset.lastTop = newTop;
-        box.scrollTop = 0;
-      }
-    }
-
-    // 转录回退 (WS 断开时): 服务端列表最新在前, 顺序渲染后最新仍在顶部
-    if (transcriptRes && transcriptRes.ok) {
-      const entries = (await transcriptRes.json()).transcript || [];
-      const box = document.getElementById('transcript-content');
-      const signature = entries.length ? `${entries[0].time}|${entries[0].text || ''}` : '';
-      if (box && entries.length > 0 && box.dataset.lastSig !== signature) {
-        box.innerHTML = '';
-        entries.forEach(entry => box.appendChild(buildTranscriptEntry(entry, entry.time || '')));
-        box.dataset.lastSig = signature;
-      }
-    }
-
-    // 发射日志回退 (WS 断开时): 最新在前, 倒序插入使最新在顶
-    if (emitRes && emitRes.ok) {
-      const entries = (await emitRes.json()).emit_logs || [];
-      const box = document.getElementById('emit-log-content');
-      const signature = entries.length ? `${entries[0].time}|${entries[0].prompt || ''}` : '';
-      if (box && entries.length > 0 && box.dataset.lastSig !== signature) {
-        box.innerHTML = '';
-        entries.slice().reverse().forEach(entry => {
-          if (entry.username && !entry.user) entry.user = entry.username;
-          addEmitLogEntry(entry);
-        });
-        box.dataset.lastSig = signature;
-      }
-    }
-  } catch (e) { /* 轮询失败等下一拍 */ }
-}
+/* ---------- 实时日志面板: 渲染/WS/轮询逻辑在 static/js/log-panel.js (与主控台共用) ---------- */
 
 /* ---------- 外部设置: 后端地址(外部端口) + 监听设备(服务器录音设备, 与主界面同源) ---------- */
 function apiUrl(path) {
   return apiBase ? apiBase.replace(/\/+$/, '') + path : path;
-}
-
-function wsHost() {
-  if (!apiBase) return location.host;
-  try { return new URL(apiBase).host; } catch (e) { return location.host; }
 }
 
 function renderApiBaseStatus() {
@@ -673,15 +541,11 @@ function applyApiBase() {
   if (v && !/^https?:\/\/[^/]+$/i.test(v)) return toast('地址格式应为 http://IP:端口', 'error');
   apiBase = v;
   localStorage.setItem('manual_api_base', v);
+  window.__logApi.base = apiBase;  // 日志面板同源切换
   renderApiBaseStatus();
   // 后端切换: 页内状态全部作废, 重连 WS 并从新后端重新拉取
-  if (logWebSocket) { logWebSocket.close(); logWebSocket = null; }
-  ['transcript-content', 'emit-log-content', 'log-content'].forEach(id => {
-    const b = document.getElementById(id);
-    b.innerHTML = '';
-    delete b.dataset.lastTop;
-    delete b.dataset.lastSig;
-  });
+  closeLogWebSocket();
+  resetLogPanelState();
   currentUser = null;
   lastUsersSig = '';
   lastIRSig = '';
@@ -790,10 +654,11 @@ pollPptStatus();
 connectLogWebSocket();
 setInterval(fetchLogs, 1000);
 setInterval(pollPptStatus, 3000);
+setInterval(pollPresStatus, 2000);
+pollPresStatus();
 setInterval(syncAll, 5000);
 setInterval(() => api('/api/com_ports_all').then(d => renderSerialStatus(d.status)).catch(() => {}), 5000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) syncAll(); });
-window.addEventListener('beforeunload', () => { if (logWebSocket) logWebSocket.close(); });
 </script>
 </body>
 </html>

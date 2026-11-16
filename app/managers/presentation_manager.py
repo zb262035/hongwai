@@ -1,15 +1,19 @@
 """演示模式：固定台词脚本驱动 PPT 帧级同步（页码 + 动画步数）。
 
 竞赛场景设计:
-- 台词固定且顺序 → 锚点候选集永远只有"下一段"，单候选可用宽松阈值,
-  长句容错远优于全量绑定互比
-- 声纹门控由识别管线保证（仅注册用户进入本管理器）
-- 非台词内容匹配不上任何候选 → 静默忽略，不会误翻页
-- 状态机: active + pointer(当前已完成的段序号, -1 表示尚未开始)
+- **单一关键词时间线**: 全部讲者的台词段合并为一条按页码排序的时间线,
+  识别只认关键词、不区分说话人 (不需要声纹), 谁念到就切谁的页;
+- 严格逐段推进: 每个关键词只生效一次 (已命中/已被翻页跳过即失效),
+  页码只向前、目标页须在当前实际页前方 0~window 页 (默认 1) ——
+  第一步到第二步, 绝不第一步跳到第四步;
+- 全局进度 = PPT 实际页码 (`_deck_page`): 语音命中立即更新, 翻页笔/鼠标
+  人工翻页经 0.5s×2 漂移确认后采纳, 并把翻过的页里未命中的段标记跳过;
+- 非台词内容匹配不上任何候选 → 静默忽略, 不会误翻页
+- 状态机: active + `_progress`(合并时间线已完成的段序号, -1=尚未开始)
 
 扩展能力:
-- 物理翻页漂移对齐: 后台轮询实际 (页,步), 演讲者用翻页器手动推进后
-  自动重锚进度 (连续两次采样一致才生效, 过滤语音跳转的瞬态)
+- 物理翻页漂移对齐: 后台轮询实际 (页,步), 翻页笔手动推进后自动重锚进度
+  (连续两次采样一致才生效, 过滤语音跳转的瞬态)
 - 排练生成脚本: 排练时记录 转录流 + 翻页事件 两条时间线, 结束后对齐
   自动生成 段落/页码/步数 + 区分度优选锚点, 人工复核后保存
 - dry_run 排练评分: 全流程匹配记分但不实际跳转, 赛前暴露弱锚点
@@ -31,6 +35,9 @@ _NORMALIZE_RE = re.compile(r'[^一-龥a-zA-Z0-9]')
 # 短锚点(<=4字)要求子串命中防误触; 长锚点默认阈值(每段可单独覆盖)
 DEFAULT_THRESHOLD = 0.65
 SUBSTRING_ONLY_MAX_LEN = 4
+# 漏字通道仅对 >=6 字的锚点启用——过短的锚点漏一字就面目全非, 极易误触。
+# 阈值统一控制错误预算: 可错字数 = 可漏字数 = floor(锚点字数 × (1 - 阈值))
+OMIT_MIN_ANCHOR_LEN = 6
 
 # 轮询间隔(秒): 翻页事件捕获 + 漂移对齐共用; 漂移需连续两次一致防瞬态
 POLL_INTERVAL_S = 0.5
@@ -48,25 +55,37 @@ def _normalize(text: str) -> str:
 
 
 def _match_score(text_n: str, anchor_n: str) -> float:
-    """台词锚点在长句中的健壮相似度: 子串=1.0;
-    否则取 max(整句相似度, 锚点长度滑窗的最高相似度) —— 台词嵌在
-    更长的自然语句中(前后带多余字)时, 整句比对会被稀释, 滑窗补足。"""
+    """台词锚点在长句中的健壮相似度 (错字口径): 子串=1.0;
+    否则取 max(整句相似度, 锚点长度滑窗的最高相似度)。"""
+    return _match_scores(text_n, anchor_n)[0]
+
+
+def _match_scores(text_n: str, anchor_n: str):
+    """返回 (score, matched):
+    - score 错字相似度: 子串=1.0; 否则 max(整句相似度, 锚点长度滑窗最高相似度)
+      —— 台词嵌在更长自然语句里时整句比对被稀释, 滑窗补足;
+    - matched 说话文本按顺序覆盖的锚点字数 (漏字口径: 锚点字数 - matched
+      = 漏掉的锚点字数, 对句首句尾多余字免疫)。"""
+    if not anchor_n:
+        return 0.0, 0
     if anchor_n in text_n:
-        return 1.0
-    full = SequenceMatcher(None, text_n, anchor_n).ratio()
+        return 1.0, len(anchor_n)
+    sm = SequenceMatcher(None, text_n, anchor_n)
+    score = sm.ratio()
+    matched = sum(b.size for b in sm.get_matching_blocks())
     if len(text_n) <= len(anchor_n) + 2:
-        return full  # 文本不比锚点长多少, 整句比对即可
-    best_window = 0.0
+        return score, matched  # 文本不比锚点长多少, 整句比对即可
+    best = score
     la, lt = len(anchor_n), len(text_n)
     step = max(1, la // 2)
     for i in range(0, max(1, lt - la + 1), step):
         window = text_n[i:i + la + 2]  # 略长于锚点的窗口容错
         r = SequenceMatcher(None, window, anchor_n).ratio()
-        if r > best_window:
-            best_window = r
-            if best_window > 0.95:
+        if r > best:
+            best = r
+            if best > 0.95:
                 break
-    return max(full, best_window)
+    return best, matched
 
 
 def _char_overlap_ratio(a: str, b: str) -> float:
@@ -83,14 +102,14 @@ class PresentationManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._active = False
-        self._active_user = None   # 演示绑定的用户; None=任意注册用户(多角色模式)
-        self._current_page = None  # 进度锚点页(最近一次跳转目标); None=未锚定,首次命中不受窗口限制
-        self._current_click = 0    # 进度锚点动画步
-        self._window = 2           # 进度窗口页数: 前进模式下限前方N页, 窗口模式下限±N页; 0=不限
-        self._forward_only = True  # 跟随前进模式: 进度只向前(目标(页,步)必须大于当前), 永不回退
-        self._user_progress = {}   # username -> 该用户脚本内已命中的最大段序号(只增不减)
-        self._pointer = -1          # 已到达(命中过)的最大段序号; -1=尚未开始
-        self._segments = []         # [{anchor, page, click, threshold}] 内存快照
+        self._active_user = None   # 兼容保留(仅状态展示用), 匹配不区分说话人
+        self._progress = -1        # 合并时间线指针: 已命中的最大段序号(只增不减); -1=尚未开始
+        self._pres_speaker = None  # 最近命中段的归属角色 (仅展示)
+        self._deck_page = None     # 全局进度 = PPT 实际页码 (跳页立即更新, 人工翻页经漂移确认后采纳)
+        self._window = 1           # 前进窗口: 目标页须在当前页前方 0~window 页; 0=不限页(仍只向前)
+        self._forward_only = True  # 进度只向前, 永不回退 (不可回退是硬语义)
+        self._max_step = 1         # 兼容保留: 前进窗口已把每次命中限制在前方 window 页内
+        self._merged = []          # 合并时间线快照: 全部用户的段按页码排序
         self._last_matched = None   # 最近命中的锚点文本
         # --- 扩展状态 ---
         self._ppt_manager = None
@@ -99,7 +118,7 @@ class PresentationManager:
         self._voice_paused = False      # 导播屏暂停语音跟页
         self._bridge_sticky = False     # 以 HTML 桥开局: 桥断线时冻结跳转, 不回退 COM
         self._near_miss = None          # {position, anchor, page, click, score, ts}
-        self._near_miss_streak = {}     # {position: 上次边际分} 连续命中且分数上升自动确认
+        self._near_miss_streak = {}     # {position: 上次边际分} 连续命中且分数不降自动确认
         self._dry_run_stats = None      # {"hits":{}, "near":{}, "scores":{}, "suppressed":n, "started_at":t}
         # --- 排练录制 ---
         self._rehearsing = False
@@ -116,29 +135,58 @@ class PresentationManager:
         self._ppt_manager = ppt_manager
         self._html_ppt_manager = html_ppt_manager
 
+    def _get_merged_cached(self):
+        """匹配热路径取合并时间线: 流式增量 ~100ms 一次、逐句 pass-2 各一次,
+        缓存免去每次 SQLite 查询; 保存脚本与开停演示时失效。"""
+        if not self._merged:
+            merged = storage.get_presentation_segments()
+            merged.sort(key=lambda s: (int(s["page"]), s.get("username", ""),
+                                       int(s.get("position", 0))))
+            self._merged = merged
+        return self._merged
+
     # --- 脚本管理 ---
 
     def get_script(self, username=None):
-        with self._lock:
-            if self._segments and (username is None or username == self._active_user):
-                return list(self._segments)
-        return storage.get_presentation_segments(username)
+        """兼容保留: 返回合并时间线 (username 忽略)。"""
+        return list(self._get_merged_cached())
 
-    def save_script(self, segments, username=''):
-        # 锚点过短(<4个有效字符)时子串匹配极易误触, 保存阶段直接拦截
+    @staticmethod
+    def _check_anchor_lengths(segments):
+        """锚点过短(<4个有效字符)时子串匹配极易误触, 保存阶段直接拦截。"""
         for i, seg in enumerate(segments):
             anchor_n = _normalize(str(seg.get("anchor", "")))
             if len(anchor_n) < 4:
-                return False, (f"第 {i + 1} 段锚点太短（归一化后仅 {len(anchor_n)} 字，"
-                               f"至少 4 字，建议 6~12 字独有片段）")
+                return (f"第 {i + 1} 段锚点太短（归一化后仅 {len(anchor_n)} 字，"
+                        f"至少 4 字，建议 6~12 字独有片段）")
+        return None
+
+    def save_script(self, segments, username=''):
+        err = self._check_anchor_lengths(segments)
+        if err:
+            return False, err
         warnings = self._validate_script(segments)
         ok, msg = storage.save_presentation_segments(segments, username)
         if ok:
-            with self._lock:
-                if self._active_user == username or self._active_user is None:
-                    self._segments = storage.get_presentation_segments(username)
-            if warnings:
-                msg = f"{msg}；注意: {'; '.join(warnings[:3])}"
+            self._merged = []  # 时间线缓存失效 (锁外; 下次匹配重新装载)
+        return ok, msg
+
+    def save_script_bulk(self, segments):
+        """全部视图批量保存: 每行带 username（角色，仅用于进度条归属展示），
+        按用户分组整体重写。角色必须是已注册用户。"""
+        err = self._check_anchor_lengths(segments)
+        if err:
+            return False, err
+        if any(not str(s.get("username", "")).strip() for s in segments):
+            return False, "存在未设置角色的段落，请在「角色」列为每行选择用户"
+        unknown = sorted({str(s.get("username")).strip() for s in segments}
+                         - set(storage.get_users()))
+        if unknown:
+            return False, f"角色未注册: {'、'.join(unknown)}（请先注册该用户或改选角色）"
+        warnings = self._validate_script(segments)
+        ok, msg = storage.save_presentation_segments_bulk(segments)
+        if ok:
+            self._merged = []
         return ok, msg
 
     def _validate_script(self, segments):
@@ -171,37 +219,51 @@ class PresentationManager:
 
     # --- 演示控制 ---
 
+    def _commit_hit_locked(self, idx, seg):
+        """锁内提交一次锚点命中: 推进合并时间线指针与全局页码进度。
+        返回带 position 的 seg 副本。"""
+        self._progress = max(self._progress, idx)
+        self._pres_speaker = seg.get("username") or self._pres_speaker
+        self._last_matched = seg["anchor"]
+        self._deck_page = int(seg["page"])  # 页码驱动: 命中即前进到锚点页
+        out = dict(seg)
+        out["position"] = idx
+        self._near_miss = None  # 新命中覆盖旧的边际提示
+        self._near_miss_streak.pop(idx, None)
+        return out
+
     def start(self, username=None, position=None, window=None, forward_only=None,
-              dry_run=None):
+              dry_run=None, max_step=None):
         """开启演示(总开关)。
 
-        username=None: 多角色模式, 任意注册用户按声纹匹配自己的台词;
-        username 指定: 仅该用户可触发。
-        window: 进度窗口页数(0=不限制), 默认沿用上次设置(初始 2)。
-        forward_only: True=跟随前进(进度只向前, 永不回退); False=窗口对称模式。
+        匹配只认关键词、不区分说话人 (username 仅作展示, 可传 None)。
+        window: 前进窗口页数(默认沿用上次设置, 初始 1)——目标页须在当前
+                实际页前方 0~window 页内; 0=不限页(仍只向前)。
+        forward_only: 进度只向前, 永不回退 (当前恒为硬语义)。
         dry_run: True=排练评分模式(匹配记分, 不实际跳转)。
+        max_step: 兼容保留 (前进窗口已限制单次步幅)。
         """
-        if window is not None:
-            self._window = max(0, int(window))
-        if forward_only is not None:
-            self._forward_only = bool(forward_only)
-        if dry_run is not None:
-            self._dry_run = bool(dry_run)
-        segs = None
-        if username:
-            segs = self.get_script(username)
-            if not segs:
-                return False, f"用户「{username}」的台词脚本为空，请先添加并保存"
+        if not self._get_merged_cached():
+            return False, "没有任何用户的台词脚本，请先为各讲者导入并保存"
         if position is None:
             position = 0
         html = self._html_ppt_manager
         with self._lock:
+            # 配置项锁内更新: 避免并发 handle_text 读到半更新状态
+            if window is not None:
+                self._window = max(0, int(window))
+            if forward_only is not None:
+                self._forward_only = bool(forward_only)
+            if dry_run is not None:
+                self._dry_run = bool(dry_run)
+            if max_step is not None:
+                self._max_step = max(0, int(max_step))
+            merged = self._merged
             self._active = True
             self._active_user = username or None
-            self._pointer = -1
-            self._user_progress = {}    # 进度只向前: 每轮演示重新累计
-            self._current_page = None   # 未锚定: 首次命中不限窗口, 之后按窗口收敛
-            self._current_click = 0
+            self._progress = max(-1, min(int(position) - 1, len(merged) - 1))
+            self._pres_speaker = None
+            self._deck_page = None      # 全局页码进度归零 (下方从实际页重新锚定)
             self._voice_paused = False
             self._near_miss = None
             self._near_miss_streak = {}
@@ -212,22 +274,37 @@ class PresentationManager:
                                        "suppressed": 0, "started_at": time.time()}
             else:
                 self._dry_run_stats = None
-            if segs:
-                position = max(0, min(int(position), len(segs) - 1))
-                self._pointer = position - 1
-                self._segments = segs
         self._ensure_poller()
-        who = username or "任意注册用户(按声纹区分角色)"
+        # 以 PPT 实际页码锚定全局进度 (前进窗口的基准); 探测失败则等轮询采纳。
+        # 同时把当前页前方的段立即标记跳过: 开演示时 PPT 已翻到中途,
+        # 前面页的关键词从第一秒起就不再生效
+        try:
+            actual = self._actual_state()
+            if actual:
+                with self._lock:
+                    self._deck_page = int(actual[0])
+                    self._skip_segments_behind(int(actual[0]))
+                    if self._progress >= 0:
+                        logger.info(f"[演示] 起始进度: 实际页 {actual[0]}, "
+                                    f"前 {self._progress + 1} 段标记跳过")
+        except Exception:
+            pass
         mode = "排练评分(不跳转)" if self._dry_run else "正式"
-        logger.info(f"Presentation mode started for {who}, window={self._window}, "
-                    f"dry_run={self._dry_run}, bridge_sticky={self._bridge_sticky}")
-        return True, (f"演示总开关已开启（{mode}）：{who}，进度窗口 ±{self._window} 页"
+        logger.info(f"Presentation mode started (keyword-only, {len(self._get_merged_cached())} 段), "
+                    f"window={self._window}, dry_run={self._dry_run}, "
+                    f"bridge_sticky={self._bridge_sticky}")
+        return True, (f"演示总开关已开启（{mode}）：只认关键词不区分说话人，"
+                      f"严格逐段推进（每次前进最多 {self._window} 页）"
                       "。演示模式期间常规页码绑定不参与跳页，IR 口令不受影响")
 
     def stop(self):
         with self._lock:
             self._active = False
             self._active_user = None
+            self._progress = -1
+            self._pres_speaker = None
+            self._deck_page = None
+            self._merged = []
             self._bridge_sticky = False
             self._voice_paused = False
             self._near_miss = None
@@ -236,17 +313,20 @@ class PresentationManager:
         logger.info("Presentation mode stopped")
         return True, "演示模式已结束"
 
-    def resync(self, position):
-        """手动重同步: 指定当前应等待的段（评委打断/跳讲后修复用）。"""
-        segs = self.get_script(self._active_user)
-        if not segs:
+    def resync(self, position, username=None):
+        """手动重同步: 指定合并时间线中当前应等待的段序号（从 1 开始;
+        评委打断/跳讲后修复用）。username 参数兼容保留、不影响行为。"""
+        merged = self._get_merged_cached()
+        if not merged:
             return False, "台词脚本为空"
-        position = max(0, min(int(position), len(segs) - 1))
+        position = max(0, min(int(position), len(merged) - 1))
         with self._lock:
-            self._pointer = position - 1
+            self._progress = position - 1
+            self._deck_page = int(merged[position]["page"])
             self._near_miss = None
             self._near_miss_streak = {}
-        return True, f"已重同步：等待第 {position + 1} 段「{segs[position]['anchor'][:12]}…」"
+        return True, (f"已重同步：等待第 {position + 1} 段"
+                      f"「{merged[position]['anchor'][:12]}…」(第{merged[position]['page']}页)")
 
     def set_voice_paused(self, paused):
         """导播屏一键暂停/恢复语音跟页 (IR 等其他动作不受影响)。"""
@@ -261,23 +341,22 @@ class PresentationManager:
             nm = self._near_miss
             if not nm or time.time() - nm["ts"] > NEAR_MISS_TTL_S:
                 return None
-            segs = self._segments
             pos = nm["position"]
-            if not (0 <= pos < len(segs)):
+        merged = self._get_merged_cached()
+        with self._lock:
+            if not self._active:
+                return None  # 演示已结束, 过期确认不再提交
+            if not (0 <= pos < len(merged)):
                 return None
-            seg = dict(segs[pos])
-            seg["position"] = pos
-            self._pointer = max(self._pointer, pos)
-            speaker = self._active_user or ''
-            if speaker:
-                self._user_progress[speaker] = max(
-                    self._user_progress.get(speaker, -1), pos)
-            self._last_matched = seg["anchor"]
-            self._current_page = int(seg["page"])
-            self._current_click = int(seg.get("click", 0))
-            self._near_miss = None
-        logger.info(f"[演示] 边际命中人工确认: 段{pos + 1} 「{seg['anchor'][:16]}…」"
-                    f"score={nm['score']:.2f} -> 第{seg['page']}页第{seg.get('click', 0)}步")
+            if (self._window > 0 and self._deck_page is not None
+                    and int(merged[pos]["page"]) - self._deck_page > max(self._window, 3)):
+                # 人工已翻远: 旧边际确认会把页码/进度带回旧页, 丢弃
+                self._near_miss = None
+                return None
+            seg = self._commit_hit_locked(pos, merged[pos])
+        logger.info(f"[演示] 边际命中人工确认: 段{pos + 1} "
+                    f"「{seg['anchor'][:16]}…」score={nm['score']:.2f} "
+                    f"-> 第{seg['page']}页第{seg.get('click', 0)}步")
         return seg
 
     @property
@@ -309,32 +388,11 @@ class PresentationManager:
                     "suppressed": stats["suppressed"]}
 
     def status(self):
-        segs = self.get_script(self._active_user)
-        # 全用户进度汇总(进度条数据): 只统计有台词的用户
-        try:
-            all_segs = storage.get_presentation_segments()
-            totals = {}
-            for s in all_segs:
-                totals[s["username"]] = totals.get(s["username"], 0) + 1
-            with self._lock:
-                users_progress = []
-                for u, t in sorted(totals.items()):
-                    done = max(0, self._user_progress.get(u, -1) + 1)
-                    entry = {"username": u, "total": t, "done": done}
-                    # 该用户脚本的"下一段"(导播屏提词用)
-                    if done < t:
-                        usegs = storage.get_presentation_segments(u)
-                        if done < len(usegs):
-                            nxt = usegs[done]
-                            entry["waiting_anchor"] = nxt["anchor"]
-                            entry["waiting_page"] = nxt["page"]
-                            entry["waiting_click"] = nxt.get("click", 0)
-                    users_progress.append(entry)
-        except Exception:
-            users_progress = []
         with self._lock:
-            pointer = self._pointer
-            waiting = pointer + 1
+            progress = self._progress
+            deck_page = self._deck_page
+            last_matched = self._last_matched
+            speaker = self._pres_speaker
             near_miss = dict(self._near_miss) if self._near_miss else None
             rehearsal = {
                 "active": self._rehearsing,
@@ -348,25 +406,67 @@ class PresentationManager:
                 "voice_paused": self._voice_paused,
                 "bridge_sticky": self._bridge_sticky,
             }
+        merged = self._get_merged_cached()
+        waiting = progress + 1
+        # 各角色进度条: 段的归属归属各 username, 已完成 = 合并序号 <= 进度指针
+        totals, done = {}, {}
+        for i, s in enumerate(merged):
+            u = s.get("username", "")
+            totals[u] = totals.get(u, 0) + 1
+            if i <= progress:
+                done[u] = done.get(u, 0) + 1
+        users_progress = []
+        for u, t in sorted(totals.items()):
+            entry = {"username": u, "total": t, "done": done.get(u, 0)}
+            nxt = next((s for i, s in enumerate(merged)
+                        if i > progress and s.get("username", "") == u), None)
+            if nxt is not None:
+                entry["waiting_anchor"] = nxt["anchor"]
+                entry["waiting_page"] = nxt["page"]
+                entry["waiting_click"] = nxt.get("click", 0)
+            users_progress.append(entry)
         bridge = None
         if self._html_ppt_manager is not None:
             bridge = self._html_ppt_manager.get_status()
+        # 全局"下一个待说关键字": 合并时间线中进度之后的段里,
+        # 优先页码严格大于当前实际页者 (当前页自己的未念段其切换任务已被
+        # 人工翻页完成, 继续展示只会误导); 全部落后时不再回退旧词
+        next_up = None
+        pending = merged[waiting:]
+        if pending:
+            nxt = None
+            if deck_page is not None:
+                nxt = next((s for s in pending
+                            if s["page"] > deck_page
+                            or (s["page"] == deck_page and s.get("click", 0) > 0)), None)
+                if nxt is None:
+                    nxt = next((s for s in pending if s["page"] >= deck_page), None)
+            if nxt is None and deck_page is None:
+                nxt = pending[0]  # 进度未锚定: 按时间线序提示第一段
+            if nxt is not None:
+                next_up = {"anchor": nxt["anchor"], "username": nxt.get("username", ""),
+                           "page": nxt["page"], "click": nxt.get("click", 0)}
         result = {
             "active": self._active,
             "user": self._active_user,
+            "speaker": speaker,                      # 最近命中段的归属角色
             "window": self._window,
             "forward_only": self._forward_only,
-            "current_page": self._current_page,
-            "current_click": self._current_click,
-            "total": len(segs),
-            "waiting": waiting,                      # 正在等待的段序号
-            "waiting_anchor": segs[waiting]["anchor"] if 0 <= waiting < len(segs) else None,
-            "waiting_target": ({"page": segs[waiting]["page"], "click": segs[waiting]["click"]}
-                               if 0 <= waiting < len(segs) else None),
-            "current": pointer,                      # 已到达的段序号
-            "current_target": ({"page": segs[pointer]["page"], "click": segs[pointer]["click"]}
-                               if 0 <= pointer < len(segs) else None),
-            "last_matched": self._last_matched,
+            "max_step": self._max_step,
+            "display_page": deck_page,
+            "current_page": deck_page,
+            "current_click": 0,
+            "deck_page": deck_page,                  # 全局进度 = PPT 实际页码
+            "next_up": next_up,                      # 下一个待说关键字 (+角色/页码)
+            "total": len(merged),
+            "waiting": waiting,                      # 正在等待的段序号(合并时间线)
+            "waiting_anchor": merged[waiting]["anchor"] if 0 <= waiting < len(merged) else None,
+            "waiting_target": ({"page": merged[waiting]["page"], "click": merged[waiting]["click"]}
+                               if 0 <= waiting < len(merged) else None),
+            "current": progress,                     # 已到达的段序号
+            "current_target": ({"page": merged[progress]["page"], "click": merged[progress]["click"]}
+                               if 0 <= progress < len(merged) else None),
+            "last_matched": last_matched,
             "users": users_progress,
             "near_miss": near_miss,
             "rehearsal": rehearsal,
@@ -375,12 +475,64 @@ class PresentationManager:
         result.update(extra)
         return result
 
-    def on_manual_jump(self, page=None):
-        """手动步进/跳页后同步进度锚: page 已知则锚定, 否则清除锚点
-        (下次语音命中不限窗口, 重新对齐进度)。"""
+    def manual_sync(self):
+        """手动同步 (改完提示词后一键生效, 无需关闭再重开演示):
+        重载脚本缓存 + 以 PPT 实际页码重导进度——当前页之前的段全部失效,
+        当前页及之后的段全部复活 (含刚改过的关键词)。"""
+        self._merged = []
+        merged = self._get_merged_cached()
+        actual = None
+        try:
+            actual = self._actual_state()
+        except Exception:
+            pass
         with self._lock:
-            self._current_page = int(page) if page else None
-            self._current_click = 0
+            if actual:
+                page = int(actual[0])
+                self._deck_page = page
+                # 以页码重导进度 (可前进也可回退): 当前页之前的段视为已跳过,
+                # 其余全部复活——编辑后的新关键词立即按当前页规则可用
+                last = -1
+                for i, s in enumerate(merged):
+                    if int(s["page"]) < page:
+                        last = i
+                    else:
+                        break
+                self._progress = last
+            self._near_miss = None
+            self._near_miss_streak = {}
+            self._drift_ticks = 0
+            self._drift_page = None
+        waiting = self._progress + 1
+        waiting_txt = (f"等待第 {waiting} 段「{merged[waiting]['anchor'][:12]}…」"
+                       if 0 <= waiting < len(merged) else "全部台词已在当前页之前")
+        page_s = f"实际页 {self._deck_page}" if self._deck_page is not None else "页码未锚定(等轮询)"
+        return True, f"已同步: 重载 {len(merged)} 段台词, {page_s}, {waiting_txt}"
+
+    def on_manual_jump(self, page=None):
+        """手动步进/跳页后同步进度锚: page 已知则把全局页码进度锚到该页,
+        并把翻过的页里未命中的段标记跳过; page 未知则仅清漂移计数。"""
+        with self._lock:
+            if page:
+                self._deck_page = int(page)
+                self._skip_segments_behind(int(page))
+            self._drift_ticks = 0
+            self._drift_page = None
+
+    def _skip_segments_behind(self, page):
+        """人工翻到 page 页后, 页码 < page 的未命中段视为已被跳过:
+        合并时间线指针推进到其中最后一个 (待讲提示/进度条不再等待旧词)。
+        调用方需持有 self._lock。"""
+        merged = self._merged or self._get_merged_cached()
+        last = -1
+        for i, s in enumerate(merged):
+            if int(s["page"]) < page:
+                last = i
+            else:
+                break
+        if last > self._progress:
+            logger.info(f"[演示] 翻页跳过第 {self._progress + 2}~{last + 1} 段 (实际页已到 {page})")
+            self._progress = last
 
     # --- 后台轮询: 翻页事件捕获 + 物理翻页漂移对齐 ---
 
@@ -402,7 +554,8 @@ class PresentationManager:
                     pass
         if probe_com and self._ppt_manager is not None:
             st = self._ppt_manager.get_status()
-            if st.get("running") and st.get("slideshow_active") and st.get("current_slide"):
+            # 放映中或编辑模式 (WPS 不开放映直接讲) 都算有实际页码
+            if st.get("running") and st.get("current_slide"):
                 try:
                     return int(st["current_slide"]), int(st.get("click_index") or 0)
                 except (TypeError, ValueError):
@@ -419,12 +572,12 @@ class PresentationManager:
 
     def _poll_once(self):
         """单次轮询: 排练翻页事件捕获 + 演示中物理翻页漂移对齐。
-        COM 探测每 4 tick(2s) 一次: 有实例线程缓存后仍是一次跨套调用,
-        桥在线时本就跳过; 降频进一步省开销, 漂移确认(2 tick)节奏不变。"""
+        COM 探测每 2 tick(1s) 一次 (实例线程缓存后单次仅毫秒级):
+        翻页笔/鼠标在放映中翻页后, 进度最迟 ~1s 同步到新页。"""
         if not (self._active or self._rehearsing):
             return
         self._poll_tick = getattr(self, "_poll_tick", 0) + 1
-        state = self._actual_state(probe_com=(self._poll_tick % 4 == 1))
+        state = self._actual_state(probe_com=(self._poll_tick % 2 == 1))
         now = time.time()
         if state is None:
             return
@@ -437,26 +590,29 @@ class PresentationManager:
                     self._rehearsal_events.append(
                         {"t": now, "page": page, "click": step})
                 self._rehearsal_last_state = (page, step)
-            # 漂移对齐: 实际页 != 进度锚, 连续 DRIFT_CONFIRM_TICKS 次一致才重锚
-            # (两次确认过滤语音跳转后实际页尚未更新的瞬态)
-            if (self._active and not self._dry_run
-                    and self._current_page is not None
-                    and page != self._current_page):
-                if getattr(self, "_drift_page", None) == page:
-                    self._drift_ticks = getattr(self, "_drift_ticks", 0) + 1
+            # 漂移对齐 + 全局页码进度: 实际页与进度不一致, 连续
+            # DRIFT_CONFIRM_TICKS 次一致才采纳为新的全局进度 (两次确认
+            # 过滤"语音刚跳转、实际页还没更新"的瞬态)
+            if self._active and not self._dry_run:
+                ref = self._deck_page
+                if page != ref:
+                    if getattr(self, "_drift_page", None) == page:
+                        self._drift_ticks = getattr(self, "_drift_ticks", 0) + 1
+                    else:
+                        self._drift_page = page
+                        self._drift_ticks = 1
+                    if self._drift_ticks >= DRIFT_CONFIRM_TICKS:
+                        logger.info(f"[演示] 实际页 第{page}页 与进度 "
+                                    f"{ref if ref is not None else '未锚定'} 不一致, "
+                                    f"采纳为全局页码进度")
+                        self._deck_page = page
+                        # 翻页笔/手动翻过的页里未命中的段标记跳过
+                        self._skip_segments_behind(page)
+                        self._drift_ticks = 0
+                        self._drift_page = None
                 else:
-                    self._drift_page = page
-                    self._drift_ticks = 1
-                if self._drift_ticks >= DRIFT_CONFIRM_TICKS:
-                    logger.info(f"[演示] 检测到手动翻页: 进度锚 第{self._current_page}页"
-                                f" -> 实际 第{page}页, 自动重锚")
-                    self._current_page = page
-                    self._current_click = 0
                     self._drift_ticks = 0
                     self._drift_page = None
-            else:
-                self._drift_ticks = 0
-                self._drift_page = None
 
     # --- 排练生成脚本 ---
 
@@ -570,27 +726,23 @@ class PresentationManager:
     # --- 锚点匹配 (识别管线回调) ---
 
     def handle_live_text(self, live_text: str, username: str = None):
-        """流式字幕的锚点先行命中 (2pass pass-1): 锚点完整出现在当前句
+        """流式字幕的锚点先行命中 (2pass pass-1): 关键词完整出现在当前句
         增量文本中即视为该段已念到, 立即跳转 —— 不等断句/SenseVoice/声纹。
 
+        - 只认关键词、不区分说话人 (username 仅兼容签名);
         - 包含式判定 (子串 = 命中), 不做模糊分: 半句文本的相似度不可靠;
-        - dry_run / voice_paused / 角色隔离 / 窗口与 forward_only 约束
-          与 handle_text 一致 (无近期说话人时多角色模式不先行, 留给 pass-2);
-        - 进度状态更新与 handle_text 相同; pass-2 对同段的重复匹配会被
-          forward_only/页相同去重自然吸收。
+        - 严格逐段推进: 已用过的段不复燃; 目标页须在当前实际页前方
+          0~window 页 (window=0 不限页仍只向前)。
 
         Returns: 命中段 dict (含 position, live=True) 或 None。
         """
         with self._lock:
             if not self._active or self._voice_paused or self._dry_run:
                 return None
-            if self._active_user is not None and username != self._active_user:
-                return None
-            current_page = self._current_page
-            current_click = self._current_click
             window = self._window
+            deck = self._deck_page
 
-        segs = self.get_script(self._active_user or username)
+        segs = self._get_merged_cached()
         text_n = _normalize(live_text)
         if not text_n or not segs:
             return None
@@ -598,42 +750,37 @@ class PresentationManager:
             anchor_n = _normalize(seg["anchor"])
             if not anchor_n or anchor_n not in text_n:
                 continue
-            seg_page, seg_click = int(seg["page"]), int(seg.get("click", 0))
-            if current_page is not None:
-                if window > 0:
-                    if self._forward_only:
-                        if seg_page > current_page + window:
-                            continue
-                    elif abs(seg_page - current_page) > window:
-                        continue
-                if self._forward_only and (seg_page, seg_click) <= (current_page, current_click):
-                    continue
+            # 严格逐段推进: 已用过的段不复燃; 页码只向前、最多前方 window 页
+            if idx <= self._progress:
+                continue
+            seg_page = int(seg["page"])
+            if window > 0 and deck is not None and not (0 <= seg_page - deck <= window):
+                continue
+            if window == 0 and deck is not None and seg_page < deck:
+                continue  # 不限页模式也只向前 (永不回跳)
             with self._lock:
-                self._pointer = max(self._pointer, idx)
-                speaker = username or self._active_user or ''
-                if speaker:
-                    self._user_progress[speaker] = max(
-                        self._user_progress.get(speaker, -1), idx)
-                self._last_matched = seg["anchor"]
-                self._current_page = seg_page
-                self._current_click = seg_click
-                self._near_miss = None
-                self._near_miss_streak.pop(idx, None)
-            seg_hit = dict(seg)
-            seg_hit["position"] = idx
+                if not self._active:
+                    return None
+                seg_hit = self._commit_hit_locked(idx, seg)
             seg_hit["live"] = True
             logger.info(f"[演示] 流式锚点先行命中 段{idx + 1}/{len(segs)} "
-                        f"「{seg['anchor'][:16]}…」-> 第{seg_page}页 第{seg_click}步")
+                        f"「{seg['anchor'][:16]}…」-> 第{seg_hit['page']}页 "
+                        f"第{seg_hit.get('click', 0)}步")
             return seg_hit
         return None
 
     def handle_text(self, text: str, username: str = None):
         """全段扫描匹配: 每段按自己的阈值判断, 取最高分命中。
 
-        - 子串命中 = 满分 1.0（必过该段阈值）
-        - 否则 SequenceMatcher 相似度 >= 该段阈值
-        - 短锚点(归一化<=4字)只认子串, 防误触
-        - 多段同时命中取分数最高者; 指针单调推进到 max(已到达, 命中段)
+        - 只认关键词、不区分说话人 (username 仅兼容签名);
+        - 子串命中 = 满分 1.0（必过该段阈值）; 否则 SequenceMatcher 相似度;
+        - **统一字数预算**: 阈值 T 直接控制 可错字数 = 可漏字数 =
+          floor(锚点字数 × (1−T))。错字通道看相似度, 漏字通道看按顺序覆盖
+          字数, 共用同一预算, 任一在预算内即命中 (漏字通道仅 ≥6 字锚点启用
+          ——短锚点漏一字即面目全非)。漏字通道只在断句后的 pass-2 生效:
+          流式半句文本的覆盖虚高, 先行通道保持子串严格判定;
+        - 严格逐段推进: 已用过的段不复燃; 目标页须在当前实际页前方
+          0~window 页 (window=0 不限页仍只向前);
         - dry_run 模式: 照常命中/记分, 返回段带 dry_run 标志由调用方抑制跳转
 
         Returns:
@@ -644,15 +791,12 @@ class PresentationManager:
                 return False, None
             if self._voice_paused:
                 return False, None  # 导播屏暂停语音跟页
-            if self._active_user is not None and username != self._active_user:
-                return False, None  # 绑定指定用户时, 其他声纹不触发
-            current_page = self._current_page
             window = self._window
-            waiting_idx = self._pointer + 1
+            deck = self._deck_page
+            waiting_idx = self._progress + 1
             stats = self._dry_run_stats
 
-        # 多角色模式: 按说话者声纹取其自己的台词(角色隔离)
-        segs = self.get_script(self._active_user or username)
+        segs = self._get_merged_cached()
         text_n = _normalize(text)
         if not text_n or not segs:
             return False, None
@@ -660,39 +804,47 @@ class PresentationManager:
         best = None  # (score, seg_with_pos)
         scored = {}  # position -> 本次得分 (边际命中判定用)
         for idx, seg in enumerate(segs):
+            if idx <= self._progress:
+                continue  # 严格逐段推进: 已用过的段不复燃
             seg_page, seg_click = int(seg["page"]), int(seg.get("click", 0))
-            if current_page is not None:
-                if window > 0:
-                    if self._forward_only:
-                        # 跟随前进: 目标必须在进度前方 window 页以内
-                        if seg_page > current_page + window:
-                            continue
-                    elif abs(seg_page - current_page) > window:
-                        continue
-                if self._forward_only:
-                    # 进度只向前: (页,步) 必须严格大于当前进度, 永不回退
-                    if (seg_page, seg_click) <= (current_page, self._current_click):
-                        continue
+            if window > 0 and deck is not None and not (0 <= seg_page - deck <= window):
+                continue  # 只向前、最多前方 window 页
+            if window == 0 and deck is not None and seg_page < deck:
+                continue  # 不限页模式也只向前 (永不回跳)
             anchor_n = _normalize(seg["anchor"])
             if not anchor_n:
                 continue
             threshold = float(seg.get("threshold", DEFAULT_THRESHOLD))
             if len(anchor_n) <= SUBSTRING_ONLY_MAX_LEN:
                 score = 1.0 if anchor_n in text_n else 0.0
+                matched = len(anchor_n) if score >= 1.0 else 0
             else:
-                score = _match_score(text_n, anchor_n)
+                score, matched = _match_scores(text_n, anchor_n)
+            # 统一字数预算: 可错字数 = 可漏字数 = floor(锚点字数 × (1 - 阈值))。
+            # 错字通道看相似度, 漏字通道看按顺序覆盖字数, 共用同一预算 K,
+            # 任一通道在预算内即命中 (漏字通道仅长锚点启用, 防短锚误触)
+            omit_hit = False
+            passed = score >= threshold
+            la = len(anchor_n)
+            budget = int(la * (1.0 - threshold))
+            if (not passed and la >= OMIT_MIN_ANCHOR_LEN
+                    and (la - matched) <= budget):
+                passed = True
+                omit_hit = True
+                score = max(score, matched / la)  # 仅作排序分兜底
             scored[idx] = score
-            if score >= threshold and (best is None or score > best[0]):
+            if passed and (best is None or score > best[0]):
                 seg_hit = dict(seg)
                 seg_hit["position"] = idx
+                if omit_hit:
+                    seg_hit["omit_hit"] = True
+                    seg_hit["omit_cover"] = round(matched / la, 3)
                 best = (score, seg_hit)
 
         if best is None:
             # 边际命中: 等待段得分落在阈值下方 NEAR_MISS_BAND 内 -> 上报导播屏;
             # 同一段连续两次边际且分数不降 -> 自动确认视为命中 (省导播手点确认)
-            # 仅限绑定了用户的模式: 多角色下 waiting_idx 是全局指针, 与说话者
-            # 自己的脚本索引不对应, 会产生错误的边际提示
-            if waiting_idx in scored and self._active_user is not None:
+            if waiting_idx in scored:
                 wseg = segs[waiting_idx] if 0 <= waiting_idx < len(segs) else None
                 wth = float(wseg.get("threshold", DEFAULT_THRESHOLD)) if wseg else None
                 wscore = scored[waiting_idx]
@@ -722,18 +874,7 @@ class PresentationManager:
         with self._lock:
             if not self._active:
                 return False, None
-            # 进度单调推进(重复讲旧段不回退显示), 演示跳转仍按命中段
-            self._pointer = max(self._pointer, seg["position"])
-            self._near_miss_streak.pop(seg["position"], None)
-            # 该用户自身进度: 只向前(max), 重复讲旧段不回退
-            speaker = username or self._active_user or ''
-            if speaker:
-                self._user_progress[speaker] = max(
-                    self._user_progress.get(speaker, -1), seg["position"])
-            self._last_matched = seg["anchor"]
-            self._current_page = int(seg["page"])  # 锚定进度, 窗口随之前移
-            self._current_click = int(seg.get("click", 0))
-            self._near_miss = None  # 新命中覆盖旧的边际提示
+            seg = self._commit_hit_locked(seg["position"], seg)
             stats = self._dry_run_stats
             if stats is not None:
                 pos = seg["position"]
@@ -745,5 +886,6 @@ class PresentationManager:
         logger.info(f"[演示] 锚点命中 段{seg['position'] + 1}/{len(segs)} "
                     f"「{seg['anchor'][:16]}…」score={score:.2f} "
                     f"-> 第{seg['page']}页 第{seg['click']}步"
-                    f"{' (排练不跳转)' if seg.get('dry_run') else ''}")
+                    f"{' (排练不跳转)' if seg.get('dry_run') else ''}"
+                    f"{' (漏字命中: 覆盖' + str(seg.get('omit_cover')) + ')' if seg.get('omit_hit') else ''}")
         return True, seg

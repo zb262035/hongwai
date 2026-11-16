@@ -113,12 +113,17 @@ class PresentationScriptRequest(BaseModel):
     username: str
     segments: List[dict] = Field(min_length=1, max_length=200)
 
+class PresentationBulkScriptRequest(BaseModel):
+    """全部视图批量保存: 每行自带 username(角色)。"""
+    segments: List[dict] = Field(min_length=1, max_length=500)
+
 class PresentationPositionRequest(BaseModel):
     username: Optional[str] = None
     position: int = 0
     window: Optional[int] = None  # 进度窗口页数, 0=不限制
     forward_only: Optional[bool] = None  # True=跟随前进(进度永不回退)
     dry_run: Optional[bool] = None  # True=排练评分模式(匹配记分, 不实际跳转)
+    max_step: Optional[int] = None  # 每次语音跳页最多向后 N 页 (1=逐页跟进, 0=不限制)
 
 class PresentationRehearsalRequest(BaseModel):
     username: Optional[str] = None
@@ -227,9 +232,15 @@ async def get_listening_status():
             "is_server_listening": lm.server_listening}
 
 @router.get('/api/logs')
-async def get_logs():
-    """Get listen manager logs (real-time recognition logs)"""
-    return {"logs": _managers['listen'].get_logs()}
+async def get_logs(after: Optional[int] = None):
+    """Get listen manager logs (real-time recognition logs).
+
+    after=<seq>: 增量模式, 只返回 seq 大于 after 的条目 (最新在前, 截断 200),
+    附 last_seq 供前端续传; 缺省全量 (最多 200 条)。"""
+    if after is None:
+        return {"logs": _managers['listen'].get_logs()}
+    logs, last_seq = _managers['listen'].get_logs_after(after)
+    return {"logs": logs, "last_seq": last_seq}
 
 @router.get('/api/system_logs')
 async def get_system_logs():
@@ -247,24 +258,26 @@ async def get_voiceprint_models():
 @router.get('/api/gpu_status')
 @cached(ttl=5)
 async def get_gpu_status():
-    vp = _managers['voiceprint']
-    lm = _managers['listen']
-    try:
-        import torch
-        cuda_available = torch.cuda.is_available()
-        cuda_device = torch.cuda.get_device_name(0) if cuda_available else None
-    except Exception:
-        cuda_available = False
-        cuda_device = None
-
-    return {
-        "voiceprint_device": vp.device,
-        "voiceprint_loaded": bool(vp.loaded),
-        "asr_gpu": lm._gpu_available,
-        "asr_loaded": any(lm._model_loaded.values()),
-        "cuda_available": cuda_available,
-        "cuda_device": cuda_device
-    }
+    # import torch / CUDA 探测可能秒级阻塞(import 锁), 必须丢线程池
+    def _probe():
+        vp = _managers['voiceprint']
+        lm = _managers['listen']
+        try:
+            import torch
+            cuda_available = torch.cuda.is_available()
+            cuda_device = torch.cuda.get_device_name(0) if cuda_available else None
+        except Exception:
+            cuda_available = False
+            cuda_device = None
+        return {
+            "voiceprint_device": vp.device,
+            "voiceprint_loaded": bool(vp.loaded),
+            "asr_gpu": lm._gpu_available,
+            "asr_loaded": any(lm._model_loaded.values()),
+            "cuda_available": cuda_available,
+            "cuda_device": cuda_device
+        }
+    return await asyncio.to_thread(_probe)
 
 @router.get('/api/debug_vp')
 async def debug_vp():
@@ -287,6 +300,11 @@ async def debug_vp():
 
 @router.get('/api/gpu_debug')
 async def get_gpu_debug():
+    # torch/onnxruntime 导入与设备探测可能秒级阻塞, 丢线程池
+    return await asyncio.to_thread(_gpu_debug_payload)
+
+
+def _gpu_debug_payload():
     try:
         import torch
     except Exception:
@@ -317,7 +335,7 @@ async def get_gpu_debug():
     except ImportError:
         pass
     try:
-        r = await asyncio.to_thread(subprocess.run,
+        r = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,memory.free,driver_version",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5
@@ -399,6 +417,7 @@ async def get_all_prompts():
     return {"prompts": _managers['listen'].get_all_prompts_for_highlight()}
 
 @router.get('/api/binding_relations')
+@cached(ttl=2)  # 前端 5s 级轮询; 三表 JOIN+逐行 json.loads 不必每次现算
 async def get_binding_relations():
     from app import storage
     return {"relations": storage.get_binding_relations()}
@@ -417,7 +436,9 @@ async def get_ppt_bindings(username: str):
 @router.get('/api/ppt_status')
 @cached(ttl=1)  # COM 探测(GetActiveObject)每秒轮询, 1s 缓存减半开销; 手动跳页最多延迟 1s 可见
 async def get_ppt_status():
-    return _managers['ppt'].get_status()
+    # COM 探测/ROT 枚举可能耗时几十~几百毫秒, 必须丢线程池, 不能阻塞事件循环
+    # (主控台/导播台每 2s 轮询本接口)
+    return await asyncio.to_thread(_managers['ppt'].get_status)
 
 
 @router.get('/api/vad_params')
@@ -470,6 +491,7 @@ async def delete_user(req: UserRequest):
     if success:
         invalidate_cache('get_users', 'get_binding_relations')
         _managers['listen'].invalidate_prompt_cache(req.username)
+        _managers['listen'].invalidate_highlight_cache()
         _managers['ppt'].invalidate_cache(req.username)
         _managers['voiceprint'].invalidate_embedding_cache(req.username)
         return {"status": "success", "message": msg}
@@ -502,6 +524,7 @@ async def rename_user(req: RenameUserRequest):
         # 旧/新两个名字的缓存都要清 (旧名清残留, 新名防脏读)
         _managers['listen'].invalidate_prompt_cache(req.username)
         _managers['listen'].invalidate_prompt_cache(req.new_username)
+        _managers['listen'].invalidate_highlight_cache()
         _managers['ppt'].invalidate_cache(req.username)
         _managers['ppt'].invalidate_cache(req.new_username)
         _managers['voiceprint'].invalidate_embedding_cache(req.username)
@@ -526,6 +549,7 @@ async def add_prompt(req: PromptRequest):
     if success:
         invalidate_cache('get_users', 'get_binding_relations')
         _managers['listen'].invalidate_prompt_cache(req.username)
+        _managers['listen'].invalidate_highlight_cache()
         return {"status": "success", "message": msg}
     raise HTTPException(400, msg)
 
@@ -539,6 +563,7 @@ async def delete_prompt(req: DeletePromptRequest):
     if success:
         invalidate_cache('get_users', 'get_binding_relations')
         _managers['listen'].invalidate_prompt_cache(req.username)
+        _managers['listen'].invalidate_highlight_cache()
         _managers['ppt'].invalidate_cache(req.username)
         return {"status": "success", "message": msg}
     raise HTTPException(404, msg)
@@ -558,7 +583,6 @@ async def bind_ir_code(req: IRCodeRequest):
         raise HTTPException(400, "IR code must have an even number of hex digits")
     success, msg = _managers['ir_code'].bind_ir_code(req.username, req.prompt, cleaned)
     if success:
-        invalidate_cache('get_binding_relations')
         return {"status": "success", "message": msg}
     raise HTTPException(400, msg)
 
@@ -622,17 +646,170 @@ async def save_ambient_noise(req: AmbientNoiseRequest):
     if waveform is None or waveform.numel() < 2 * 16000:
         raise HTTPException(400, "噪声录音需至少 2 秒")
     from app.config import AMBIENT_NOISE_PATH
+    # 环境音过长时截取中段 30s (打分时 _ambient_crop 按语音长度取段, 30s 足够多样)
+    MAX_AMBIENT_S = 30
+    flat = waveform.reshape(-1)
+    trimmed_note = ""
+    if flat.numel() > MAX_AMBIENT_S * 16000:
+        n = MAX_AMBIENT_S * 16000
+        start = (flat.numel() - n) // 2
+        flat = flat[start:start + n]
+        trimmed_note = "（超过 30 秒，已截取中段）"
     def _write():
         import os
         from scipy.io import wavfile
         import numpy as _np
         os.makedirs(os.path.dirname(AMBIENT_NOISE_PATH) or '.', exist_ok=True)
         wavfile.write(AMBIENT_NOISE_PATH, 16000,
-                      (waveform.squeeze().cpu().numpy() * 32767).astype(_np.int16))
+                      (flat.cpu().numpy() * 32767).astype(_np.int16))
     await asyncio.to_thread(_write)
     return {"status": "success",
-            "message": f"环境噪声已保存（{waveform.numel() / 16000:.1f} 秒），"
-                       f"下次注册声纹时将用于数据增强"}
+            "message": f"环境噪声已保存（{flat.numel() / 16000:.1f} 秒）{trimmed_note}，"
+                       f"注册与二次增强的数据增强都会使用"}
+
+
+@router.post('/api/capture_server_ambient')
+async def capture_server_ambient():
+    """用服务端麦克风采集 5 秒底噪写入环境噪声文件。
+
+    底噪谱系与运行时识别的采集通道完全一致 (同一设备、同一前级),
+    消除浏览器采底噪与服务端识别之间的通道错配。需先停止服务器录音。"""
+    from app.config import AMBIENT_NOISE_PATH, TARGET_SAMPLE_RATE
+    if _managers['listen'].server_listening:
+        raise HTTPException(400, "服务器录音正在运行，请先停止录音再采集底噪")
+
+    def _capture():
+        import os
+        import numpy as _np
+        import sounddevice as sd
+        from scipy.io import wavfile
+        device_idx = None
+        try:
+            from app import storage
+            saved = storage.get_setting('server_audio_device')
+            if saved not in (None, ''):
+                device_idx = int(saved)
+        except Exception:
+            device_idx = None
+        frames, got, total = [], 0, TARGET_SAMPLE_RATE * 5
+        with sd.InputStream(samplerate=TARGET_SAMPLE_RATE, channels=1,
+                            dtype='float32', blocksize=480, device=device_idx) as stream:
+            while got < total:
+                data, _ = stream.read(480)
+                frames.append(_np.asarray(data).reshape(-1).copy())
+                got += len(data)
+        audio = _np.concatenate(frames)
+        os.makedirs(os.path.dirname(AMBIENT_NOISE_PATH) or '.', exist_ok=True)
+        wavfile.write(AMBIENT_NOISE_PATH, TARGET_SAMPLE_RATE,
+                      (_np.clip(audio, -1.0, 1.0) * 32767).astype(_np.int16))
+        return float(_np.sqrt(_np.mean(audio ** 2)))
+
+    try:
+        rms = await asyncio.to_thread(_capture)
+    except Exception as e:
+        raise HTTPException(500, f"服务端底噪采集失败: {e}")
+    return {"status": "success",
+            "message": f"服务端底噪已采集（5 秒，RMS {rms:.4f}），谱系与运行时识别通道一致，"
+                       f"注册与二次增强的数据增强都会使用"}
+
+
+@router.get('/api/ambient_status')
+async def ambient_status():
+    """环境音状态: 是否已采集及时长 (注册/增强的数据增强用)。"""
+    import os
+    from app.config import AMBIENT_NOISE_PATH
+    if not os.path.exists(AMBIENT_NOISE_PATH):
+        return {"exists": False, "duration_s": None}
+    try:
+        import wave
+        with wave.open(AMBIENT_NOISE_PATH, 'rb') as w:
+            return {"exists": True, "duration_s": round(w.getnframes() / w.getframerate(), 1)}
+    except Exception:
+        return {"exists": True, "duration_s": None}
+
+
+@router.post('/api/delete_ambient')
+async def delete_ambient():
+    """删除已保存的环境音; 之后的注册/增强退回合成高斯噪声增强。"""
+    import os
+    from app.config import AMBIENT_NOISE_PATH
+    if not os.path.exists(AMBIENT_NOISE_PATH):
+        return {"status": "success", "message": "环境音尚未采集"}
+    os.remove(AMBIENT_NOISE_PATH)
+    return {"status": "success", "message": "环境音已删除，注册/增强将退回合成噪声增强"}
+
+
+# --- 自检页独立红外码表 (与主系统 ir_codes 完全分离, 自检界面在线管理) ---
+
+SELFCHECK_IR_FILE = 'data/selfcheck_ir.json'
+_selfcheck_ir_lock = __import__('threading').Lock()
+
+
+def _load_selfcheck_ir() -> list:
+    """读自检码表; 文件不存在时以 config.SELFCHECK_IR_CODES 初始化并落盘。"""
+    import json, os
+    from app.config import SELFCHECK_IR_CODES
+    with _selfcheck_ir_lock:
+        if os.path.exists(SELFCHECK_IR_FILE):
+            try:
+                with open(SELFCHECK_IR_FILE, encoding='utf-8') as f:
+                    data = json.load(f)
+                return [x for x in data
+                        if isinstance(x, dict) and x.get('code')]
+            except Exception:
+                pass
+        items = [{"label": f"自检码 {i + 1}", "code": str(c)}
+                 for i, c in enumerate(SELFCHECK_IR_CODES)]
+        try:
+            os.makedirs(os.path.dirname(SELFCHECK_IR_FILE) or '.', exist_ok=True)
+            with open(SELFCHECK_IR_FILE, 'w', encoding='utf-8') as f:
+                json.dump(items, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return items
+
+
+def _save_selfcheck_ir(items: list):
+    import json, os
+    with _selfcheck_ir_lock:
+        os.makedirs(os.path.dirname(SELFCHECK_IR_FILE) or '.', exist_ok=True)
+        tmp = SELFCHECK_IR_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SELFCHECK_IR_FILE)
+
+
+@router.get('/api/selfcheck_info')
+async def selfcheck_info():
+    """自检页聚合信息: 自检红外码按钮列表 (自检界面独立管理, 不读主绑定库)。"""
+    return {"ir_codes": await asyncio.to_thread(_load_selfcheck_ir)}
+
+
+class SelfcheckIRItem(BaseModel):
+    label: str = Field(min_length=1, max_length=40)
+    code: str = Field(min_length=2, max_length=2048)
+
+
+class SelfcheckIRSaveRequest(BaseModel):
+    codes: List[SelfcheckIRItem] = Field(max_length=12)
+
+
+@router.post('/api/selfcheck_ir')
+async def save_selfcheck_ir(req: SelfcheckIRSaveRequest):
+    """保存自检页的红外码表 (覆盖式); 码在保存前统一清洗为纯 hex。"""
+    items = []
+    seen = set()
+    for it in req.codes:
+        code = it.code.replace(" ", "").replace("0x", "").replace("0X", "")
+        if not code or not all(c in '0123456789abcdefABCDEF' for c in code) or len(code) % 2:
+            raise HTTPException(400, f"「{it.label}」的红外码不是合法 hex（需偶数位十六进制）")
+        if code in seen:
+            continue
+        seen.add(code)
+        items.append({"label": it.label.strip(), "code": code})
+    await asyncio.to_thread(_save_selfcheck_ir, items)
+    return {"status": "success", "count": len(items),
+            "message": f"自检码表已保存（{len(items)} 条）"}
 
 
 @router.post('/api/enhance_from_manuscript')
@@ -653,6 +830,29 @@ async def enhance_from_manuscript(req: ManuscriptEnhanceRequest):
     # 服务端 VAD + 切分 + 嵌入提取可能耗时数十秒
     success, msg, metadata = await asyncio.to_thread(
         _managers['voiceprint'].enhance_from_manuscript,
+        req.username, audio_bytes, req.source_name)
+    if success:
+        return {"status": "success", "message": msg, "metadata": metadata}
+    raise HTTPException(400, msg)
+
+@router.post('/api/register_from_manuscript')
+async def register_from_manuscript(req: ManuscriptEnhanceRequest):
+    """上传完整稿件录音注册声纹: 服务端 VAD 切分 → 标准注册管线 → 切片留档。"""
+    from app.managers.user_manager import is_safe_username
+    if not is_safe_username(req.username):
+        raise HTTPException(400, "Invalid username format")
+    if len(req.audio) > MAX_MANUSCRIPT_BASE64_CHARS:
+        raise HTTPException(413, "稿件录音过大（约 19 分钟以内），请剪辑后重试")
+    import base64
+    try:
+        audio_bytes = base64.b64decode(req.audio)
+    except Exception:
+        raise HTTPException(400, "audio base64 解码失败")
+    if not audio_bytes:
+        raise HTTPException(400, "audio 为空")
+    # 服务端 VAD + 切分 + 嵌入提取可能耗时数十秒
+    success, msg, metadata = await asyncio.to_thread(
+        _managers['voiceprint'].register_from_manuscript,
         req.username, audio_bytes, req.source_name)
     if success:
         return {"status": "success", "message": msg, "metadata": metadata}
@@ -928,7 +1128,6 @@ async def delete_ppt_binding(req: PPTDeleteRequest):
         raise HTTPException(400, "Invalid username format")
     success, msg = _managers['ppt'].delete_binding(req.username, req.prompt)
     if success:
-        invalidate_cache('get_binding_relations')
         return {"status": "success", "message": msg}
     raise HTTPException(404, msg)
 
@@ -957,6 +1156,18 @@ async def save_presentation_script(req: PresentationScriptRequest):
     raise HTTPException(400, msg)
 
 
+@router.post('/api/presentation/script/all')
+async def save_presentation_script_all(req: PresentationBulkScriptRequest):
+    """全部视图批量保存: 每行带角色, 分用户整体重写（按页码排序）。"""
+    if 'presentation' not in _managers:
+        raise HTTPException(503, "演示模式未就绪")
+    success, msg = await asyncio.to_thread(
+        _managers['presentation'].save_script_bulk, req.segments)
+    if success:
+        return {"status": "success", "message": msg}
+    raise HTTPException(400, msg)
+
+
 @router.post('/api/presentation/start')
 async def start_presentation(req: PresentationPositionRequest):
     from app.managers.user_manager import is_safe_username
@@ -965,8 +1176,9 @@ async def start_presentation(req: PresentationPositionRequest):
     # username 可空 = 多角色模式(按声纹匹配各自台词)
     success, msg = await asyncio.to_thread(
         _managers['presentation'].start, req.username, req.position, req.window,
-        req.forward_only, req.dry_run)
+        req.forward_only, req.dry_run, req.max_step)
     if success:
+        invalidate_cache('presentation_status')
         return {"status": "success", "message": msg}
     raise HTTPException(400, msg)
 
@@ -974,19 +1186,38 @@ async def start_presentation(req: PresentationPositionRequest):
 @router.post('/api/presentation/stop')
 async def stop_presentation():
     success, msg = await asyncio.to_thread(_managers['presentation'].stop)
+    invalidate_cache('presentation_status')
     return {"status": "success", "message": msg}
 
 
 @router.get('/api/presentation/status')
+@cached(ttl=1)  # 主控台+导播台并发轮询, 1s 内合并为一次计算
 async def presentation_status():
-    return _managers['presentation'].status()
+    # 内含 SQLite 查询 + 全量脚本排序(next_up), 丢线程池避免事件循环抖动
+    return await asyncio.to_thread(_managers['presentation'].status)
+
+
+@router.post('/api/presentation/sync')
+async def sync_presentation():
+    """手动同步: 重载脚本 + 以实际页重导进度 (改完提示词一键生效)。"""
+    if 'presentation' not in _managers:
+        raise HTTPException(503, "演示模式未就绪")
+    success, msg = await asyncio.to_thread(_managers['presentation'].manual_sync)
+    invalidate_cache('presentation_status')
+    if success:
+        return {"status": "success", "message": msg}
+    raise HTTPException(400, msg)
 
 
 @router.post('/api/presentation/resync')
 async def resync_presentation(req: PresentationPositionRequest):
+    from app.managers.user_manager import is_safe_username
+    if req.username and not is_safe_username(req.username):
+        raise HTTPException(400, "Invalid username")
     success, msg = await asyncio.to_thread(
-        _managers['presentation'].resync, req.position)
+        _managers['presentation'].resync, req.position, req.username)
     if success:
+        invalidate_cache('presentation_status')
         return {"status": "success", "message": msg}
     raise HTTPException(400, msg)
 
@@ -1036,6 +1267,7 @@ async def confirm_near_miss():
         raise HTTPException(404, "没有待确认的边际命中（或已超时）")
     success, msg = await asyncio.to_thread(
         _managers['listen']._ppt_goto, seg['page'], seg.get('click', 0))
+    invalidate_cache('presentation_status')
     return {"status": "success" if success else "error",
             "message": msg,
             "segment": {"anchor": seg["anchor"], "page": seg["page"],
@@ -1052,20 +1284,26 @@ async def dryrun_report():
 async def ppt_next_step():
     success, msg = await asyncio.to_thread(_managers['ppt'].next_step)
     if success and 'presentation' in _managers:
-        await asyncio.to_thread(_managers['presentation'].on_manual_jump)
+        # 带上实际换到的页: 保留只前进锚与钳制基准 (而不是清空重新对齐)
+        page = getattr(_managers['ppt'], '_last_cmd', {}).get('page')
+        await asyncio.to_thread(_managers['presentation'].on_manual_jump, page)
+    invalidate_cache('get_ppt_status', 'presentation_status')
     if success:
         return {"status": "success", "message": msg}
-    raise HTTPException(500, msg)
+    # 边界(已是第一/最后一页)等友好失败返回 200+status, 前端提示而非报错
+    return {"status": "error", "message": msg}
 
 
 @router.post('/api/ppt/prev_step')
 async def ppt_prev_step():
     success, msg = await asyncio.to_thread(_managers['ppt'].prev_step)
     if success and 'presentation' in _managers:
-        await asyncio.to_thread(_managers['presentation'].on_manual_jump)
+        page = getattr(_managers['ppt'], '_last_cmd', {}).get('page')
+        await asyncio.to_thread(_managers['presentation'].on_manual_jump, page)
+    invalidate_cache('get_ppt_status', 'presentation_status')
     if success:
         return {"status": "success", "message": msg}
-    raise HTTPException(500, msg)
+    return {"status": "error", "message": msg}
 
 
 class PPTJumpRequest(BaseModel):
@@ -1078,9 +1316,10 @@ async def ppt_jump(req: PPTJumpRequest):
     success, msg = await asyncio.to_thread(_managers['ppt'].jump_to_page, req.page)
     if success and 'presentation' in _managers:
         await asyncio.to_thread(_managers['presentation'].on_manual_jump, req.page)
+    invalidate_cache('get_ppt_status', 'presentation_status')
     if success:
         return {"status": "success", "message": msg}
-    raise HTTPException(500, msg)
+    return {"status": "error", "message": msg}
 
 
 @router.post('/api/test_ppt_jump')
@@ -1148,14 +1387,16 @@ async def _ensure_log_broadcaster():
         async def _loop():
             while True:
                 try:
-                    from app.main import _log_queue
+                    # 直接用本模块全局 _log_queue: 从 app.main 取会触发
+                    # app.main 二次导入 (python -m app.main 下双份管理器)
                     msgs = []
                     while True:
                         try:
                             msgs.append(_log_queue.get_nowait())
                         except Exception:
                             break
-                    if msgs:
+                    # 无订阅者时积压直接丢弃: 新客户端不回放旧转录/旧日志
+                    if msgs and ws_manager.active:
                         await ws_manager.broadcast('\n'.join(msgs))
                 except Exception:
                     pass

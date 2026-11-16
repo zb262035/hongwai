@@ -190,10 +190,13 @@ function writeString(view, offset, string) {
 // --- 绑定列表 ---
 
 // --- 日志 ---
+let lastLogSeq = null;  // /api/logs 增量拉取游标 (null = 尚未建立, 首次全量)
+
 async function fetchLogs() {
     try {
         const logWsConnected = logWebSocket && logWebSocket.readyState === WebSocket.OPEN;
-        const requests = [fetch('/api/logs')];
+        const logsUrl = lastLogSeq != null ? `/api/logs?after=${lastLogSeq}` : '/api/logs';
+        const requests = [fetch(logsUrl)];
         // Only poll transcript/emit logs via HTTP when WebSocket is disconnected (fallback)
         if (!logWsConnected) {
             requests.push(fetch('/api/get_transcript'));
@@ -204,39 +207,59 @@ async function fetchLogs() {
         const transcriptRes = logWsConnected ? null : responses[1];
         const emitRes = logWsConnected ? null : responses[2];
 
-        // Update logs（差量: 正常情况只前插新增条目, 服务重启等大变时才全量重建）
+        // Update logs（seq 增量: 只传输新增条目; 无 seq 时退回顶部签名差量）
         if (logsRes.ok) {
             const data = await logsRes.json();
             const box = document.getElementById('log-content');
             const logs = data.logs || [];
-            const keyOf = l => `${l.time || ''}|${l.message || ''}`;
-            const newTop = logs.length ? keyOf(logs[0]) : '';
-            if (box && box.dataset.lastTop !== newTop) {
-                const prevTop = box.dataset.lastTop;
-                let i = 0;
-                if (prevTop) {
-                    // 从头找旧顶部条目: 之前(更新)的都是新增
-                    while (i < logs.length && keyOf(logs[i]) !== prevTop) i++;
-                }
-                if (i > 0 && i <= 30) {
-                    // 差量前插 (logs 最新在前, 倒序 insertBefore 保持顺序)
-                    for (let k = i - 1; k >= 0; k--) {
-                        const div = document.createElement('div');
-                        div.innerText = `[${logs[k].time || ''}] ${logs[k].message || ''}`;
-                        box.insertBefore(div, box.firstChild);
-                    }
-                } else {
-                    // 首次渲染 / 列表大幅变化(服务重启): 全量重建, 上限 100 条控制 DOM 规模
+            if (box && logs.length && logs[0].seq != null) {
+                if (lastLogSeq == null) {
+                    // 首次全量渲染, 上限 100 条控制 DOM 规模
                     box.innerHTML = '';
                     logs.slice(0, 100).forEach(log => {
                         const div = document.createElement('div');
                         div.innerText = `[${log.time || ''}] ${log.message || ''}`;
                         box.appendChild(div);
                     });
+                } else {
+                    // 增量前插 (logs 最新在前, 倒序 insertBefore 使最新保持在顶)
+                    for (let k = logs.length - 1; k >= 0; k--) {
+                        const div = document.createElement('div');
+                        div.innerText = `[${logs[k].time || ''}] ${logs[k].message || ''}`;
+                        box.insertBefore(div, box.firstChild);
+                    }
+                    while (box.children.length > 100) box.removeChild(box.lastChild);
                 }
-                while (box.children.length > 100) box.removeChild(box.lastChild);
-                box.dataset.lastTop = newTop;
+                if (data.last_seq != null) lastLogSeq = Math.max(lastLogSeq, data.last_seq);
                 box.scrollTop = 0;
+            } else if (box && logs.length) {
+                // 旧服务端 (无 seq): 顶部签名差量回退
+                const keyOf = l => `${l.time || ''}|${l.message || ''}`;
+                const newTop = keyOf(logs[0]);
+                if (box.dataset.lastTop !== newTop) {
+                    const prevTop = box.dataset.lastTop;
+                    let i = 0;
+                    if (prevTop) {
+                        while (i < logs.length && keyOf(logs[i]) !== prevTop) i++;
+                    }
+                    if (i > 0 && i <= 30) {
+                        for (let k = i - 1; k >= 0; k--) {
+                            const div = document.createElement('div');
+                            div.innerText = `[${logs[k].time || ''}] ${logs[k].message || ''}`;
+                            box.insertBefore(div, box.firstChild);
+                        }
+                    } else {
+                        box.innerHTML = '';
+                        logs.slice(0, 100).forEach(log => {
+                            const div = document.createElement('div');
+                            div.innerText = `[${log.time || ''}] ${log.message || ''}`;
+                            box.appendChild(div);
+                        });
+                    }
+                    while (box.children.length > 100) box.removeChild(box.lastChild);
+                    box.dataset.lastTop = newTop;
+                    box.scrollTop = 0;
+                }
             }
         }
         // Update transcript (fallback when WebSocket is disconnected)
@@ -412,20 +435,21 @@ async function refreshPPTStatus() {
                 text.textContent = `放映中: ${data.presentation_name || 'PPT'} 第${data.current_slide || '?'}/${data.total_slides || '?'}页${clickInfo}`;
             } else if (data.presentation_name) {
                 indicator.className = 'status-dot online';
-                text.textContent = `编辑模式: ${data.presentation_name} (${data.total_slides || '?'} 页)`;
+                const page = data.current_slide ? ` 第${data.current_slide}/${data.total_slides || '?'}页` : '';
+                text.textContent = `编辑模式: ${data.presentation_name} (${data.total_slides || '?'} 页)${page}`;
             } else if (data.error) {
                 indicator.className = 'status-dot online';
                 text.textContent = data.error;
             } else {
                 indicator.className = 'status-dot online';
-                text.textContent = `PowerPoint 已运行，请打开演示文稿`;
+                text.textContent = `PPT 已运行，请打开演示文稿`;
             }
         } else {
             indicator.className = 'status-dot offline';
             if (data.error) {
                 text.textContent = `⚪ PPT 未运行: ${data.error}`;
             } else {
-                text.innerHTML = '⚪ PPT 未运行 - 请打开 PowerPoint 并加载演示文稿';
+                text.innerHTML = '⚪ PPT 未运行 - 请打开 PowerPoint/WPS 演示并加载文稿';
             }
         }
     } catch (e) {

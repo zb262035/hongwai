@@ -11,8 +11,10 @@ Features over original:
 - Thread-safe model management with locks
 """
 import asyncio
+import concurrent.futures
 import datetime as _dt
 import logging
+import logging.handlers
 import os
 import sys
 import warnings
@@ -41,7 +43,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import DATA_DIRS, HTTP_PORT, MANUAL_HTTP_PORT, DOMAIN_HTTP_PORT
+from app.config import DATA_DIRS, HTTP_PORT, MANUAL_HTTP_PORT, DOMAIN_HTTP_PORT, ASR_MAX_WORKERS
 from app.managers.serial_manager import SerialManager
 from app.managers.user_manager import UserManager
 from app.managers.prompt_manager import PromptManager
@@ -51,7 +53,7 @@ from app.managers.listen_manager import ListenManager
 from app.managers.ppt_manager import PPTManager
 from app.managers.presentation_manager import PresentationManager
 from app.managers.html_ppt_manager import HtmlPptManager
-from app.api.routes import router, set_managers, ws_manager
+from app.api.routes import router, set_managers, ws_manager, _ensure_log_broadcaster
 
 
 # --- Colored logging formatter ---
@@ -120,11 +122,11 @@ html_ppt_manager = HtmlPptManager()
 presentation_manager.set_managers(ppt_manager, html_ppt_manager)
 listen_manager = ListenManager(user_manager, voiceprint_manager,
                                 serial_manager, ir_code_manager, ppt_manager,
-                                presentation_manager)
+                                presentation_manager, html_ppt_manager)
 
 listen_manager.set_managers(user_manager, voiceprint_manager,
                              serial_manager, ir_code_manager, ppt_manager,
-                             presentation_manager)
+                             presentation_manager, html_ppt_manager)
 
 # Note: set_managers will be called in lifespan to ensure correct instance
 
@@ -174,7 +176,8 @@ os.makedirs(LOGS_DIR, exist_ok=True)
 RUN_LOG_PATH = os.path.join(
     LOGS_DIR, _dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".log")
 
-_file_handler = logging.FileHandler(RUN_LOG_PATH, encoding="utf-8")
+_file_handler = logging.handlers.RotatingFileHandler(
+    RUN_LOG_PATH, encoding="utf-8", maxBytes=10 * 1024 * 1024, backupCount=3)
 _file_handler.setFormatter(logging.Formatter(
     "%(asctime)s - %(levelname)s - %(name)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S"))
@@ -231,6 +234,9 @@ async def lifespan(app):
                  voiceprint_manager, listen_manager, ppt_manager, presentation_manager,
                  html_ppt_manager)
 
+    # 启动即开日志广播器: 不必等首个 /ws/logs 客户端, 也避免懒启动时的积压回放
+    await _ensure_log_broadcaster()
+
     for d in DATA_DIRS:
         os.makedirs(os.path.join(BASE_PATH, d), exist_ok=True)
 
@@ -238,7 +244,7 @@ async def lifespan(app):
     try:
         import glob as _glob
         from app.config import LOG_RETENTION_COUNT
-        old_logs = sorted(_glob.glob(os.path.join(LOGS_DIR, '*.log')))
+        old_logs = sorted(_glob.glob(os.path.join(LOGS_DIR, '20*.log')))
         for old_log in old_logs[:-LOG_RETENTION_COUNT]:
             try:
                 os.remove(old_log)
@@ -307,7 +313,10 @@ async def lifespan(app):
     # Submit both warmups BEFORE waiting: ThreadPoolExecutor reuses idle
     # threads, so sequential submit-then-wait would warm the same thread twice
     # and leave the second executor thread cold.
-    warmup_futures = [listen_manager._executor.submit(warmup_task) for _ in range(2)]
+    # 预热全部 worker 线程: 重叠语句/多任务并发时不会踩到冷线程的
+    # CUDA/ONNX 逐线程初始化 (单次数百 ms, 正好落在延迟敏感的那句上)
+    warmup_futures = [listen_manager._executor.submit(warmup_task)
+                      for _ in range(ASR_MAX_WORKERS)]
     for thread_index, future in enumerate(warmup_futures):
         try:
             ms = future.result(timeout=30)
@@ -373,10 +382,23 @@ async def lifespan(app):
             f"Domain portal port {DOMAIN_HTTP_PORT} in use — "
             f"use http://localhost:{HTTP_PORT} instead")
 
+    # 模型加载/端口装配全部就绪后才放行 ppt-watch 联动:
+    # 防止看门狗在启动期抢跑自动录音, 与 lifespan 的模型加载抢 GPU
+    try:
+        listen_manager._ppt_watch_enabled.set()
+    except Exception:
+        pass
+
     yield  # Application runs here
 
     # --- Shutdown ---
     logger.info("Shutting down server...")
+
+    # 先关 ppt-watch 门控: 防止关闭路径上看门狗又把监听/演示拉起来
+    try:
+        listen_manager._ppt_watch_enabled.clear()
+    except Exception:
+        pass
 
     # 先停附加端口 (与主服务共用事件循环, should_exit 让 serve 协程自然退出)
     for server, task in ((_portal_server, _portal_task), (_manual_server, _manual_task)):
@@ -402,7 +424,12 @@ async def lifespan(app):
         logger.warning(f"stop_server_listen error during shutdown: {e}")
 
     try:
-        listen_manager._executor.shutdown(wait=True)
+        listen_manager._executor.shutdown(wait=False)
+        # 有界等待: 个别 ONNX/CUDA 任务僵死时不能把 Ctrl+C 关闭路径永久挂住
+        concurrent.futures.wait(
+            [f for f in getattr(listen_manager._executor, "_pending_work_items", {}).values()]
+            if hasattr(listen_manager._executor, "_pending_work_items") else [],
+            timeout=10)
     except Exception as e:
         logger.warning(f"Executor shutdown error: {e}")
     serial_manager.unbind()
@@ -493,6 +520,15 @@ async def serve_manual():
     raise HTTPException(404, "Not found")
 
 
+@app.get("/selfcheck.html")
+async def serve_selfcheck():
+    """自检控制台: 红外发射 / 麦克风音量 / ASR+声纹 逐项自检。"""
+    path = os.path.join(TEMPLATES_DIR, "selfcheck.html")
+    if os.path.exists(path):
+        return FileResponse(path)
+    raise HTTPException(404, "Not found")
+
+
 # --- API routes ---
 app.include_router(router)
 
@@ -532,19 +568,21 @@ if os.path.exists(STATIC_DIR):
 
 
 # --- 手动保底控制台应用 (第二端口, config.MANUAL_HTTP_PORT=35788) ---
-# 语音识别失效时的备用操控入口: 选用户 → 手动发射红外 / 控制 PPT。
-# 复用同一个 router 与管理器单例; 刻意不带 lifespan, 避免第二端口启动时
-# 重复跑模型加载/预热。页面本身自包含(内联 CSS/JS), 不依赖前端构建链。
+# 35788 轻量入口: 导航页(/) → 手动保底控制台 / 自检控制台。
+# 复用同一个 router 与管理器单例 (发射红外/用麦克风必须共享硬件单例);
+# 刻意不带 lifespan, 避免第二端口启动时重复跑模型加载/预热。
+# 页面本身自包含(内联 CSS/JS), 不依赖前端构建链。
 manual_app = FastAPI(
-    title="语音控制红外发射系统 — 手动保底控制台", version="2.0.1",
-    description="Voice-loss fallback: manual IR emission & PPT control")
+    title="语音控制红外发射系统 — 轻量入口", version="2.0.1",
+    description="Voice-loss fallback: manual IR emission, self-check & PPT control")
 manual_app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                           allow_headers=["*"])
 
 
 @manual_app.get("/")
 async def manual_index():
-    path = os.path.join(TEMPLATES_DIR, "manual.html")
+    """35788 入口导航页: 手动控制台 / 自检控制台 / 主控台跳转。"""
+    path = os.path.join(TEMPLATES_DIR, "portal.html")
     if os.path.exists(path):
         return FileResponse(path)
     raise HTTPException(404, "Not found")
@@ -552,7 +590,18 @@ async def manual_index():
 
 @manual_app.get("/manual.html")
 async def manual_page():
-    return await manual_index()
+    path = os.path.join(TEMPLATES_DIR, "manual.html")
+    if os.path.exists(path):
+        return FileResponse(path)
+    raise HTTPException(404, "Not found")
+
+
+@manual_app.get("/selfcheck.html")
+async def selfcheck_page():
+    path = os.path.join(TEMPLATES_DIR, "selfcheck.html")
+    if os.path.exists(path):
+        return FileResponse(path)
+    raise HTTPException(404, "Not found")
 
 
 manual_app.include_router(router)
@@ -561,7 +610,7 @@ if os.path.exists(STATIC_DIR):
 
 
 def _find_free_port(start=8000, end=8099):
-    """Find a free port in the given range."""
+    """Find a free port in the given range. 全占用返回 None (调用方显式报错退出)。"""
     import socket
     for port in range(start, end + 1):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -570,7 +619,7 @@ def _find_free_port(start=8000, end=8099):
                 return port
             except OSError:
                 continue
-    return start  # fallback
+    return None
 
 
 def _is_port_available(port):
@@ -591,6 +640,10 @@ def main():
     if not _is_port_available(port):
         old_port = port
         port = _find_free_port()
+        if port is None:
+            print("  ERROR: 主端口与 8000-8099 回落区间全部被占用，无法启动。"
+                  "请释放端口或设置 HTTP_PORT 后重试。", flush=True)
+            raise SystemExit(1)
         print(f"  Port {old_port} is in use, using {port}")
 
     import socket

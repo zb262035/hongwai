@@ -26,6 +26,8 @@ class ParaformerStream:
     running transcript of the session.
     """
 
+    _recognizer_cache = None  # 模块级单例: 识别器无会话状态, 每次监听只建新 stream
+
     def __init__(self):
         self._recognizer = None
         self._stream = None
@@ -45,18 +47,25 @@ class ParaformerStream:
         return (int8 or hits)[0] if hits else None
 
     def load(self):
-        import sherpa_onnx
-        encoder = self._pick('encoder')
-        decoder = self._pick('decoder')
-        if not (encoder and decoder):
-            raise FileNotFoundError(f'paraformer onnx missing in {PARA_STREAM_MODEL_DIR}')
-        self._recognizer = sherpa_onnx.OnlineRecognizer.from_paraformer(
-            tokens=os.path.join(PARA_STREAM_MODEL_DIR, 'tokens.txt'),
-            encoder=encoder, decoder=decoder,
-            num_threads=2, sample_rate=TARGET_SAMPLE_RATE, feature_dim=80,
-            enable_endpoint_detection=False, provider=SHERPA_PROVIDER,
-        )
+        if ParaformerStream._recognizer_cache is not None:
+            # 复用已加载的识别器, 免去每次开关监听重新读盘初始化 (0.5~2s)
+            self._recognizer = ParaformerStream._recognizer_cache
+        else:
+            import sherpa_onnx
+            encoder = self._pick('encoder')
+            decoder = self._pick('decoder')
+            if not (encoder and decoder):
+                raise FileNotFoundError(f'paraformer onnx missing in {PARA_STREAM_MODEL_DIR}')
+            self._recognizer = sherpa_onnx.OnlineRecognizer.from_paraformer(
+                tokens=os.path.join(PARA_STREAM_MODEL_DIR, 'tokens.txt'),
+                encoder=encoder, decoder=decoder,
+                num_threads=2, sample_rate=TARGET_SAMPLE_RATE, feature_dim=80,
+                enable_endpoint_detection=False, provider=SHERPA_PROVIDER,
+            )
+            ParaformerStream._recognizer_cache = self._recognizer
+        # 每次监听会话用全新 stream + 清空增量基线, 不带入上一会话状态
         self._stream = self._recognizer.create_stream()
+        self._prev_text = ''
 
     def feed(self, chunk):
         """Feed one 16k mono float32 chunk; return newly confirmed text ('' if none)."""

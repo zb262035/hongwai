@@ -151,21 +151,25 @@ function connectLogWebSocket() {
         logWsReconnectAttempts = 0; // Reset on successful connection
         console.debug('Log WebSocket connected');
     };
-    logWebSocket.onclose = (event) => {
+    logWebSocket.onclose = function (event) {
+        // 只清理仍指向自己的引用 (旧 socket 的异步 onclose 不能抹掉新连接)
+        if (logWebSocket !== null && logWebSocket !== this) return;
         logWebSocket = null;
         // Don't reconnect if closed normally (code 1000-1001)
         if (event.code === 1000 || event.code === 1001) {
             console.debug('Log WebSocket closed normally');
             return;
         }
-        // Exponential backoff with max attempts
+        // Exponential backoff; 达到上限后转为 60s 慢速无限重试,
+        // 避免服务器一次较长重启就永久退化为全量轮询
         if (logWsReconnectAttempts < MAX_LOG_WS_RECONNECT) {
             const delay = Math.min(5000 * Math.pow(1.5, logWsReconnectAttempts), 30000);
             logWsReconnectAttempts++;
             console.debug(`Log WebSocket reconnecting in ${delay}ms (attempt ${logWsReconnectAttempts})`);
             trackedSetTimeout(connectLogWebSocket, delay);
         } else {
-            console.error('Log WebSocket max reconnect attempts reached');
+            console.warn('Log WebSocket slow reconnecting in 60s');
+            trackedSetTimeout(connectLogWebSocket, 60000);
         }
     };
     logWebSocket.onerror = (error) => {
@@ -183,6 +187,7 @@ document.addEventListener('DOMContentLoaded', () => {
     loadGpuStatus();
     loadASRModels();  // 加载 ASR 模型列表
     loadVoiceprintModels(); // 加载声纹模型列表
+    refreshAmbientStatus(); // 环境音状态 (注册/增强数据增强用)
     refreshModelStates(); // 模型内存管理按钮状态
     applyVadParams();     // VAD 断句参数以服务端为准
     connectLogWebSocket(); // WebSocket 实时接收结果

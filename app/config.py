@@ -28,8 +28,12 @@ VAD_MAX_SPEECH_MS = 8000  # 最长语音强制断句(服务器通道)
 SILERO_MIN_SILENCE_MS = 100
 # ── FSMN-VAD 流式断句 (服务器通道首选; models/fsmn-vad 缺失时回退能量+Silero 两段式) ──
 FSMN_VAD_MODEL_DIR = 'models/fsmn-vad'
-FSMN_VAD_CHUNK_MS = 200        # 流式喂入块长 (模型按此粒度推理)
-FSMN_VAD_END_SILENCE_MS = 500  # 句尾静音判定 (模型默认 800ms, 命令场景调快更跟手)
+FSMN_VAD_CHUNK_MS = 100        # 流式喂入块长 (模型按此粒度推理; 小块降低句尾量化延迟)
+FSMN_VAD_END_SILENCE_MS = 300  # 句尾静音判定 (模型默认 800ms; 命令场景压低换发射延迟, 过小易提前断句)
+# ── PPT 联动: 检测到 PowerPoint/WPS 打开文稿时自动开启服务器麦克风监听 ──
+AUTO_LISTEN_WITH_PPT = True    # True=开 PPT 即自动录音, 无需手动点「开始监听」;
+                               # 手动停止后同一份 PPT 不再自动重启, 关闭 PPT 后复位
+PPT_WATCH_INTERVAL_S = 3.0     # PPT 开启状态探测间隔 (只探测已运行实例, 绝不拉起进程)
 # ── sherpa-onnx KWS 口令热词旁路 (连续语流中直接检出提示词, 不依赖断句结果) ──
 KWS_MODEL_DIR = 'models/kws/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23'
 KWS_KEYWORDS_FILE = 'models/kws/keywords.txt'  # 由绑定提示词自动生成
@@ -60,6 +64,9 @@ DEFAULT_SIMILARITY_THRESHOLD = 0.50
 # 2.5 → 2.0 (2026-09-10): 日志实测短口令在 4 人 cohort 下 z 中位数仅 ~1.8,
 # 真实注册用户的口令大量落在 2.0~2.5 被误拒 (被拒者 raw 中位 0.46, 远超绝对阈值)。
 ASNORM_Z_THRESHOLD = 2.0
+AS_NORM_HARD_GATE = False  # False=近平手(AS-Norm 不过)时按最高置信归属, 音色接近的
+                           # 用户对不再整句拒绝; True=整句拒绝(宁可不发不发错)。
+                           # 关掉硬门后防误触依赖绝对阈值, 建议把相似度阈值滑条调到 ~0.40
 # 注册用户少于该值时协 cohorts 无区分度, 跳过 AS-Norm 门(仅绝对阈值)
 ASNORM_MIN_USERS = 3
 # AS-Norm cohort 先验收缩强度 (等效先验样本数): 小 cohort(3~5人)的均值/方差
@@ -70,14 +77,23 @@ ASNORM_PRIOR_STRENGTH = 2.0
 SPEAKER_RESCUE_MARGIN = 0.10
 # 多嵌入打分: 每用户留档的逐样本嵌入上限(第0行恒为质心, 兼容旧单张量文件)
 VP_STORED_SAMPLES_MAX = 20
+VP_ROW_DOMAIN_SHORT_S = 4.0   # 逐样本域分界: <4s 短口令域 / ≥4s 长段域 (识别按语句时长选同域行)
 # 增强 EMA: 新数据固定占比(旧逻辑按累计数加权, 双计数 bug 致逐轮减半失效)
 ENHANCE_NEW_SHARE = 0.20
 # 增强安全门: 新嵌入与现有质心的平均余弦低于该值时拒绝(疑非本人/坏音频)
 ENHANCE_MIN_CENTROID_SIM = 0.20
 # 注册后与其他用户质心交叉相似度超过该值时告警(易混淆)
 CONFUSION_WARN_SIM = 0.40
+CONFUSION_MIN_MARGIN = 0.10  # 混淆拒绝门(可分边距): 新素材每行的"对自己声纹池最高分"
+                             # 减"对他人声纹池最高分"的平均边距低于此值才拒绝。
+                             # 质心相似度不是可分性的可靠判据 (实测质心 0.70 的两个
+                             # 不同人, 逐样本+分域打分边距可达 0.3, 必须放行)
 # 真实环境噪声文件(存在时注册增强用其替代合成高斯噪声)
 AMBIENT_NOISE_PATH = 'data/ambient_noise.wav'
+# 自检页"红外自检"码表: 由自检界面在线增删并持久化 (data/selfcheck_ir.json),
+# 与主系统 ir_codes 绑定库完全独立; 也可在下方预置初始码, 启动时若文件
+# 尚不存在则以其初始化。每项 {"label": 按钮文案, "code": hex}
+SELFCHECK_IR_CODES = []
 # 会话平滑(仅演示模式): 连续同一说话人 streak 内, 阈值下方该裕度内接续
 SESSION_SMOOTH_GAP_S = 30
 SESSION_SMOOTH_MARGIN = 0.15

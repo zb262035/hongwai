@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>语音控制红外发射系统 · 入口</title>
+<style>
+  :root {
+    --bg-base: #0F172A; --bg-surface: #1E293B; --bg-elevated: #334155; --bg-hover: #475569;
+    --border: #334155; --text: #E2E8F0; --text-dim: #94A3B8;
+    --accent: #3B82F6; --success: #22C55E; --danger: #EF4444; --warn: #F59E0B;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: var(--bg-base); color: var(--text); min-height: 100vh;
+         font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; padding: 48px 20px; }
+  h1 { font-size: 22px; font-weight: 600; margin-bottom: 6px; }
+  .sub { color: var(--text-dim); font-size: 13px; margin-bottom: 34px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+          gap: 18px; width: 100%; max-width: 860px; }
+  a.card { display: block; text-decoration: none; color: var(--text);
+           background: var(--bg-surface); border: 1px solid var(--border); border-radius: 14px;
+           padding: 22px 24px; transition: border-color .15s, transform .1s, background .15s; }
+  a.card:hover { border-color: var(--accent); background: var(--bg-hover); transform: translateY(-2px); }
+  .card .icon { font-size: 30px; margin-bottom: 10px; }
+  .card h2 { font-size: 16px; font-weight: 600; margin-bottom: 8px; color: var(--accent); }
+  .card p { font-size: 13px; color: var(--text-dim); line-height: 1.7; }
+  .card p b { color: var(--text); font-weight: 600; }
+  .status { margin-top: 34px; display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  .chip { font-size: 12px; padding: 6px 14px; border-radius: 999px;
+          border: 1px solid var(--border); background: var(--bg-surface); color: var(--text-dim); }
+  .chip.ok { color: var(--success); border-color: rgba(34,197,94,.4); }
+  .chip.bad { color: var(--danger); border-color: rgba(239,68,68,.4); }
+  .foot { margin-top: 26px; font-size: 12px; color: var(--text-dim); }
+</style>
+</head>
+<body>
+  <h1>语音控制红外发射系统</h1>
+  <div class="sub">35788 轻量入口 · 与主控台同一服务，数据互通</div>
+
+  <div class="grid">
+    <a class="card" href="/selfcheck.html">
+      <div class="icon">🧪</div>
+      <h2>自检控制台</h2>
+      <p>绑定红外与麦克风后的逐项自检：<b>红外固定码发射</b>、<b>麦克风音量条</b>、
+         <b>ASR 转写 + 声纹归属</b>端到端验证。局域网内任何设备打开本页即可远程测试服务器硬件。</p>
+    </a>
+    <a class="card" href="/manual.html">
+      <div class="icon">🎮</div>
+      <h2>手动保底控制台</h2>
+      <p>语音识别失效时的备用操控：选用户 → <b>手动发射红外</b> / 翻页 PPT，
+         带三栏实时日志（转写 / 发射 / 系统）。也可在局域网任意设备打开当遥控器。</p>
+    </a>
+    <a class="card" id="main-link" href="/">
+      <div class="icon">🖥️</div>
+      <h2>主控台（35789）</h2>
+      <p>完整功能：用户与声纹注册、<b>演示模式</b>（台词驱动 PPT）、模型装载、
+         环境音与阈值设置、实时日志监控。</p>
+    </a>
+  </div>
+
+  <div class="status">
+    <span class="chip" id="chip-asr">ASR: 检测中…</span>
+    <span class="chip" id="chip-vp">声纹: 检测中…</span>
+    <span class="chip" id="chip-serial">串口: 检测中…</span>
+  </div>
+  <div class="foot">局域网设备请将上方主控台链接中的端口保持 35789；防火墙需放行对应端口。</div>
+
+<script>
+'use strict';
+// 主控台在 35789 端口: 按当前访问的主机名动态生成, 局域网设备也能直达
+document.getElementById('main-link').href = `http://${location.hostname}:35789/`;
+
+async function chip(id, ok, text) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.classList.toggle('ok', ok);
+  el.classList.toggle('bad', !ok);
+}
+(async () => {
+  const get = p => fetch(p).then(r => r.json()).catch(() => null);
+  const [models, com] = await Promise.all([get('/api/model_states'), get('/api/com_ports')]);
+  if (models && models.asr) {
+    chip('chip-asr', models.asr.loaded,
+         `ASR: ${models.asr.loaded ? '已加载 · ' + models.asr.current : '未加载'}`);
+  } else chip('chip-asr', false, 'ASR: 查询失败');
+  if (models && models.voiceprint) {
+    chip('chip-vp', models.voiceprint.loaded,
+         `声纹: ${models.voiceprint.loaded ? '已加载 · ' + models.voiceprint.current : '未加载'}`);
+  } else chip('chip-vp', false, '声纹: 查询失败');
+  if (com && com.status) {
+    chip('chip-serial', com.status.is_bound,
+         `串口: ${com.status.is_bound ? com.status.current_port : '未绑定'}`);
+  } else chip('chip-serial', false, '串口: 查询失败');
+})();
+</script>
+</body>
+</html>

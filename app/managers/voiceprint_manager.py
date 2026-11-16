@@ -21,9 +21,10 @@ from app.config import (
     CAMPPLUS_MODEL_DIR, ERES2NETV2_MODEL_DIR, ERES2NETV2_MODEL_FILE,
     WESPEAKER_MODEL_DIR, DEFAULT_SIMILARITY_THRESHOLD,
     AUDIO_NORMALIZE_PEAK, TARGET_SAMPLE_RATE,
-    ASNORM_Z_THRESHOLD, ASNORM_MIN_USERS, ASNORM_PRIOR_STRENGTH,
+    ASNORM_Z_THRESHOLD, ASNORM_MIN_USERS, ASNORM_PRIOR_STRENGTH, AS_NORM_HARD_GATE,
     VP_STORED_SAMPLES_MAX, ENHANCE_NEW_SHARE, ENHANCE_MIN_CENTROID_SIM,
-    CONFUSION_WARN_SIM, AMBIENT_NOISE_PATH,
+    CONFUSION_WARN_SIM, CONFUSION_MIN_MARGIN,
+    AMBIENT_NOISE_PATH, VP_ROW_DOMAIN_SHORT_S,
 )
 from app.managers.user_manager import is_safe_username
 
@@ -218,9 +219,48 @@ class VoiceprintManager:
             return t.view(1, -1)
         return t
 
-    def _load_stacked(self, path):
+    def _load_voiceprint(self, path):
+        """加载声纹文件 → (stacked (K,192), row_durations)。
+        新格式为 {"stacked":..., "row_durations":[...]} —— 行时长标签, 第0行
+        质心为 None(域中性); 旧格式纯张量 → 时长全 None, 所有行与任何语句
+        时长兼容 (平滑迁移, 行为与改造前一致)。"""
         t = torch.load(path, weights_only=True, map_location='cpu')
-        return self._as_stacked(t)
+        if isinstance(t, dict):
+            stacked = self._as_stacked(t.get("stacked"))
+            durs = list(t.get("row_durations") or [])
+        else:
+            stacked = self._as_stacked(t)
+            durs = []
+        durs = (durs + [None] * stacked.shape[0])[:stacked.shape[0]]
+        return stacked, durs
+
+    def _load_stacked(self, path):
+        return self._load_voiceprint(path)[0]
+
+    def _save_voiceprint(self, stacked, row_durations, path):
+        """原子保存: 堆叠矩阵 + 逐行时长标签 (第0行质心 = None 域中性)。"""
+        self._atomic_save({"stacked": stacked, "row_durations": list(row_durations)}, path)
+
+    @staticmethod
+    def _merge_sample_rows(prev_rows, prev_durs, new_rows, new_durs):
+        """逐样本池合并: 短/长域各自独立 FIFO, 每域上限 VP_STORED_SAMPLES_MAX//2
+        —— 长段素材与短口令素材互不挤占, 新素材只淘汰本域最老的行。
+        无时长标签(旧档)的行归入长域桶 (打分时它们与任何语句时长兼容)。"""
+        def dom(d):
+            return 'short' if (d is not None and d < VP_ROW_DOMAIN_SHORT_S) else 'long'
+        cap_each = max(4, VP_STORED_SAMPLES_MAX // 2)
+        buckets = {'long': ([], []), 'short': ([], [])}
+        for r, d in zip(list(prev_rows) + list(new_rows),
+                        list(prev_durs) + list(new_durs)):
+            b_rows, b_durs = buckets[dom(d)]
+            b_rows.append(r.squeeze() if r.dim() > 1 else r)
+            b_durs.append(d)
+            while len(b_rows) > cap_each:
+                b_rows.pop(0)
+                b_durs.pop(0)
+        rows = buckets['long'][0] + buckets['short'][0]
+        durs = buckets['long'][1] + buckets['short'][1]
+        return rows, durs
 
     def _vp_path(self, username, family=None):
         """Per-model voiceprint file path: <username>__<family>.pt."""
@@ -674,10 +714,10 @@ class VoiceprintManager:
                 audio_data = base64.b64decode(b64)
                 waveform = self._process_audio(audio_data)
                 if waveform is not None:
-                    audio_durations.append(waveform.shape[-1] / TARGET_SAMPLE_RATE)
                     orig_emb = self._get_embedding_from_waveform(waveform)
                     if orig_emb is not None:
                         original_embs.append(orig_emb)
+                        audio_durations.append(waveform.shape[-1] / TARGET_SAMPLE_RATE)
                     aug_waveforms, orig_flags = self._augment_audio(waveform)
                     for i, aw in enumerate(aug_waveforms):
                         emb = self._get_embedding_from_waveform(aw)
@@ -690,14 +730,21 @@ class VoiceprintManager:
             valid_idx, outlier_idx = self._detect_outliers(all_embs)
             final_emb = self._weighted_average(all_embs, valid_idx, is_orig_flags)
             quality = self._check_quality(original_embs, audio_durations)
+            # 混淆拒绝门(可分边距): 注册无既有池, 用同批样本留一法估 genuine
+            reject = self._confusion_reject(username, original_embs)
+            if reject:
+                return False, (f"注册已拒绝：{reject}。请更换明显不同的语音素材"
+                               f"（不同的人或音色）重新录制，或与其合并为同一用户"), None
             save_path = self._vp_path(username)
-            # 多嵌入存档: 第0行质心 + 逐原始样本嵌入 (识别取最高分, 见 identify_speaker)
+            # 多嵌入存档: 第0行质心 + 逐原始样本嵌入 (识别取最高分, 见 identify_speaker);
+            # 行带时长标签 (第0行质心=None 域中性), 识别按语句时长选同域行
             if original_embs:
                 sample_rows = torch.stack([e.squeeze() for e in original_embs])
             else:
                 sample_rows = torch.empty(0, final_emb.shape[0])
             stacked = torch.cat([final_emb.view(1, -1), sample_rows])[:1 + VP_STORED_SAMPLES_MAX]
-            self._atomic_save(stacked, save_path)
+            row_durations = [None] + audio_durations[:stacked.shape[0] - 1]
+            self._save_voiceprint(stacked, row_durations, save_path)
             metadata = {
                 "file_path": save_path,
                 "registered_at": datetime.now(timezone.utc).isoformat(),
@@ -747,13 +794,15 @@ class VoiceprintManager:
     def _update_voiceprint_locked(self, username, audio_base64_list, save_path,
                                   method="enhance"):
         try:
-            existing = self._load_stacked(save_path)     # (K,192): 质心+逐样本
+            existing, prev_durs = self._load_voiceprint(save_path)
             centroid = existing[0]
             if existing.shape[0] > 1:
                 prev_samples = existing[1:]
+                prev_durs = prev_durs[1:]
             else:
                 prev_samples = torch.empty(0, existing.shape[1])
-            new_embs = []
+                prev_durs = []
+            new_embs, new_durs = [], []
             for b64 in audio_base64_list:
                 audio_data = base64.b64decode(b64)
                 waveform = self._process_audio(audio_data)
@@ -765,6 +814,7 @@ class VoiceprintManager:
                         emb = self._get_embedding_from_waveform(waveform)
                         if emb is not None:
                             new_embs.append(emb.squeeze())
+                            new_durs.append(waveform.shape[-1] / TARGET_SAMPLE_RATE)
             if not new_embs:
                 return False, "No valid audio processed", None
             # 离群剔除: 与注册同口径的组内互比 (样本<4 条时不剔除)
@@ -784,10 +834,19 @@ class VoiceprintManager:
             # 新数据影响 1.7%→0.85%→0.43% 递减, 增强数轮后近乎无效。
             new_mean = torch.stack(kept).mean(dim=0)
             updated = centroid * (1.0 - ENHANCE_NEW_SHARE) + new_mean * ENHANCE_NEW_SHARE
-            # 逐样本留档追加 (FIFO 到上限), 供多嵌入打分
-            sample_rows = torch.cat([prev_samples, torch.stack(kept)])[-VP_STORED_SAMPLES_MAX:]
-            stacked = torch.cat([updated.view(1, -1), sample_rows])
-            self._atomic_save(stacked, save_path)
+            # 混淆拒绝门(可分边距): 新素材对自己既有池的得分, 必须显著高于
+            # 对其他用户声纹池的得分 —— 边距不足说明素材会互相吞并, 拒绝合并
+            own_pool = (torch.cat([centroid.view(1, -1), prev_samples])
+                        if prev_samples.numel() else centroid.view(1, -1))
+            reject = self._confusion_reject(username, kept, own_pool=own_pool)
+            if reject:
+                return False, (f"增强已拒绝：{reject}。请为该用户更换明显不同的语音素材"
+                               f"重录（不同的人或音色），或与其合并为同一用户"), None
+            # 逐样本留档 (短/长域分桶 FIFO: 新行只挤同域旧行, 两类素材互不挤占)
+            kept_durs = [new_durs[i] for i in valid_idx]
+            rows, durs = self._merge_sample_rows(prev_samples, prev_durs, kept, kept_durs)
+            stacked = torch.cat([updated.view(1, -1), torch.stack(rows)])
+            self._save_voiceprint(stacked, [None] + durs, save_path)
             old_meta = self.get_status(username)
             old_version = old_meta.get('version', '1.0') if old_meta else '1.0'
             total = ((old_meta.get('training_samples', 0) or 0) if old_meta else 0) + len(kept)
@@ -839,6 +898,50 @@ class VoiceprintManager:
         if best_name and best_sim >= CONFUSION_WARN_SIM:
             return (f"新声纹与「{best_name}」相似度 {best_sim:.2f}，两人可能互相混淆——"
                     f"建议追加差异化样本（换内容/语气），或适当调高相似度阈值")
+        return None
+
+    def _confusion_reject(self, username, new_rows, own_pool=None):
+        """混淆拒绝门(可分边距版): 对新素材每一行计算
+        genuine(对自己声纹池的最高分; 注册时无既有池, 用同批其它行留一法)
+        与 impostor(对其他用户全部行+质心的最高分), 平均边距
+        < CONFUSION_MIN_MARGIN 时拒绝。
+
+        质心相似度不是可分性的可靠判据: 实测质心 0.70 的两个不同人,
+        逐样本+分域打分的运行时边距可达 0.3 (必须放行); 真正同一音源
+        的素材边距≈0 (必须拒绝)。旧版按质心硬线会误杀合法的相近声音注册。"""
+        if (self._user_manager is None or new_rows is None
+                or len(new_rows) == 0):
+            return None
+        own = torch.nn.functional.normalize(
+            torch.stack([r.squeeze() if r.dim() > 1 else r for r in new_rows]), dim=1)
+        if own_pool is not None:
+            pool = torch.nn.functional.normalize(self._as_stacked(own_pool), dim=1)
+            genuine = (own @ pool.T).max(dim=1).values
+        else:
+            sims_own = own @ own.T
+            if sims_own.shape[0] < 2:
+                return None
+            off = sims_own.clone()
+            off.fill_diagonal_(-1.0)
+            genuine = off.max(dim=1).values
+        per_user = {}
+        for other in self._user_manager.get_users():
+            if other == username:
+                continue
+            reg = self._get_cached_embedding(other)
+            if reg is None:
+                continue
+            o_n = torch.nn.functional.normalize(self._as_stacked(reg), dim=1)
+            imp = (own @ o_n.T).max(dim=1).values
+            # 逐用户取平均边距: 任一已有用户的边距不足即构成混淆,
+            # 不能跨用户取平均 (安全用户会稀释危险对的负边距)
+            per_user[other] = float(np.mean((genuine - imp).tolist()))
+        if per_user:
+            worst_name, worst_margin = min(per_user.items(), key=lambda kv: kv[1])
+            if worst_margin < CONFUSION_MIN_MARGIN:
+                return (f"新素材与用户「{worst_name}」的声纹不可分（可分边距 "
+                        f"{worst_margin:.2f} < {CONFUSION_MIN_MARGIN}），"
+                        f"两者会互相吞并对方的高分")
         return None
 
     # --- 稿件增强: 上传完整长录音, 自动切分训练并留档 ---
@@ -935,6 +1038,39 @@ class VoiceprintManager:
                    f"已合并进声纹，切片已留档")
         return ok, msg, meta
 
+    def register_from_manuscript(self, username, audio_bytes, source_name=None):
+        """完整稿件录音注册: 服务端 VAD 切分为训练段 → 标准注册管线
+        (增强 + 离群剔除 + 质心/逐样本堆叠存档) → 切片 WAV 留档。
+
+        与 enhance_from_manuscript 同一套切分; 已有该模型声纹时拒绝,
+        引导走稿件增强 (注册会整体覆盖)。"""
+        if not is_safe_username(username):
+            return False, "Invalid username", None
+        save_path = self._vp_path(username)
+        if os.path.exists(save_path):
+            return False, "该用户在当前模型上已有声纹，请使用「完整稿件增强」追加训练（注册会整体覆盖）", None
+        waveform = self._process_audio(audio_bytes)
+        if waveform is None:
+            return False, "音频解码失败（支持 WAV/MP3/M4A/OGG/FLAC/WEBM）", None
+        chunks = self._split_manuscript(waveform)
+        if not chunks:
+            return False, "未切分出有效语音段（录音太短或基本无语音，段落需 ≥6 秒）", None
+        from scipy.io import wavfile
+        b64_list = []
+        for c in chunks:
+            buf = io.BytesIO()
+            wavfile.write(buf, TARGET_SAMPLE_RATE,
+                          (np.clip(c, -1.0, 1.0) * 32767).astype(np.int16))
+            b64_list.append(base64.b64encode(buf.getvalue()).decode('ascii'))
+        speech_s = sum(len(c) for c in chunks) / TARGET_SAMPLE_RATE
+        ok, msg, meta = self.register_voiceprint(username, b64_list)
+        if ok:
+            logger.info(f"manuscript register {username}: {len(chunks)} chunks, "
+                        f"{speech_s:.0f}s speech, source={source_name or 'unnamed'}")
+            msg = (f"稿件注册完成：切分 {len(chunks)} 段（有效语音约 {speech_s:.0f} 秒），"
+                   f"已训练声纹，切片已留档")
+        return ok, msg, meta
+
     def delete_voiceprint(self, username, model_id=None):
         """Delete voiceprint(s). model_id=None deletes ALL models for the user;
         otherwise only <username>__<model_id>.pt is removed."""
@@ -1004,8 +1140,8 @@ class VoiceprintManager:
         details = self._user_manager.get_user_details(username)
         return details.get('voiceprints') if details else None
 
-    def _get_cached_embedding(self, username):
-        """Load voiceprint embedding from cache or disk (with mtime check)."""
+    def _get_cached_voiceprint(self, username):
+        """Load (stacked, row_durations) from cache or disk (with mtime check)."""
         if not is_safe_username(username):
             return None
         save_path = self._vp_path(username)
@@ -1021,16 +1157,21 @@ class VoiceprintManager:
                     return self._embedding_cache[username]
 
             # Load outside lock to avoid blocking
-            emb = self._load_stacked(save_path)   # (K,192): 质心+逐样本, 兼容旧 1-D
+            vp = self._load_voiceprint(save_path)
 
             with self._cache_lock:
-                self._embedding_cache[username] = emb
+                self._embedding_cache[username] = vp
                 self._embedding_cache_ts[username] = mtime
 
-            return emb
+            return vp
         except Exception as e:
             logger.error(f"Cache load error for {username}: {e}")
             return None
+
+    def _get_cached_embedding(self, username):
+        """Stacked matrix only (centroid + per-sample rows); see _get_cached_voiceprint."""
+        vp = self._get_cached_voiceprint(username)
+        return vp[0] if vp is not None else None
 
     def invalidate_embedding_cache(self, username=None):
         """Clear embedding cache for a user (or all users)."""
@@ -1093,12 +1234,19 @@ class VoiceprintManager:
             logger.error(f"Verify error: {e}")
             return False, 0.0
 
-    def identify_speaker(self, embedding, threshold=0.5, return_scores=False):
+    def identify_speaker(self, embedding, threshold=0.5, return_scores=False,
+                         utterance_s=None):
         """Identify speaker against all registered users.
 
-        多嵌入打分: 每用户得分 = max(对质心, 对逐样本嵌入) —— 短指令嵌入
+        多嵌入打分: 每用户得分 = max(对质心, 对同域逐样本嵌入) —— 短指令嵌入
         天然偏离长句平均质心, 逐样本命中能显著抬升本人分(实测 +0.06~+0.13)
         而冒充者分基本不变。
+
+        utterance_s: 本次语句时长(秒)。逐样本行带时长标签时, 只与同域行
+        (<VP_ROW_DOMAIN_SHORT_S 为短口令域, 其余为长段域) 比较 —— 长段朗读
+        素材与短口令素材互为异域, 跨域比较会把两类素材的分数搅在一起;
+        质心行恒参与。无时长标签的旧档行全部兼容。utterance_s=None 时与
+        旧行为一致 (全部行参与)。
 
         Accept requires BOTH:
         - absolute gate: best raw cosine >= threshold (runtime-tunable slider)
@@ -1120,15 +1268,16 @@ class VoiceprintManager:
             embedding = embedding.squeeze()
 
         # Collect stacked embeddings per user (skip users without registration)
-        names, rows_list, counts = [], [], []
+        names, rows_list, counts, durs_list = [], [], [], []
         for username in users:
-            reg = self._get_cached_embedding(username)
-            if reg is None:
+            vp = self._get_cached_voiceprint(username)
+            if vp is None:
                 continue
-            reg = self._as_stacked(reg)
+            reg = self._as_stacked(vp[0])
             names.append(username)
             rows_list.append(reg)
             counts.append(reg.shape[0])
+            durs_list.append(vp[1])
 
         if not names:
             return (best_user, best_score, {}) if return_scores else (best_user, best_score)
@@ -1140,8 +1289,19 @@ class VoiceprintManager:
         # 每用户取其全部行(质心+样本)的最高分; offsets 记录各用户行块起点
         raw_scores, offsets = {}, []
         offset = 0
-        for name, cnt in zip(names, counts):
-            raw_scores[name] = float(all_scores[offset:offset + cnt].max().item())
+        for i, (name, cnt) in enumerate(zip(names, counts)):
+            seg = all_scores[offset:offset + cnt]
+            durs = durs_list[i]
+            if utterance_s is not None and any(d is not None for d in durs):
+                # 域感知: 只取与本次语句同时长的样本行 (质心行 None 恒兼容);
+                # 无同域样本行时退回质心
+                q_short = utterance_s < VP_ROW_DOMAIN_SHORT_S
+                idxs = [j for j, d in enumerate(durs)
+                        if d is None or ((d < VP_ROW_DOMAIN_SHORT_S) == q_short)]
+                raw_scores[name] = (float(seg[idxs].max().item()) if idxs
+                                    else float(seg[0].item()))
+            else:
+                raw_scores[name] = float(seg.max().item())
             offsets.append(offset)
             offset += cnt
 
@@ -1174,10 +1334,21 @@ class VoiceprintManager:
             if sd > 1e-4:
                 z = (best_score - mu) / sd
                 if z < ASNORM_Z_THRESHOLD:
-                    accepted = False
-                    logger.info(
-                        f"AS-Norm rejected {best_user_name}: raw={best_score:.4f} "
-                        f"z={z:+.2f} < {ASNORM_Z_THRESHOLD} (cohort mean {mu:.3f}, sd {sd:.3f})")
+                    runner = max(((u, s) for u, s in raw_scores.items() if u != best_user_name),
+                                 key=lambda kv: kv[1], default=(None, 0.0))
+                    if AS_NORM_HARD_GATE:
+                        accepted = False
+                        logger.info(
+                            f"AS-Norm rejected {best_user_name}: raw={best_score:.4f} "
+                            f"z={z:+.2f} < {ASNORM_Z_THRESHOLD} (cohort mean {mu:.3f}, sd {sd:.3f})")
+                    else:
+                        # 软模式: 近平手不整句拒绝, 按最高置信归属 —— 音色接近的
+                        # 用户对若硬拒绝, 后注册一方会完全不可用。第二名信息记
+                        # 入日志便于观察误归属。
+                        logger.info(
+                            f"AS-Norm near-tie (soft): {best_user_name} raw={best_score:.4f} "
+                            f"z={z:+.2f} < {ASNORM_Z_THRESHOLD}, runner-up "
+                            f"{runner[0]}:{runner[1]:.4f} — 按最高置信归属")
 
         result_user = best_user_name if accepted else None
         result = (result_user, best_score, raw_scores) if return_scores else (result_user, best_score)
@@ -1257,13 +1428,20 @@ class VoiceprintManager:
                 if waveform.dim() == 1:
                     waveform = waveform.unsqueeze(0)
             except Exception:
+                # libsndfile/torchaudio 不支持 m4a/aac 等容器: 回退 PyAV 解码。
+                # 绝不能直接落到裸 int16 解释——那会把压缩字节当 PCM 静默产生垃圾。
                 try:
                     audio_io = io.BytesIO(audio_data)
-                    data = np.frombuffer(audio_io.read(), dtype=np.int16).astype(np.float32) / 32768.0
+                    waveform = self._decode_with_av(audio_io)
                     sr = TARGET_SAMPLE_RATE
-                    waveform = torch.from_numpy(data).unsqueeze(0)
                 except Exception:
-                    return None
+                    try:
+                        audio_io = io.BytesIO(audio_data)
+                        data = np.frombuffer(audio_io.read(), dtype=np.int16).astype(np.float32) / 32768.0
+                        sr = TARGET_SAMPLE_RATE
+                        waveform = torch.from_numpy(data).unsqueeze(0)
+                    except Exception:
+                        return None
         if sr != TARGET_SAMPLE_RATE:
             waveform = torchaudio.transforms.Resample(sr, TARGET_SAMPLE_RATE)(waveform)
         if waveform.shape[0] > 1:
@@ -1272,6 +1450,24 @@ class VoiceprintManager:
         if max_val > 0:
             waveform = waveform / max_val * AUDIO_NORMALIZE_PEAK
         return waveform
+
+    @staticmethod
+    def _decode_with_av(stream, target_sr=TARGET_SAMPLE_RATE):
+        """PyAV 解码任意容器/编码 (m4a/aac/mp3/ogg/...) → mono torch (1,N) @16k。"""
+        import av
+        container = av.open(stream)
+        stream_a = next(s for s in container.streams if s.type == 'audio')
+        rs = av.AudioResampler(format='s16', layout='mono', rate=target_sr)
+        parts = []
+        for packet in container.demux(stream_a):
+            for frame in packet.decode():
+                for f in (rs.resample(frame) or []):
+                    parts.append(f.to_ndarray().reshape(-1))
+        container.close()
+        if not parts:
+            raise ValueError('no audio frames decoded')
+        audio = np.concatenate(parts).astype(np.float32) / 32768.0
+        return torch.from_numpy(audio).unsqueeze(0)
 
     def _check_quality(self, embeddings, audio_durations=None):
         if len(embeddings) < 2:

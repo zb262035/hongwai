@@ -15,6 +15,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 import atexit
 from datetime import datetime, timezone
 
@@ -26,26 +27,36 @@ _local = threading.local()
 # thread_id -> conn: 便于回收已消亡线程(如录音线程)遗留的连接
 _connection_registry: dict = {}
 _registry_lock = threading.Lock()
+_last_reap = 0.0  # 死线程连接回收节流 (每次取连接都全表扫线程太贵)
 
 
 def _get_conn() -> sqlite3.Connection:
     """Thread-local database connection with registry tracking.
     Dead-thread connections are reaped here so WAL handles don't leak."""
-    # 回收已消亡线程的连接（录音线程反复启停时避免句柄泄漏）
+    # 回收已消亡线程的连接（录音线程反复启停时避免句柄泄漏）; 30s 节流,
+    # 避免每次取连接都在全局锁里 threading.enumerate()
+    global _last_reap
     me = threading.get_ident()
-    with _registry_lock:
-        dead = [tid for tid in _connection_registry if tid != me and not _is_thread_alive(tid)]
-        for tid in dead:
-            conn = _connection_registry.pop(tid)
-            try:
-                conn.close()
-            except Exception:
-                pass
+    now = time.monotonic()
+    if now - _last_reap > 30.0:
+        _last_reap = now
+        with _registry_lock:
+            dead = [tid for tid in _connection_registry if tid != me and not _is_thread_alive(tid)]
+            for tid in dead:
+                conn = _connection_registry.pop(tid)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     if not hasattr(_local, 'conn') or _local.conn is None:
         _local.conn = sqlite3.connect(DB_PATH, timeout=10)
         _local.conn.row_factory = sqlite3.Row
         _local.conn.execute("PRAGMA journal_mode=WAL")
         _local.conn.execute("PRAGMA foreign_keys=ON")
+        # WAL 下 FULL 每次提交都 fsync; NORMAL 配合 WAL 依旧崩溃安全且高频小写
+        # (set_setting 等)不再逐笔刷盘; WAL 大小设上限防长期运行膨胀
+        _local.conn.execute("PRAGMA synchronous=NORMAL")
+        _local.conn.execute("PRAGMA wal_autocheckpoint=512")
         with _registry_lock:
             _connection_registry[me] = _local.conn
     return _local.conn
@@ -67,7 +78,7 @@ def _close_connection():
             logger.debug(f"Connection close error: {e}")
         finally:
             with _registry_lock:
-                _connection_registry.discard(_local.conn)
+                _connection_registry.pop(threading.get_ident(), None)
             _local.conn = None
 
 
@@ -150,6 +161,12 @@ def init_db():
         conn.commit()
     except sqlite3.OperationalError:
         pass
+    # 漏字阈值: 按顺序覆盖锚点字数的比例下限 (NULL=用全局默认), 与错字相似度阈值独立
+    try:
+        conn.execute("ALTER TABLE presentation_segments ADD COLUMN omit_threshold REAL")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
     try:
         conn.execute("ALTER TABLE presentation_segments ADD COLUMN username TEXT NOT NULL DEFAULT ''")
         # 存量脚本归到首个用户(单用户系统常规), 避免合并后"消失"
@@ -165,6 +182,17 @@ def init_db():
         INSERT OR IGNORE INTO prompts (username, prompt)
         SELECT username, prompt FROM ppt_bindings
     """)
+    # 演示脚本段按 (username, position) 查询 (状态轮询/逐段匹配), 建索引免全表扫
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pres_user "
+                     "ON presentation_segments(username, position)")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # 索引已存在或列迁移未完成
+    # 清理孤儿演示脚本: username 不在 users 表中的残留行 (历史测试/误存),
+    # 留着会让导播台/首页多出无效讲者的进度条
+    conn.execute("DELETE FROM presentation_segments "
+                 "WHERE username NOT IN (SELECT username FROM users)")
     conn.commit()
     logger.info("Database initialized")
 
@@ -379,8 +407,20 @@ def delete_user(username: str) -> tuple[bool, str]:
             except OSError as e:
                 logger.warning(f"Failed to remove voiceprint file {vp_path}: {e}")
                 vp_removed = False
-    cursor = conn.execute("DELETE FROM users WHERE username = ?", (username,))
-    conn.commit()
+    # 演示台词段无外键级联, 显式清理: 否则已删用户的台词仍参与锚点匹配,
+    # 多角色演示模式会出现"幽灵角色"跳页
+    try:
+        conn.execute("DELETE FROM presentation_segments WHERE username = ?", (username,))
+        cursor = conn.execute("DELETE FROM users WHERE username = ?", (username,))
+        conn.commit()
+    except Exception as e:
+        # 回滚防半开事务持有 WAL 写锁 (to_thread 线程复用, 污染会传染后续写者)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error(f"delete_user failed: {e}", exc_info=True)
+        return False, "删除用户失败，请查看服务器日志"
     if cursor.rowcount == 0:
         return False, "User not found"
     if not vp_removed:
@@ -476,12 +516,19 @@ def get_setting(key: str, default=None):
 
 def set_setting(key: str, value: str):
     conn = _get_conn()
-    conn.execute(
-        "INSERT INTO settings (key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (key, value)
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value)
+        )
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error(f"set_setting({key}) failed: {e}")
 
 
 # --- Voiceprint operations ---
@@ -497,9 +544,16 @@ def get_voiceprint_meta(username: str) -> dict | None:
 def update_voiceprint_meta(username: str, metadata: dict | None):
     conn = _get_conn()
     meta_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
-    conn.execute("UPDATE users SET voiceprint_meta = ? WHERE username = ?",
-                 (meta_json, username))
-    conn.commit()
+    try:
+        conn.execute("UPDATE users SET voiceprint_meta = ? WHERE username = ?",
+                     (meta_json, username))
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error(f"update_voiceprint_meta({username}) failed: {e}")
 
 
 # --- PPT binding operations ---
@@ -547,11 +601,19 @@ def add_ppt_binding(username: str, prompt: str, page_number: int, click: int = 0
 
 def delete_ppt_binding(username: str, prompt: str) -> tuple[bool, str]:
     conn = _get_conn()
-    cursor = conn.execute(
-        "DELETE FROM ppt_bindings WHERE username = ? AND prompt = ?",
-        (username, prompt)
-    )
-    conn.commit()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM ppt_bindings WHERE username = ? AND prompt = ?",
+            (username, prompt)
+        )
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error(f"delete_ppt_binding failed: {e}")
+        return False, "删除绑定失败，请查看服务器日志"
     return cursor.rowcount > 0, "Binding deleted" if cursor.rowcount > 0 else "Not found"
 
 
@@ -559,48 +621,73 @@ def delete_ppt_binding(username: str, prompt: str) -> tuple[bool, str]:
 
 def get_presentation_segments(username: str = None) -> list[dict]:
     """Script segments (optionally filtered by user):
-    [{position, anchor, page, click, threshold, username}]."""
+    [{position, anchor, page, click, threshold, omit_threshold, username}]."""
     conn = _get_conn()
     if username:
         rows = conn.execute(
-            "SELECT position, anchor, page, click, threshold, username "
+            "SELECT position, anchor, page, click, threshold, omit_threshold, username "
             "FROM presentation_segments WHERE username = ? ORDER BY position",
             (username,)).fetchall()
     else:
         rows = conn.execute(
-            "SELECT position, anchor, page, click, threshold, username "
+            "SELECT position, anchor, page, click, threshold, omit_threshold, username "
             "FROM presentation_segments ORDER BY username, position").fetchall()
     return [{"position": r["position"], "anchor": r["anchor"],
              "page": r["page"], "click": r["click"],
-             "threshold": r["threshold"], "username": r["username"]} for r in rows]
+             "threshold": r["threshold"], "omit_threshold": r["omit_threshold"],
+             "username": r["username"]} for r in rows]
+
+
+def _normalize_and_sort_segments(segments: list, require_username: bool = False):
+    """保存前的统一规整: 校验字段 → 按页码稳定排序 (同页保持原有相对顺序)。
+    返回 (排好序的 list, 错误信息或 None)。演示脚本以 PPT 页序为准绳,
+    添加/导入的内容自动按页码归位, 不再依赖手工排行。"""
+    checked = []
+    for i, seg in enumerate(segments):
+        anchor = str(seg.get("anchor", "")).strip()
+        if require_username and not str(seg.get("username", "")).strip():
+            return None, f"第 {i + 1} 段缺少归属用户（角色）"
+        if len(anchor) > 300:
+            return None, f"第 {i + 1} 段锚点过长（{len(anchor)} 字，请截取 6~12 字独有片段）"
+        try:
+            page = int(seg.get("page", 1))
+            click = int(seg.get("click", 0))
+            threshold = float(seg.get("threshold", 0.65))
+        except (TypeError, ValueError):
+            return None, f"第 {i + 1} 段页码/步数/阈值无效"
+        if not anchor:
+            return None, f"第 {i + 1} 段锚点台词为空"
+        if page < 1:
+            return None, f"第 {i + 1} 段页码无效（须 ≥1）"
+        if click < 0:
+            return None, f"第 {i + 1} 段动画步数无效（须 ≥0）"
+        if not (0.3 <= threshold <= 1.0):
+            return None, f"第 {i + 1} 段阈值须在 0.3~1.0 之间"
+        # 阈值统一控制错误预算 (可错字数 = 可漏字数 = floor(字数×(1-阈值)));
+        # omit_threshold 列已废弃, 恒写 NULL (旧 payload 里带了也忽略)
+        checked.append({"anchor": anchor, "page": page, "click": click,
+                        "threshold": threshold, "omit_threshold": None,
+                        "username": str(seg.get("username", "")).strip()})
+    checked.sort(key=lambda s: s["page"])  # 稳定排序: 同页保持原有顺序
+    return checked, None
 
 
 def save_presentation_segments(segments: list, username: str = '') -> tuple[bool, str]:
     """Atomically rewrite one user's script (delete + insert in one txn)."""
     conn = _get_conn()
+    checked, err = _normalize_and_sort_segments(segments)
+    if err:
+        return False, err
     try:
-        for i, seg in enumerate(segments):
-            anchor = str(seg.get("anchor", "")).strip()
-            page = int(seg.get("page", 1))
-            click = int(seg.get("click", 0))
-            threshold = float(seg.get("threshold", 0.65))
-            if not anchor:
-                return False, f"第 {i + 1} 段锚点台词为空"
-            if page < 1:
-                return False, f"第 {i + 1} 段页码无效（须 ≥1）"
-            if click < 0:
-                return False, f"第 {i + 1} 段动画步数无效（须 ≥0）"
-            if not (0.3 <= threshold <= 1.0):
-                return False, f"第 {i + 1} 段阈值须在 0.3~1.0 之间"
         conn.execute("DELETE FROM presentation_segments WHERE username = ?", (username,))
-        for i, seg in enumerate(segments):
+        for i, seg in enumerate(checked):
             conn.execute(
-                "INSERT INTO presentation_segments (position, anchor, page, click, threshold, username) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (i, str(seg["anchor"]).strip(), int(seg["page"]),
-                 int(seg.get("click", 0)), float(seg.get("threshold", 0.65)), username))
+                "INSERT INTO presentation_segments (position, anchor, page, click, threshold, omit_threshold, username) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (i, seg["anchor"], seg["page"], seg["click"], seg["threshold"],
+                 seg["omit_threshold"], username))
         conn.commit()
-        return True, f"已保存 {len(segments)} 段台词脚本"
+        return True, f"已保存 {len(checked)} 段台词脚本（按页码排序）"
     except Exception as e:
         try:
             conn.rollback()
@@ -608,6 +695,35 @@ def save_presentation_segments(segments: list, username: str = '') -> tuple[bool
             pass
         logger.error(f"save_presentation_segments failed: {e}")
         return False, "脚本保存失败，请查看服务器日志"
+
+
+def save_presentation_segments_bulk(segments: list) -> tuple[bool, str]:
+    """整体保存多个讲者的脚本 (全部视图用): 每行带 username, 按用户分组、
+    组内按页码稳定排序后, 只原子重写 payload 中出现的用户。"""
+    conn = _get_conn()
+    checked, err = _normalize_and_sort_segments(segments, require_username=True)
+    if err:
+        return False, err
+    users = sorted({s["username"] for s in checked})
+    try:
+        for u in users:
+            rows = [s for s in checked if s["username"] == u]
+            conn.execute("DELETE FROM presentation_segments WHERE username = ?", (u,))
+            for i, seg in enumerate(rows):
+                conn.execute(
+                    "INSERT INTO presentation_segments (position, anchor, page, click, threshold, omit_threshold, username) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (i, seg["anchor"], seg["page"], seg["click"], seg["threshold"],
+                     seg["omit_threshold"], u))
+        conn.commit()
+        return True, f"已保存 {len(checked)} 段（{len(users)} 位讲者，按页码排序）"
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.error(f"save_presentation_segments_bulk failed: {e}")
+        return False, "批量保存失败，请查看服务器日志"
 
 
 # --- Binding relations (for overview page) ---

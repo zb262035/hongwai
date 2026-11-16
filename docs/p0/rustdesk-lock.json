@@ -1,0 +1,41 @@
+{
+  "upstream": "https://github.com/rustdesk/rustdesk.git",
+  "tag": "1.5.3",
+  "commit": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+  "source_directory": "C:\\hongwai-next-rustdesk",
+  "submodules": {
+    "libs/hbb_common": "fae47e024dd83cef6aaecde0aa7d11731df11649"
+  },
+  "toolchains": {
+    "rust": "1.75.0-x86_64-pc-windows-msvc",
+    "flutter": "3.24.5",
+    "flutter_commit": "dec2ee5c1f98f8e84a7d5380c05eb8a3d0a81668",
+    "llvm": "15.0.6",
+    "vcpkg_commit": "9e593bb18ea69cc5095e012465dcd675a822ed0d",
+    "vcpkg_triplet": "x64-windows-static",
+    "bridge_codegen_upstream_ci_only": "1.80.1"
+  },
+  "files": {
+    "Cargo.lock": "d5d283d30cccc4e22e20feafed70ebcd1f2941833c9099ff5831f6224b331f8a",
+    "Cargo.toml": "075f343f45d3ae697ec51a6bcbf66e03e5540da9407048f625e914ab2f450fe1",
+    "flutter/pubspec.lock": "edf5a6f307ab21b757b158ee00a12cf735cbd053cc747fde0f78c0a376188a2d",
+    "flutter/pubspec.yaml": "0b8fbfa53e45377e0f8678d01767fbbfc0eae8f982bdad27b2de7aee50762738",
+    ".github/workflows/flutter-build.yml": "31f00152893cc83c88cf7eeea27fc0d9e06db2e09a2434b9e6ffac04f395937f",
+    ".github/workflows/bridge.yml": "8d705f68d2e3e1b152bd853335a0761a0be4cf44616e609bcf79ec97502d742f",
+    "LICENCE": "6f1e622c82a380075843bb084a7ec3b1f1d12a4a02526d75e78b0924a860aa75"
+  },
+  "pending": [
+    "MSVC and Windows SDK verified installation",
+    "Exact-commit bridge artifact acquisition; do not run prohibited local codegen",
+    "Custom Flutter x64 engine artifact must be pinned by SHA256",
+    "Original RustDesk build and all hardware gates",
+    "LLVM installation and vcpkg native dependency compilation"
+  ],
+  "verified_tools": {
+    "rustc": "1.75.0",
+    "cargo": "1.75.0",
+    "flutter": "3.24.5",
+    "dart": "3.5.4",
+    "vcpkg": "2026-07-27"
+  }
+}

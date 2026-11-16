@@ -24,3 +24,11 @@ H0 进行中：独立端口35889/35888、默认回环监听、默认关闭PPT自
 验证：23项unit回归通过；PPT诊断5组通过；ego-browser对35991模拟设备fixture实际验证未登录跳转、登录、选择HTML和状态反馈。模拟fixture已停止；未启动真实app.main、模型、麦克风、串口或PPT。
 
 待验收：真实新副本启动/界面与PPT/HTML联调；原生文稿身份绑定和HTML动作ACK仍属P2，不能把后端选择当成固定deck。H0代码已推进，不宣称现场验收完成。P0接下来核查RustDesk固定版本、Windows构建工具链和原版构建；缺实机/来源端的验收项单独标记待测。
+
+## P0准备（2026-11-16）
+
+RustDesk 1.5.3及子模块已检出到C:/hongwai-next-rustdesk，未修改上游业务源码。隔离工具目录C:/hongwai-next-tools，Rust1.75.0、Flutter3.24.5/Dart3.5.4、固定vcpkg已运行验证。锁文件、许可证和上游工作流哈希见docs/p0/rustdesk-lock.json。
+
+MSVC安装权限确认被取消，日志0x80070642，未安装；LLVM/WindowsSDK、vcpkg原生依赖、对应提交bridge CI产物与定制引擎仍缺。preflight明确返回未就绪；尚未构建RustDesk、未做多屏/网络实测。按固定源码已定位上游多UI共享连接与RGBA分发路径，先验证已有机制，再决定新增渲染代码。
+
+后续顺序：补齐构建依赖及来源凭据→原版构建→单路/双UI单连接单解码验证→2/4路与三电视实测。未过P0不进入产品化开发。

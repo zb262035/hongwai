@@ -43,7 +43,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import DATA_DIRS, HTTP_PORT, MANUAL_HTTP_PORT, DOMAIN_HTTP_PORT, ASR_MAX_WORKERS
+from app.config import DATA_DIRS, HTTP_HOST, HTTP_PORT, MANUAL_HTTP_PORT, DOMAIN_HTTP_PORT, ASR_MAX_WORKERS
 from app.managers.serial_manager import SerialManager
 from app.managers.user_manager import UserManager
 from app.managers.prompt_manager import PromptManager
@@ -355,7 +355,7 @@ async def lifespan(app):
     #     manual_app 无 lifespan, 模型只在主服务加载一次) ---
     if _is_port_available(MANUAL_HTTP_PORT):
         manual_config = uvicorn.Config(
-            manual_app, host="0.0.0.0", port=MANUAL_HTTP_PORT,
+            manual_app, host=HTTP_HOST, port=MANUAL_HTTP_PORT,
             access_log=False, log_level="warning")
         _manual_server = uvicorn.Server(manual_config)
         _manual_task = asyncio.create_task(_manual_server.serve())
@@ -370,7 +370,7 @@ async def lifespan(app):
     # /sd 为手动保底页。hosts 只映射域名→IP, 映射不了端口, 故必须占用 80。
     if DOMAIN_HTTP_PORT and _is_port_available(DOMAIN_HTTP_PORT):
         portal_config = uvicorn.Config(
-            app, host="0.0.0.0", port=DOMAIN_HTTP_PORT,
+            app, host=HTTP_HOST, port=DOMAIN_HTTP_PORT,
             access_log=False, log_level="warning", lifespan="off",
             ws_max_size=10 * 1024 * 1024)
         _portal_server = uvicorn.Server(portal_config)
@@ -615,7 +615,7 @@ def _find_free_port(start=8000, end=8099):
     for port in range(start, end + 1):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
-                s.bind(('0.0.0.0', port))
+                s.bind((HTTP_HOST, port))
                 return port
             except OSError:
                 continue
@@ -626,7 +626,7 @@ def _is_port_available(port):
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
-            s.bind(('0.0.0.0', port))
+            s.bind((HTTP_HOST, port))
             return True
         except OSError:
             return False
@@ -673,7 +673,7 @@ def main():
 
     uvicorn.run(
         app,
-        host="0.0.0.0",
+        host=HTTP_HOST,
         port=port,
         # 请求访问日志由下方 log_requests 中间件统一记录（进 /ws/logs 监控页），
         # uvicorn 自带的 access log 会与之重复，每请求打两行

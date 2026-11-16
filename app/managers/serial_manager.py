@@ -6,7 +6,7 @@ import time
 import serial
 import serial.tools.list_ports
 
-from app.config import SERIAL_BAUD_RATE
+from app.config import SERIAL_BAUD_RATE, SERIAL_WRITE_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,8 @@ class SerialManager:
             if self.serial_conn and self.serial_conn.is_open:
                 self._unbind_internal()
             try:
-                self.serial_conn = serial.Serial(port_name, SERIAL_BAUD_RATE, timeout=1)
+                self.serial_conn = serial.Serial(port_name, SERIAL_BAUD_RATE, timeout=1,
+                                                 write_timeout=SERIAL_WRITE_TIMEOUT_S)
                 self.current_port = port_name
                 logger.info(f"Bound to {port_name}")
                 return True, f"Successfully bound to {port_name}"
@@ -103,6 +104,9 @@ class SerialManager:
                 logger.info(f"  Data length: {len(data)} bytes")
                 t0 = time.perf_counter()
                 bytes_written = self.serial_conn.write(data)
+                if bytes_written != len(data):
+                    raise IOError(f"Incomplete serial write: {bytes_written}/{len(data)} bytes; "
+                                  "delivery unknown, not retried")
                 write_ms = (time.perf_counter() - t0) * 1000
                 # write 返回 = 字节已交给驱动; 波特率线路传输另计, 设备收满才发红外
                 wire_ms = len(data) * 10 / SERIAL_BAUD_RATE * 1000

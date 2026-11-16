@@ -6,13 +6,15 @@ os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 
 # ── Server ────────────────────────────────────────────────────
-HTTP_PORT = 35789
-MANUAL_HTTP_PORT = 35788  # 手动保底控制台(语音失效时的备用网页); 被占用则仅主端口提供 /manual.html
+HTTP_HOST = os.environ.get("HONGWAI_HOST", "127.0.0.1")
+HTTP_PORT = int(os.environ.get("HONGWAI_PORT", "35889"))
+MANUAL_HTTP_PORT = int(os.environ.get("HONGWAI_MANUAL_PORT", "35888"))  # 手动保底控制台(语音失效时的备用网页); 被占用则仅主端口提供 /manual.html
 DOMAIN_HTTP_PORT = 0      # hosts 域名入口。0 = 由 nginx 占 80/443(见 deploy/nginx-hongwai.conf, 推荐);
                           # 无 nginx 时可设 80 让应用直听(裸域名直达), 设 0 之外端口同理; 80 被占自动跳过
 
 # ── Serial port ───────────────────────────────────────────────
 SERIAL_BAUD_RATE = 9600
+SERIAL_WRITE_TIMEOUT_S = 1.0
 
 # ── Audio processing ──────────────────────────────────────────
 TARGET_SAMPLE_RATE = 16000
@@ -31,7 +33,7 @@ FSMN_VAD_MODEL_DIR = 'models/fsmn-vad'
 FSMN_VAD_CHUNK_MS = 100        # 流式喂入块长 (模型按此粒度推理; 小块降低句尾量化延迟)
 FSMN_VAD_END_SILENCE_MS = 300  # 句尾静音判定 (模型默认 800ms; 命令场景压低换发射延迟, 过小易提前断句)
 # ── PPT 联动: 检测到 PowerPoint/WPS 打开文稿时自动开启服务器麦克风监听 ──
-AUTO_LISTEN_WITH_PPT = True    # True=开 PPT 即自动录音, 无需手动点「开始监听」;
+AUTO_LISTEN_WITH_PPT = os.environ.get("HONGWAI_AUTO_LISTEN", "0") == "1"    # True=开 PPT 即自动录音, 无需手动点「开始监听」;
                                # 手动停止后同一份 PPT 不再自动重启, 关闭 PPT 后复位
 PPT_WATCH_INTERVAL_S = 3.0     # PPT 开启状态探测间隔 (只探测已运行实例, 绝不拉起进程)
 # ── sherpa-onnx KWS 口令热词旁路 (连续语流中直接检出提示词, 不依赖断句结果) ──

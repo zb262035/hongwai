@@ -694,24 +694,16 @@ class ListenManager:
         return True
 
     def _execute_kws_hit(self, prompt_text, source='KWS', audio=None):
-        """旁路命中 (KWS 声学 / 流式文本): 归属只信本次命中的音频声纹,
-        走与常规路径相同的发射链 (防抖兜住多路重复触发)。
+        """Use only fresh audio identity for early IR actions.
 
-        audio: 命中时刻当前句已积累的音频。多用户可绑定同一提示词,
-        无条件复用"最近说话人"会把 B 的口令记到 A 头上发射 A 的红外码
-        (恶性误发), 故复用仅限两种安全情形: 本次音频声纹复核通过; 或
-        音频不可用且该提示词仅绑定在最近说话人名下 (发射结果与说话人
-        无关)。其余交由常规管线按整句归属。"""
+        An exclusive prompt does not prove speaker identity. Unknown identity
+        leaves execution to the full recognition pipeline; never reuse a prior user.
+        """
         user = None
         if audio is not None and len(audio) >= 8000:  # >=0.5s 才够声纹
             user = self._identify_from_audio(audio)
             if user:
                 self.log(f"[{source}] 就地声纹识别 → {user}")
-        if user is None and (self._last_speaker
-                             and time.time() - self._speaker_last_ts <= KWS_SPEAKER_MAX_AGE_S
-                             and self._prompt_exclusive_to(prompt_text, self._last_speaker)):
-            user = self._last_speaker
-            self.log(f"[{source}] 音频不可用, 复用最近说话人 → {user} (提示词仅其绑定)")
         if user is None:
             self.log(f"[{source}] 命中「{prompt_text}」, 无法归属说话人, 交由常规管线")
             return

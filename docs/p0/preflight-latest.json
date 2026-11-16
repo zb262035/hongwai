@@ -63,7 +63,7 @@
     },
     {
       "name": "LLVM",
-      "ok": false,
+      "ok": true,
       "detail": "C:\\hongwai-next-tools\\llvm\\bin\\libclang.dll"
     },
     {
@@ -112,9 +112,39 @@
       }
     },
     {
+      "name": "downloaded custom engine",
+      "ok": true,
+      "detail": "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
+    },
+    {
+      "name": "installed custom engine files",
+      "ok": true,
+      "detail": 10
+    },
+    {
+      "name": "LLVM version",
+      "ok": true,
+      "detail": "clang version 15.0.6\nTarget: x86_64-pc-windows-msvc\nThread model: posix\nInstalledDir: C:\\hongwai-next-tools\\llvm\\bin"
+    },
+    {
+      "name": "MSVC compiler executable",
+      "ok": false,
+      "detail": []
+    },
+    {
+      "name": "Windows Developer Mode setting",
+      "ok": false,
+      "detail": "Flutter plugin symlink preparation requires this setting in the current unelevated session"
+    },
+    {
+      "name": "Windows SDK libraries",
+      "ok": false,
+      "detail": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib"
+    },
+    {
       "name": "CI artifact provenance",
       "ok": false,
-      "detail": "exact-commit bridge and custom-engine receipts missing"
+      "detail": "exact-commit bridge receipt missing"
     }
   ],
   "note": "Readiness only. Does not prove compilation, single-decode fanout or hardware acceptance."

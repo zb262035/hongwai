@@ -37,3 +37,12 @@ x64构建工作流还从rustdesk/engine的main发布下载windows-x64-release.zi
 5. TV3本机PPT并行、实际文字清晰度、无线网络与显示器热插拔。
 
 尚无任何上述硬件通过证据。缺发送电脑/电视/AP等现场条件时逐项标待测，不用离线脚本替代。
+
+
+## 独立依赖准备第二批
+
+LLVM15.0.6安装包已从官方GitHub release下载，SHA256为22e2f2c38be4c44db7a1e9da5e67de2a453c5b4be9cf91e139592a63877ac0a2；通过vcpkg校验取得的7-Zip直接解包，未运行LLVM系统安装器。clang --version实际输出15.0.6，libclang.dll存在。
+
+Flutter Windows运行库预缓存完成。定制引擎下载63,301,215字节，SHA256为ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e。scripts/p0_install_engine.py先备份隔离SDK中的原始release引擎，再覆盖并逐文件验证10个文件。下载与安装receipt保留在工具downloads目录。该哈希固定本次下载字节；上游没有提供独立digest，因此不把本地哈希当成发布方签名，也不据此保证兼容性。兼容性仍须编译/运行验证。
+
+依赖验证：flutter pub get --enforce-lockfile已完成包解析/下载，随后因Windows符号链接权限不足退出1，要求用户启用开发者模式；pubspec.lock未变化。cargo fetch --locked首次在parity-tokio-ipc的Schannel TLS握手处失败，已仅对本次进程切换Git OpenSSL证书后端重试，成功越过原失败仓库，其他Git依赖仍在下载；证书校验保持开启。尚不宣称依赖准备成功；获取依赖不等于构建通过。

@@ -46,6 +46,36 @@ try:
     version=json.loads(version_file.read_text(encoding='utf-8-sig'))
     record('Flutter version',version.get('frameworkRevision')==lock['toolchains']['flutter_commit'],version)
 except (OSError,ValueError):record('Flutter version',False,'not bootstrapped')
+engine=args.tools/'downloads/windows-x64-release.zip'
+try:
+    receipt_data=json.loads((args.tools/'downloads/windows-x64-release.receipt.json').read_text(encoding='utf-8'))
+    actual=hashlib.sha256(engine.read_bytes()).hexdigest()
+    expected=lock.get('custom_engine',{}).get('sha256')
+    record('downloaded custom engine',actual==expected==receipt_data.get('sha256'),actual)
+except (OSError,ValueError):record('downloaded custom engine',False,'missing archive or receipt')
+try:
+    installed=json.loads((args.tools/'downloads/engine-install-receipt.json').read_text(encoding='utf-8'))
+    destination=args.tools/'flutter/bin/cache/artifacts/engine/windows-x64-release'
+    files=installed.get('installed_files',{})
+    valid=bool(files) and installed.get('archive_sha256')==lock.get('custom_engine',{}).get('sha256')
+    for name,expected_sha in files.items():
+        path=destination/name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=expected_sha:
+            valid=False
+    record('installed custom engine files',valid,len(files))
+except (OSError,ValueError):record('installed custom engine files',False,'receipt missing')
+clang=args.tools/'llvm/bin/clang.exe'
+ok,detail=run_version(clang,'15.0.6');record('LLVM version',ok,detail)
+cl_files=list((args.tools/'vs2022/VC/Tools/MSVC').glob('*/bin/Hostx64/x64/cl.exe'))
+record('MSVC compiler executable',bool(cl_files),[str(p) for p in cl_files])
+try:
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock') as key:
+        developer_mode=winreg.QueryValueEx(key,'AllowDevelopmentWithoutDevLicense')[0]==1
+except (ImportError,OSError):developer_mode=False
+record('Windows Developer Mode setting',developer_mode,'Flutter plugin symlink preparation requires this setting in the current unelevated session')
+sdk=Path('C:/Program Files (x86)/Windows Kits/10/Lib')
+record('Windows SDK libraries',any(sdk.glob('*/um/x64/kernel32.lib')),str(sdk))
 receipt=args.tools/'downloads/ci-artifact-receipt.json'
 try:
     artifact=json.loads(receipt.read_text(encoding='utf-8'))
@@ -59,7 +89,7 @@ try:
     engine=args.tools/'downloads/windows-x64-release.zip'
     actual=hashlib.sha256(engine.read_bytes()).hexdigest() if engine.is_file() else None
     record('custom engine SHA256',bool(actual) and actual==artifact.get('engine_sha256'),actual)
-except (OSError,ValueError):record('CI artifact provenance',False,'exact-commit bridge and custom-engine receipts missing')
+except (OSError,ValueError):record('CI artifact provenance',False,'exact-commit bridge receipt missing')
 
 report={'ready':all(c['ok'] for c in checks),'checks':checks,'note':'Readiness only. Does not prove compilation, single-decode fanout or hardware acceptance.'}
 if args.output:

@@ -32,3 +32,10 @@ RustDesk 1.5.3及子模块已检出到C:/hongwai-next-rustdesk，未修改上游
 MSVC安装权限确认被取消，日志0x80070642，未安装；LLVM/WindowsSDK、vcpkg原生依赖、对应提交bridge CI产物与定制引擎仍缺。preflight明确返回未就绪；尚未构建RustDesk、未做多屏/网络实测。按固定源码已定位上游多UI共享连接与RGBA分发路径，先验证已有机制，再决定新增渲染代码。
 
 后续顺序：补齐构建依赖及来源凭据→原版构建→单路/双UI单连接单解码验证→2/4路与三电视实测。未过P0不进入产品化开发。
+
+
+## P0准备第三批
+
+LLVM15.0.6通过便携解包完成并验证clang运行；Flutter Windows库预缓存完成；定制引擎在隔离SDK中备份后覆盖，10个文件哈希一致。原运行目录未改动。
+
+Dart锁定依赖取得，但Flutter插件链接被Windows符号链接权限阻止；等待用户决定是否启用开发者模式。MSVC/WindowsSDK仍缺。Rust锁定依赖首次下载遇到TLS错误，正在使用进程级OpenSSL后端重试，不关闭证书校验、不改系统Git配置。固定commit的桥接产物仍缺。构建前置检查继续明确未就绪。

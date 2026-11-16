@@ -27,15 +27,29 @@
   "pending": [
     "MSVC and Windows SDK verified installation",
     "Exact-commit bridge artifact acquisition; do not run prohibited local codegen",
-    "Custom Flutter x64 engine artifact must be pinned by SHA256",
     "Original RustDesk build and all hardware gates",
-    "LLVM installation and vcpkg native dependency compilation"
+    "Compile vcpkg native dependencies after MSVC/SDK are installed",
+    "Validate custom engine compatibility through actual build and runtime"
   ],
   "verified_tools": {
     "rustc": "1.75.0",
     "cargo": "1.75.0",
     "flutter": "3.24.5",
     "dart": "3.5.4",
-    "vcpkg": "2026-07-27"
+    "vcpkg": "2026-07-27",
+    "llvm": "15.0.6"
+  },
+  "custom_engine": {
+    "url": "https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip",
+    "sha256": "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e",
+    "bytes": 63301215,
+    "applied": true,
+    "authenticity_note": "HTTPS upstream release download; no published upstream digest. Local hash pins downloaded bytes, not build compatibility."
+  },
+  "llvm_download": {
+    "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.6/LLVM-15.0.6-win64.exe",
+    "sha256": "22e2f2c38be4c44db7a1e9da5e67de2a453c5b4be9cf91e139592a63877ac0a2",
+    "bytes": 290951930,
+    "installation": "7zip extraction only, system installer not executed"
   }
 }

@@ -36,7 +36,7 @@
 </head>
 <body>
   <h1>语音控制红外发射系统</h1>
-  <div class="sub">35788 轻量入口 · 与主控台同一服务，数据互通</div>
+  <div class="sub">35888 轻量入口 · 与主控台同一服务，数据互通</div>
 
   <div class="grid">
     <a class="card" href="/selfcheck.html">
@@ -53,7 +53,7 @@
     </a>
     <a class="card" id="main-link" href="/">
       <div class="icon">🖥️</div>
-      <h2>主控台（35789）</h2>
+      <h2>主控台（35889）</h2>
       <p>完整功能：用户与声纹注册、<b>演示模式</b>（台词驱动 PPT）、模型装载、
          环境音与阈值设置、实时日志监控。</p>
     </a>
@@ -64,12 +64,12 @@
     <span class="chip" id="chip-vp">声纹: 检测中…</span>
     <span class="chip" id="chip-serial">串口: 检测中…</span>
   </div>
-  <div class="foot">局域网设备请将上方主控台链接中的端口保持 35789；防火墙需放行对应端口。</div>
+  <div class="foot">局域网设备请将上方主控台链接中的端口保持 35889；防火墙需放行对应端口。</div>
 
 <script>
 'use strict';
-// 主控台在 35789 端口: 按当前访问的主机名动态生成, 局域网设备也能直达
-document.getElementById('main-link').href = `http://${location.hostname}:35789/`;
+// 主控台在 35889 端口: 按当前访问的主机名动态生成, 局域网设备也能直达
+document.getElementById('main-link').href = `http://${location.hostname}:35889/`;
 
 async function chip(id, ok, text) {
   const el = document.getElementById(id);

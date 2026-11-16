@@ -543,23 +543,16 @@ class PresentationManager:
             self._poll_thread.start()
 
     def _actual_state(self, probe_com=True):
-        """当前实际 (页, 步): HTML 桥状态优先, 否则 COM(不启动进程)。
-        probe_com=False 时跳过 COM 探测 (轮询降频用, 桥在线时无需每 tick 查 COM)。"""
-        if self._html_ppt_manager is not None and self._html_ppt_manager.connected:
-            st = self._html_ppt_manager.get_status()
-            if st.get("page"):
-                try:
-                    return int(st["page"]), int(st.get("step") or 0)
-                except (TypeError, ValueError):
-                    pass
-        if probe_com and self._ppt_manager is not None:
-            st = self._ppt_manager.get_status()
-            # 放映中或编辑模式 (WPS 不开放映直接讲) 都算有实际页码
-            if st.get("running") and st.get("current_slide"):
-                try:
-                    return int(st["current_slide"]), int(st.get("click_index") or 0)
-                except (TypeError, ValueError):
-                    pass
+        """Read only the selected backend; disconnected HTML never probes COM."""
+        router = getattr(self, '_presentation_router', None)
+        if router is None:
+            return None
+        st = router.get_status(probe_native=probe_com)
+        if st.get('running') and st.get('current_slide'):
+            try:
+                return int(st['current_slide']), int(st.get('click_index') or 0)
+            except (TypeError, ValueError):
+                pass
         return None
 
     def _poll_loop(self):

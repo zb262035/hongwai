@@ -42,6 +42,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from app.control_access import AccessPolicy, ControlAccessMiddleware
+from app.config import CONTROL_ALLOWED_ORIGINS
 
 from app.config import DATA_DIRS, HTTP_HOST, HTTP_PORT, MANUAL_HTTP_PORT, DOMAIN_HTTP_PORT, ASR_MAX_WORKERS
 from app.managers.serial_manager import SerialManager
@@ -53,6 +55,7 @@ from app.managers.listen_manager import ListenManager
 from app.managers.ppt_manager import PPTManager
 from app.managers.presentation_manager import PresentationManager
 from app.managers.html_ppt_manager import HtmlPptManager
+from app.managers.presentation_router import PresentationRouter
 from app.api.routes import router, set_managers, ws_manager, _ensure_log_broadcaster
 
 
@@ -119,7 +122,9 @@ voiceprint_manager = VoiceprintManager(user_manager)
 ppt_manager = PPTManager()
 presentation_manager = PresentationManager()
 html_ppt_manager = HtmlPptManager()
+presentation_router = PresentationRouter(ppt_manager, html_ppt_manager)
 presentation_manager.set_managers(ppt_manager, html_ppt_manager)
+presentation_manager._presentation_router = presentation_router
 listen_manager = ListenManager(user_manager, voiceprint_manager,
                                 serial_manager, ir_code_manager, ppt_manager,
                                 presentation_manager, html_ppt_manager)
@@ -127,6 +132,8 @@ listen_manager = ListenManager(user_manager, voiceprint_manager,
 listen_manager.set_managers(user_manager, voiceprint_manager,
                              serial_manager, ir_code_manager, ppt_manager,
                              presentation_manager, html_ppt_manager)
+
+listen_manager._presentation_router = presentation_router
 
 # Note: set_managers will be called in lifespan to ensure correct instance
 
@@ -218,6 +225,7 @@ logger.info(f"Run log: {RUN_LOG_PATH}")
 @asynccontextmanager
 async def lifespan(app):
     """Application lifespan: startup and shutdown."""
+    control_access.initialize(os.environ.get("HONGWAI_CONTROL_TOKEN"))
     global _manual_server, _manual_task, _portal_server, _portal_task
     # --- Startup ---
     # Install WebSocket log handler first to capture all startup logs
@@ -232,7 +240,7 @@ async def lifespan(app):
     # Register managers first to ensure correct instances
     set_managers(serial_manager, user_manager, prompt_manager, ir_code_manager,
                  voiceprint_manager, listen_manager, ppt_manager, presentation_manager,
-                 html_ppt_manager)
+                 html_ppt_manager, presentation_router)
 
     # 启动即开日志广播器: 不必等首个 /ws/logs 客户端, 也避免懒启动时的积压回放
     await _ensure_log_broadcaster()
@@ -458,12 +466,18 @@ async def lifespan(app):
         pass
 
 
+control_access = AccessPolicy(CONTROL_ALLOWED_ORIGINS)
+
 app = FastAPI(title="语音控制红外发射系统", version="2.0.0",
               description="Voice-controlled infrared emission system with FastAPI backend",
               lifespan=lifespan)
 # 手动保底页允许把 API 指到其它端口/机器(外部设置), 跨源 fetch 需要 CORS
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
-                   allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=CONTROL_ALLOWED_ORIGINS,
+                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+                   allow_headers=["Content-Type", "Authorization"], allow_credentials=True)
+
+
+app.add_middleware(ControlAccessMiddleware, policy=control_access)
 
 
 @app.get("/")
@@ -575,8 +589,12 @@ if os.path.exists(STATIC_DIR):
 manual_app = FastAPI(
     title="语音控制红外发射系统 — 轻量入口", version="2.0.1",
     description="Voice-loss fallback: manual IR emission, self-check & PPT control")
-manual_app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
-                          allow_headers=["*"])
+manual_app.add_middleware(CORSMiddleware, allow_origins=CONTROL_ALLOWED_ORIGINS,
+                          allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+                          allow_headers=["Content-Type", "Authorization"], allow_credentials=True)
+
+
+manual_app.add_middleware(ControlAccessMiddleware, policy=control_access)
 
 
 @manual_app.get("/")

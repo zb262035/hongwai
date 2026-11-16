@@ -19,7 +19,8 @@ def make_pres(segments, active_user=None, window=2, forward_only=True):
     p = PresentationManager()
     p._active = True
     p._active_user = active_user
-    p._segments = [dict(s) for s in segments]
+    p._merged = [dict(s) for s in segments]  # isolate from runtime SQLite
+    p._deck_page = None
     p._window = window
     p._forward_only = forward_only
     return p
@@ -66,20 +67,20 @@ seg = p3.handle_live_text("下面我们来看整体架构设", username=None)
 assert seg is None, "锚点未完整出现不应命中"
 seg = p3.handle_live_text("下面我们来看整体架构设计的部分", username=None)
 assert seg is not None and seg["page"] == 2 and seg.get("live")
-assert p3._current_page == 2  # 状态已推进, pass-2 重复匹配被 forward_only 吸收
+assert p3._deck_page == 2  # 状态已推进, pass-2 重复匹配被 forward_only 吸收
 seg = p3.handle_live_text("再看整体架构设计", username=None)
 assert seg is None, "forward_only 同样约束流式先行"
-# 角色隔离
+# 当前版本：角色只展示，不作为关键词跟页授权
 p4 = make_pres(segs, active_user="全栈")
-assert p4.handle_live_text("现在讲整体架构设计", username="模型") is None
-assert p4.handle_live_text("现在讲整体架构设计", username="全栈") is not None
+assert p4.handle_live_text("现在讲整体架构设计", username="模型") is not None
+assert p4.handle_live_text("现在讲整体架构设计", username="全栈") is None  # 同一关键词不得复燃
 # dry_run 不先行
 p5 = make_pres(segs); p5._dry_run = True
 assert p5.handle_live_text("现在讲整体架构设计", username=None) is None
-print("[3] handle_live_text: 包含式/进度/角色隔离/dry_run OK")
+print("[3] handle_live_text: 包含式/进度/跨角色关键词/去重/dry_run OK")
 
 # ── 4. near_miss 连续两次且不降 → 自动确认 ───────────────────
-# 边际逻辑仅限绑定用户的模式 (waiting_idx 按说话者脚本对齐)。
+# 边际提示按当前合并时间线的等待段判断。
 # 构造: 锚点7字, 两次文本各错一个尾字 → 相似度 0.857 ∈ [0.80, 0.90)
 p6 = make_pres([{"anchor": "商业化进展顺利", "page": 8, "click": 0, "threshold": 0.90}],
                active_user="全栈")

@@ -1,5 +1,15 @@
 # AGENTS.md
 
+## Active isolated development (2026-11-16)
+
+- Work only in C:/hongwai-next. C:/hongwai is the protected legacy installation: no writes, restarts, dependency installs or hardware calls there.
+- Development defaults: loopback 35889/35888, automatic microphone start disabled. Use `python scripts/start_dev.py` for a fresh session token; do not use the legacy launchers/environment to install packages.
+- Manual and voice presentation actions must use the single PresentationRouter registered in main and routes. Select a backend explicitly; never silently fail over. Native deck identity and HTML ACK are still P2 work.
+- Both app entry points require ControlAccessMiddleware, including WebSockets. Do not log control tokens or put them in URLs.
+- Offline regressions: `python -m unittest discover -s tests/unit -v` and `python tests/diagnostic/test_ppt_logic.py`. These do not establish real hardware acceptance.
+- Follow docs/CONSTRUCTION.md and preserve the keyword-only timeline behavior.
+
+
 Guidance for AI coding agents working in this repository.
 
 ## Project

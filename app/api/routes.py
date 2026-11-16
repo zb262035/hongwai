@@ -155,7 +155,7 @@ _log_queue = _queue_mod.Queue(maxsize=LOG_QUEUE_MAXSIZE)
 
 def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
                  voiceprint_mgr, listen_mgr, ppt_mgr, presentation_mgr=None,
-                 html_ppt_mgr=None):
+                 html_ppt_mgr=None, presentation_router=None):
     logger.debug(f"set_managers called: voiceprint_mgr id={id(voiceprint_mgr)}")
     _managers['serial'] = serial_mgr
     _managers['user'] = user_mgr
@@ -164,6 +164,8 @@ def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
     _managers['voiceprint'] = voiceprint_mgr
     _managers['listen'] = listen_mgr
     _managers['ppt'] = ppt_mgr
+    if presentation_router is not None:
+        _managers['presentation_router'] = presentation_router
     if presentation_mgr is not None:
         _managers['presentation'] = presentation_mgr
     if html_ppt_mgr is not None:
@@ -438,7 +440,7 @@ async def get_ppt_bindings(username: str):
 async def get_ppt_status():
     # COM 探测/ROT 枚举可能耗时几十~几百毫秒, 必须丢线程池, 不能阻塞事件循环
     # (主控台/导播台每 2s 轮询本接口)
-    return await asyncio.to_thread(_managers['ppt'].get_status)
+    return await asyncio.to_thread(_managers['presentation_router'].get_status)
 
 
 @router.get('/api/vad_params')
@@ -1282,10 +1284,10 @@ async def dryrun_report():
 
 @router.post('/api/ppt/next_step')
 async def ppt_next_step():
-    success, msg = await asyncio.to_thread(_managers['ppt'].next_step)
+    success, msg = await asyncio.to_thread(_managers['presentation_router'].execute, 'next')
     if success and 'presentation' in _managers:
         # 带上实际换到的页: 保留只前进锚与钳制基准 (而不是清空重新对齐)
-        page = getattr(_managers['ppt'], '_last_cmd', {}).get('page')
+        page = None  # wait for observed state; send completion is not page confirmation
         await asyncio.to_thread(_managers['presentation'].on_manual_jump, page)
     invalidate_cache('get_ppt_status', 'presentation_status')
     if success:
@@ -1296,9 +1298,9 @@ async def ppt_next_step():
 
 @router.post('/api/ppt/prev_step')
 async def ppt_prev_step():
-    success, msg = await asyncio.to_thread(_managers['ppt'].prev_step)
+    success, msg = await asyncio.to_thread(_managers['presentation_router'].execute, 'prev')
     if success and 'presentation' in _managers:
-        page = getattr(_managers['ppt'], '_last_cmd', {}).get('page')
+        page = None  # wait for observed state; send completion is not page confirmation
         await asyncio.to_thread(_managers['presentation'].on_manual_jump, page)
     invalidate_cache('get_ppt_status', 'presentation_status')
     if success:
@@ -1313,9 +1315,9 @@ class PPTJumpRequest(BaseModel):
 @router.post('/api/ppt/jump')
 async def ppt_jump(req: PPTJumpRequest):
     """导播台直接跳页 (等同手动翻页, 会重锚演示进度)。"""
-    success, msg = await asyncio.to_thread(_managers['ppt'].jump_to_page, req.page)
+    success, msg = await asyncio.to_thread(_managers['presentation_router'].execute, 'goto', req.page)
     if success and 'presentation' in _managers:
-        await asyncio.to_thread(_managers['presentation'].on_manual_jump, req.page)
+        await asyncio.to_thread(_managers['presentation'].on_manual_jump, None)
     invalidate_cache('get_ppt_status', 'presentation_status')
     if success:
         return {"status": "success", "message": msg}
@@ -1324,12 +1326,8 @@ async def ppt_jump(req: PPTJumpRequest):
 
 @router.post('/api/test_ppt_jump')
 async def test_ppt_jump(req: PPTBindingRequest):
-    # COM 冷启动 PowerPoint 可达数秒，必须放线程池避免冻结事件循环
-    if req.click:
-        success, msg = await asyncio.to_thread(
-            _managers['ppt'].goto_state, req.page_number, req.click)
-    else:
-        success, msg = await asyncio.to_thread(_managers['ppt'].jump_to_page, req.page_number)
+    success, msg = await asyncio.to_thread(
+        _managers['presentation_router'].execute, 'goto', req.page_number, req.click)
     if success:
         return {"status": "success", "message": msg}
     raise HTTPException(500, msg)
@@ -1442,7 +1440,7 @@ class HtmlGotoRequest(BaseModel):
 @router.post('/api/html_ppt/goto')
 async def html_ppt_goto(req: HtmlGotoRequest):
     success, msg = await asyncio.to_thread(
-        _managers['html_ppt'].goto_state, req.page, req.click)
+        _managers['presentation_router'].execute, 'goto', req.page, req.click, 'html')
     if success:
         return {"status": "success", "message": msg}
     raise HTTPException(503, msg)
@@ -1454,8 +1452,9 @@ class HtmlStepRequest(BaseModel):
 
 @router.post('/api/html_ppt/step')
 async def html_ppt_step(req: HtmlStepRequest):
-    fn = _managers['html_ppt'].next_step if req.direction > 0 else _managers['html_ppt'].prev_step
-    success, msg = await asyncio.to_thread(fn)
+    action = 'next' if req.direction > 0 else 'prev'
+    success, msg = await asyncio.to_thread(
+        _managers['presentation_router'].execute, action, required_backend='html')
     if success:
         return {"status": "success", "message": msg}
     raise HTTPException(503, msg)
@@ -1532,3 +1531,26 @@ async def websocket_audio(ws: WebSocket):
         pass
     except Exception as e:
         logger.error(f"ws/audio error: {e}")  # M9: 不再吞错
+
+
+class PresentationTargetRequest(BaseModel):
+    backend: str
+
+
+@router.get('/api/presentation/target')
+async def presentation_target():
+    return await asyncio.to_thread(_managers['presentation_router'].get_status)
+
+
+@router.post('/api/presentation/target')
+async def select_presentation_target(req: PresentationTargetRequest):
+    # Pause voice following before changing target, preventing timeline cross-over.
+    pres = _managers.get('presentation')
+    if pres is not None and pres.active:
+        raise HTTPException(409, '请先停止演示跟页，再切换演示目标')
+    success, msg = await asyncio.to_thread(
+        _managers['presentation_router'].select, req.backend)
+    if not success:
+        raise HTTPException(400, msg)
+    invalidate_cache('get_ppt_status', 'presentation_status')
+    return {'status': 'success', 'message': msg}

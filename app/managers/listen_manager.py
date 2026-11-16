@@ -302,21 +302,11 @@ class ListenManager:
         return self._asr.transcribe(audio_bytes, waveform=waveform)
 
     def _ppt_goto(self, page, click=0):
-        """PPT 跳转统一入口: HTML 演示桥在线优先, 否则回退 PowerPoint COM。
-        演示以桥开局(粘性)时, 桥断线冻结跳转等待自动重连——静默回退 COM
-        可能误控另一份打开的原生 PPT。"""
-        pres = self._presentation_manager
-        if (pres is not None and getattr(pres, 'bridge_sticky', False)
-                and self._html_ppt_manager is not None
-                and not self._html_ppt_manager.connected):
-            return False, "HTML 演示桥已断开，跳转已冻结（等待自动重连）"
-        if self._html_ppt_manager is not None and self._html_ppt_manager.connected:
-            return self._html_ppt_manager.goto_state(page, click)
-        if self._ppt_manager is not None:
-            if click:
-                return self._ppt_manager.goto_state(page, click)
-            return self._ppt_manager.jump_to_page(page)
-        return False, "无可用 PPT 控制通道"
+        """Manual and voice control share the same explicitly selected backend."""
+        router = getattr(self, '_presentation_router', None)
+        if router is None:
+            return False, "演示路由未就绪"
+        return router.execute('goto', page, click)
 
     def _persist_setting(self, key, value):
         try:

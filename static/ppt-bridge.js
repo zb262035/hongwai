@@ -2,7 +2,7 @@
  * ppt-bridge.js — HTML 演示文稿语音桥
  *
  * 用法: 在演示页末尾加一行 (服务器即语音控制系统):
- *   <script src="http://<服务器IP>:35789/static/ppt-bridge.js"></script>
+ *   <script src="http://<服务器IP>:35889/static/ppt-bridge.js"></script>
  *
  * 支持三种演示实现 (自动探测, 优先级从高到低):
  *   1. 自定义契约: window.__pptGoto(page, step) + window.__pptStatus()
@@ -10,7 +10,7 @@
  *   3. 键盘兜底:   向页面派发方向键 (仅 next/prev, 无法精确跳页)
  *
  * 跨源部署: 演示页不在本机/非同源时, 在引入前设置 window.PPT_BRIDGE_URL
- *   window.PPT_BRIDGE_URL = 'ws://192.168.1.5:35789/ws/ppt_bridge';
+ *   window.PPT_BRIDGE_URL = 'ws://192.168.1.5:35889/ws/ppt_bridge';
  *
  * 状态徽标: 自动在右下角注入"桥: 已连接/重连中…"小胶囊, 无需演示页做任何事。
  * 比赛等场合不想显示时, 在引入本脚本前设置:
@@ -25,7 +25,7 @@
             return (location.protocol === 'https:' ? 'wss://' : 'ws://')
                 + location.host + '/ws/ppt_bridge';
         }
-        return 'ws://localhost:35789/ws/ppt_bridge';  // file:// 打开时的默认
+        return 'ws://localhost:35889/ws/ppt_bridge';  // file:// 打开时的默认
     }
 
     // ---- 状态采集 ----

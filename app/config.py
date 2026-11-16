@@ -138,3 +138,9 @@ LOG_RETENTION_COUNT = 30  # logs/ 目录保留的最近运行日志数量
 # ── Prompt cache TTL (seconds) ────────────────────────────────
 PROMPT_CACHE_TTL = 30
 PPT_CACHE_TTL = 30
+
+# Explicit browser origins for both development entry points. No wildcard CORS.
+CONTROL_ALLOWED_ORIGINS = [
+    f"http://{host}:{port}" for host in ("localhost", "127.0.0.1")
+    for port in (HTTP_PORT, MANUAL_HTTP_PORT)
+] + [value.strip() for value in os.environ.get("HONGWAI_ALLOWED_ORIGINS", "").split(",") if value.strip()]

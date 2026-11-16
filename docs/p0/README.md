@@ -46,3 +46,17 @@ LLVM15.0.6安装包已从官方GitHub release下载，SHA256为22e2f2c38be4c44db
 Flutter Windows运行库预缓存完成。定制引擎下载63,301,215字节，SHA256为ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e。scripts/p0_install_engine.py先备份隔离SDK中的原始release引擎，再覆盖并逐文件验证10个文件。下载与安装receipt保留在工具downloads目录。该哈希固定本次下载字节；上游没有提供独立digest，因此不把本地哈希当成发布方签名，也不据此保证兼容性。兼容性仍须编译/运行验证。
 
 依赖验证：flutter pub get --enforce-lockfile已完成包解析/下载，随后因Windows符号链接权限不足退出1，要求用户启用开发者模式；pubspec.lock未变化。cargo fetch --locked首次在parity-tokio-ipc的Schannel TLS握手处失败，已仅对本次进程切换Git OpenSSL证书后端重试，成功越过原失败仓库，其他Git依赖仍在下载；证书校验保持开启。尚不宣称依赖准备成功；获取依赖不等于构建通过。
+
+
+## 当前会话显示输出盘点
+
+scripts/p0_display_inventory.ps1已只读执行。当前会话Screen.AllScreens只枚举DISPLAY1一项（报告1707×960，可能经过DPI虚拟化）；WMI显示连接查询返回“不支持”。原始结果见display-inventory.json。该结果不足以确认物理面板数量/分辨率、稳定端口身份或三电视输出能力，不把一个会话显示区域当作完整硬件拓扑。P0多屏验收必须在可见真实输出的本机会话中进行。
+
+对应固定源码commit的GitHub check-runs也返回0项；这次查询没有取得匹配bridge artifact。仍不得用其他commit的生成文件替代。
+
+
+## 本轮依赖验证结果与阻塞
+
+cargo fetch --locked --target x86_64-pc-windows-msvc最终退出0；随后cargo fetch --locked --offline --target x86_64-pc-windows-msvc再次退出0，证明当前锁定的Windows目标依赖可从隔离缓存读取。RustDesk工作树干净，Cargo.lock/pubspec.lock与固定commit一致。这里只验证依赖获取，不代表原生编译成功。Git OpenSSL后端只对下载进程生效，未改全局Git配置；未关闭证书校验。
+
+当前已无运行中的依赖下载任务。P0本机构建阻塞在MSVC/WindowsSDK安装权限、Flutter符号链接支持及匹配bridge产物；三项用户确认已提出，尚未收到答复。对应固定commit的CI/check-runs未找到产物；仓库AGENTS.md明确禁止运行本地flutter_rust_bridge_codegen，因此申请仅隔离目录内生成的明确例外，收到授权前不生成。多屏与发送端现场条件也仍未满足验收。

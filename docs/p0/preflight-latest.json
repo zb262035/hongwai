@@ -1,5 +1,5 @@
 {
-  "ready": false,
+  "ready": true,
   "checks": [
     {
       "name": "source_commit",
@@ -58,7 +58,7 @@
     },
     {
       "name": "MSVC",
-      "ok": false,
+      "ok": true,
       "detail": "C:\\hongwai-next-tools\\vs2022\\VC\\Tools\\MSVC"
     },
     {
@@ -138,8 +138,10 @@
     },
     {
       "name": "MSVC compiler executable",
-      "ok": false,
-      "detail": []
+      "ok": true,
+      "detail": [
+        "C:\\hongwai-next-tools\\vs2022\\VC\\Tools\\MSVC\\14.44.35207\\bin\\Hostx64\\x64\\cl.exe"
+      ]
     },
     {
       "name": "Windows plugin directory links",
@@ -148,7 +150,7 @@
     },
     {
       "name": "Windows SDK libraries",
-      "ok": false,
+      "ok": true,
       "detail": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib"
     },
     {

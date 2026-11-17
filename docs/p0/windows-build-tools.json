@@ -1,0 +1,23 @@
+{
+  "installation": {
+    "started_utc": "2026-11-17T09:25:56.0169355Z",
+    "stage": "completed",
+    "install_directory": "C:/hongwai-next-tools/vs2022",
+    "legacy_directory_touched": false,
+    "installer_exit": 0,
+    "system_settings_changed": false,
+    "updated_utc": "2026-11-17T10:01:43.6684695Z"
+  },
+  "probe": {
+    "passed": true,
+    "compiler": "C:\\hongwai-next-tools\\vs2022\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64\\cl.exe",
+    "sdk": "10.0.26100.0\\",
+    "architecture": "x64",
+    "source_sha256": "fc902b3e58073e78ee6259bfb61a06d0cc31bcf0e8512c933bf6fc46faf83f37",
+    "executable_sha256": "b0514b9afc09eb4a3f3fd959337fe0b62e24aa4284215739c7422c8218aea5e7",
+    "checked_utc": "2026-11-17T10:01:55.5522352Z"
+  },
+  "build_tools_version": "17.14.37906.3",
+  "product": "Microsoft.VisualStudio.Product.BuildTools",
+  "native_dependencies_built": false
+}

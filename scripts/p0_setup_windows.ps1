@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -eq 'Desktop') { $env:PSModulePath = "$PSHOME/Modules;${env:ProgramFiles}/WindowsPowerShell/Modules" }
 $p0Root = 'C:/hongwai-next-tools'
 $p0Report = [ordered]@{ started_utc=[DateTime]::UtcNow.ToString('o'); stage='starting'; install_directory="$p0Root/vs2022"; legacy_directory_touched=$false }
@@ -21,3 +21,7 @@ try {
     $p0Report.updated_utc = [DateTime]::UtcNow.ToString('o')
     Save-P0Status
 }
+
+# A recorded failure must also fail the calling shell.
+if ($p0Report.stage -ne 'completed') { exit 1 }
+exit 0

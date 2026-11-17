@@ -1,5 +1,14 @@
 # P0 构建与渲染验证记录
 
+## 当前状态（2026-11-17，以此节为准）
+
+- 本地桥接文件已获授权生成并通过静态检查，已归档；真实 FFI 版本查询通过。
+- Flutter 插件联接已完成，无需修改全局开发者模式；全套测试仍有 1 项依赖创建符号链接权限而失败。
+- MSVC/Windows SDK 已通过官方签名安装器安装完成（退出0），最小 Win32 编译/链接/执行探针通过，P0 环境预检全部通过。vcpkg 原生依赖正在编译，RustDesk 本体仍未完成构建。
+- 下文保留历次记录，早期的“待授权”“桥接缺失”不代表当前状态。
+- 原生依赖构建已启动，固定 triplet 为 x64-windows-static、并发4；CMake 4.4.0/Ninja/NuGet/NASM/Yasm 已下载校验。
+- H0 独立 Python 环境及真实应用双入口鉴权启动验证已通过，见 ../h0/startup-smoke.json。
+
 ## 固定基线
 
 - Python业务开发：C:/hongwai-next，Gogs develop/h0-isolated。

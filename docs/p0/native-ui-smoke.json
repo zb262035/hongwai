@@ -1,0 +1,23 @@
+{
+  "window_created": true,
+  "render_verified": false,
+  "configuration_isolation_verified": false,
+  "arguments": [
+    "--no-server"
+  ],
+  "appdata_overrides_requested": true,
+  "capture_errors": [
+    "FrameArrived timed out: timed out waiting on channel",
+    "window capture timed out: timed out waiting on channel"
+  ],
+  "test_process_pid": 7084,
+  "test_process_terminated": true,
+  "preexisting_process_ids_preserved": [
+    5176,
+    6748,
+    7004
+  ],
+  "remote_connection_actions_requested": false,
+  "limitation": "Windows config uses ProjectDirs/KnownFolder; environment APPDATA overrides alone do not establish profile isolation. Capture failed twice, so GUI rendering is unverified.",
+  "checked_utc": "2026-11-17T10:33:41.508990+00:00"
+}

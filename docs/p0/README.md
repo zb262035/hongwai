@@ -4,9 +4,9 @@
 
 - 本地桥接文件已获授权生成并通过静态检查，已归档；真实 FFI 版本查询通过。
 - Flutter 插件联接已完成，无需修改全局开发者模式；全套测试仍有 1 项依赖创建符号链接权限而失败。
-- MSVC/Windows SDK 已通过官方签名安装器安装完成（退出0），最小 Win32 编译/链接/执行探针通过，P0 环境预检全部通过。vcpkg 原生依赖正在编译，RustDesk 本体仍未完成构建。
+- MSVC/Windows SDK 已通过官方签名安装器安装完成（退出0），最小 Win32 编译/链接/执行探针通过，P0 环境预检全部通过。16 项 vcpkg 原生依赖和 RustDesk Windows Release 已全部编译成功，自编译 DLL 的 FFI 版本查询通过。
 - 下文保留历次记录，早期的“待授权”“桥接缺失”不代表当前状态。
-- 原生依赖构建已启动，固定 triplet 为 x64-windows-static、并发4；CMake 4.4.0/Ninja/NuGet/NASM/Yasm 已下载校验。
+- 原生依赖构建已完成，固定 triplet 为 x64-windows-static、并发4；CMake 4.4.0/Ninja/NuGet/NASM/Yasm 已下载校验。
 - H0 独立 Python 环境及真实应用双入口鉴权启动验证已通过，见 ../h0/startup-smoke.json。
 
 ## 固定基线
@@ -104,3 +104,13 @@ Windows安装结果：旧bootstrapper退出5008（版本过旧）；已取得Mic
 p0_native_version_probe.dart通过本地生成RustdeskImpl调用mainGetVersion，返回1.5.3，退出0。原生函数源码只返回crate::VERSION。未调用mainInit/连接/捕获/远控/硬件动作；探针进程的APPDATA/LOCALAPPDATA重定向至tools隔离状态目录。结果见native-ffi-smoke.json。它证明一次真实异步返回值跨语言解码，不等于自编译原生库成功，更不证明多源解码、纹理共享或无线性能。
 
 复现：先用p0_prepare_reference_dll.py按固定digest提取库，再用隔离Dart SDK和RustDesk package_config运行p0_native_version_probe.dart；运行目录为tools/rustdesk-native-version-probe，状态目录仍应隔离。未将上游DLL/MSI提交到Gogs，保存来源和固定hash即可重新取得。
+
+## 原版 Windows Release 构建成功（2026-11-17）
+
+`python build.py --portable --flutter --skip-portable-pack --hwcodec --vram` 实际退出0。固定 RustDesk 与 hbb_common tracked 源码无差异，Cargo/pubspec 锁文件未更新。原生库约41 MB，Flutter Windows runner 已生成；未运行安装/服务/驱动动作。
+
+`p0_native_version_probe.dart --local-build` 对自编译 DLL 调用 mainGetVersion，成功解码1.5.3；状态目录隔离，未调用 mainInit。证据见 native-local-ffi-smoke.json。vcpkg 16 个基础包及3个功能记录均为 installed，见 native-dependencies.json。
+
+完整本地验证包：`C:/hongwai-next-tools/artifacts/rustdesk-1.5.3-p0-windows-x64-local.zip`，含91个运行文件、上游LICENCE和BUILD-INFO.json；ZIP CRC及逐文件SHA256已复核。完整清单和压缩包哈希见 native-build.json。请整包解压使用，不能只取rustdesk.exe。
+
+已用 --no-server 尝试启动原生 GUI；新构建路径的窗口确已创建，但窗口捕获两次超时，不能确认界面渲染。测试进程已终止，原有三个RustDesk进程仍在。源码Config::path使用Windows已知文件夹，不能仅凭APPDATA环境覆盖认定GUI配置隔离；该点仍待解决。详见native-ui-smoke.json。未请求远控连接，尚未完成单解码多窗口、2/4来源、三电视、无线网络及热插拔测试。P0 构建通过不等于 P0 现场验收通过。既有Flutter全套测试仍保留172通过/1跳过/1项符号链接权限失败记录。

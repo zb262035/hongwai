@@ -1,0 +1,123 @@
+{
+  "passed": true,
+  "package_count": 16,
+  "installed_records": 19,
+  "vcpkg_commit": "9e593bb18ea69cc5095e012465dcd675a822ed0d",
+  "triplet": "x64-windows-static",
+  "packages": [
+    {
+      "Package": "vcpkg-cmake-config",
+      "Version": "2026-07-21",
+      "Architecture": "x64-windows-static",
+      "Abi": "9482e8b11910a04c1ce0a7044eeba516629fded49ae96e21c7a7a6641a9b4d10"
+    },
+    {
+      "Package": "vcpkg-cmake",
+      "Version": "2024-04-23",
+      "Architecture": "x64-windows-static",
+      "Abi": "de18885bd3a8336467fb53aa738224b5d40eb9553a2824d3ea3baf063a42b964"
+    },
+    {
+      "Package": "aom",
+      "Version": "3.14.1",
+      "Architecture": "x64-windows-static",
+      "Abi": "6b714ba79378943c4b759a6414b228be78240ab6a1cb3847e21915801093d189"
+    },
+    {
+      "Package": "mfx-dispatch",
+      "Version": "1.35.1",
+      "Architecture": "x64-windows-static",
+      "Abi": "88ca2fef7cdd97b5f6b6745e71d59751aa41034948ace535b791d478b2fdb88f"
+    },
+    {
+      "Package": "ffnvcodec",
+      "Version": "12.1.14.0",
+      "Architecture": "x64-windows-static",
+      "Abi": "ca9dbe8d703bbbc8d95a6c5fcdba3fbf441e6b43e507b0fe2e87f93a560a4eee"
+    },
+    {
+      "Package": "vcpkg-cmake-get-vars",
+      "Version": "2025-05-29",
+      "Architecture": "x64-windows-static",
+      "Abi": "8f63dcb83e5e7eab4ae10270b93e1b1fafda44d2edf3be52c2472a2a5013a7b5"
+    },
+    {
+      "Package": "vcpkg-tool-meson",
+      "Version": "1.9.0",
+      "Architecture": "x64-windows-static",
+      "Abi": "2ff0405e8a09637efd5255a69f4313ec663d9d7c58117069125c247e9626cd26"
+    },
+    {
+      "Package": "pkgconf",
+      "Version": "3.0.3",
+      "Architecture": "x64-windows-static",
+      "Abi": "bfdfeebfa5931f1269ae2343547863f9ca5ef0f48b6f24a9ba79e0294e18cdea"
+    },
+    {
+      "Package": "vcpkg-pkgconfig-get-modules",
+      "Version": "2024-04-03",
+      "Architecture": "x64-windows-static",
+      "Abi": "12285e104bfa38a352ee9cfdd298783f2bdec0ba95fdfd7c523ded860a0b3485"
+    },
+    {
+      "Package": "amd-amf",
+      "Version": "1.4.35",
+      "Architecture": "x64-windows-static",
+      "Abi": "d64b94dee4b90dd1e264d6d2db7a080b5c389fe170e7475e7aa9d97eb52d2a61"
+    },
+    {
+      "Package": "ffmpeg",
+      "Version": "7.1.1",
+      "Architecture": "x64-windows-static",
+      "Abi": "b10b8cd1bba10b0d3a66f4d78fe8a8fd2131f3483a3cac5f466e4780ee00cf13"
+    },
+    {
+      "Package": "ffmpeg",
+      "Feature": "amf",
+      "Architecture": "x64-windows-static"
+    },
+    {
+      "Package": "ffmpeg",
+      "Feature": "nvcodec",
+      "Architecture": "x64-windows-static"
+    },
+    {
+      "Package": "ffmpeg",
+      "Feature": "qsv",
+      "Architecture": "x64-windows-static"
+    },
+    {
+      "Package": "libjpeg-turbo",
+      "Version": "3.2.0",
+      "Architecture": "x64-windows-static",
+      "Abi": "dfe59116849d492afc0a6e7d3a0fe0d4d5f56426690d8ff85bdb9ab02f2329cc"
+    },
+    {
+      "Package": "vcpkg-msbuild",
+      "Version": "2023-08-08",
+      "Architecture": "x64-windows-static",
+      "Abi": "a68b0b4b61be6c285bbbb3683ab8c913277d08f7db356d280c8d1841aa71b47b"
+    },
+    {
+      "Package": "libvpx",
+      "Version": "1.15.2",
+      "Architecture": "x64-windows-static",
+      "Abi": "cc1714f508b8ac86f143eab750f0da51d5ccd503201f96db906e83b17031e62a"
+    },
+    {
+      "Package": "libyuv",
+      "Version": "1857",
+      "Architecture": "x64-windows-static",
+      "Abi": "709483ca8a4d96df9a8b6a3e9c3c46d710191c2cef0eb01b344fbc3348c3d4dc"
+    },
+    {
+      "Package": "opus",
+      "Version": "1.5.2",
+      "Architecture": "x64-windows-static",
+      "Abi": "d8cd743a5eda3a8274bb5d4fb4555815e94785ac7066e652f8a9cc37d319421a"
+    }
+  ],
+  "status_sha256": "e6b94230f48473a08ac1b49dee29b96542145b3cf8b16706f0bdbef93c356c69",
+  "log": "C:/hongwai-next-tools/downloads/vcpkg-build-resume.log",
+  "scope": "vcpkg dependency build/install only; application verification is recorded separately"
+}

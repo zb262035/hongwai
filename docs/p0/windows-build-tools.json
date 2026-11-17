@@ -19,5 +19,5 @@
   },
   "build_tools_version": "17.14.37906.3",
   "product": "Microsoft.VisualStudio.Product.BuildTools",
-  "native_dependencies_built": false
+  "scope": "Compiler installation and minimal Win32 compile/link/run probe only"
 }

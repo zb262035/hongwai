@@ -1,4 +1,4 @@
-# Dot-source after installing Build Tools. Only modifies the current process.
+﻿# Dot-source after installing Build Tools. Only modifies the current process.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/enter_p0.ps1"
 $p0VsDev = 'C:/hongwai-next-tools/vs2022/Common7/Tools/VsDevCmd.bat'
@@ -12,7 +12,11 @@ foreach ($p0Variable in $p0Variables) {
         [Environment]::SetEnvironmentVariable($p0Variable.Substring(0,$p0Split),$p0Variable.Substring($p0Split+1),'Process')
     }
 }
+# VsDevCmd may point VCPKG_ROOT at the VS-bundled copy; keep the pinned clone.
+$env:VCPKG_ROOT = "$P0Tools/vcpkg"
 $env:VCPKG_DEFAULT_TRIPLET = 'x64-windows-static'
 $env:VCPKG_DEFAULT_HOST_TRIPLET = 'x64-windows-static'
 $env:VCPKG_VISUAL_STUDIO_PATH = 'C:/hongwai-next-tools/vs2022'
+if (-not $env:VCPKG_MAX_CONCURRENCY) { $env:VCPKG_MAX_CONCURRENCY = '4' }
+if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '4' }
 Write-Host 'MSVC x64 and Windows SDK environment loaded for this process.'

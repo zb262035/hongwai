@@ -1,0 +1,15 @@
+{
+  "passed": true,
+  "source_commit": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+  "command": "cargo build --locked --features hwcodec,vram,flutter --lib --release",
+  "dll": "C:\\hongwai-next-rustdesk\\target\\release\\librustdesk.dll",
+  "bytes": 41416192,
+  "sha256": "db19ea9a43cf55e943a411cb40314369e50aa528c4c261275cafe8efa66cae41",
+  "function": "mainGetVersion",
+  "version": "1.5.3",
+  "expected": "1.5.3",
+  "local_build": true,
+  "main_init_called": false,
+  "scope": "Self-built native library and asynchronous FFI version decoding; no remote connection, service or hardware action",
+  "checked_utc": "2026-11-17T10:26:05.313724+00:00"
+}

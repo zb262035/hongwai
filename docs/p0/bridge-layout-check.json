@@ -1,0 +1,82 @@
+{
+  "passed": true,
+  "struct_names": [
+    "wire_uint_8_list",
+    "wire_int_32_list",
+    "wire_StringList",
+    "XRectangle"
+  ],
+  "msvc": {
+    "wire_uint_8_list": {
+      "size": 16,
+      "align": 8,
+      "field_offsets": [
+        0,
+        8
+      ]
+    },
+    "wire_int_32_list": {
+      "size": 16,
+      "align": 8,
+      "field_offsets": [
+        0,
+        8
+      ]
+    },
+    "wire_StringList": {
+      "size": 16,
+      "align": 8,
+      "field_offsets": [
+        0,
+        8
+      ]
+    },
+    "XRectangle": {
+      "size": 8,
+      "align": 2,
+      "field_offsets": [
+        0,
+        2,
+        4,
+        6
+      ]
+    }
+  },
+  "gnu": {
+    "wire_uint_8_list": {
+      "size": 16,
+      "align": 8,
+      "field_offsets": [
+        0,
+        8
+      ]
+    },
+    "wire_int_32_list": {
+      "size": 16,
+      "align": 8,
+      "field_offsets": [
+        0,
+        8
+      ]
+    },
+    "wire_StringList": {
+      "size": 16,
+      "align": 8,
+      "field_offsets": [
+        0,
+        8
+      ]
+    },
+    "XRectangle": {
+      "size": 8,
+      "align": 2,
+      "field_offsets": [
+        0,
+        2,
+        4,
+        6
+      ]
+    }
+  },
+  "scope": "C wire-structure offsets/size/alignment only. MSVC probe replaces unused stdlib include with stddef for standalone declaration analysis; application header is unchanged. Does not prove native runtime or linking."
+}

@@ -1,0 +1,7 @@
+{
+  "archive": "artifacts/p0/rustdesk-1.5.3-bridge-local.zip",
+  "sha256": "05f068ce8d91715893bdb601678bee35ca0c260779b4892a1e60fea38df1ebda",
+  "source_commit": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+  "bytes": 91188,
+  "validation_scope": "Static bridge validation and archive restore only; native build remains unverified."
+}

@@ -71,3 +71,18 @@ cargo fetch --locked --target x86_64-pc-windows-msvc最终退出0；随后cargo 
 五个无效输出已从RustDesk构建路径移至工具downloads/rejected-bridge-20261117隔离保存。其哈希、生成环境及失败原因见local-bridge-attempt.json。tracked源码及锁文件未变。桥接产物仍标未就绪；没有伪造CI receipt，也没有把不正确的FFI输出接入构建。
 
 下一步：在补齐经验证的Visual C++头文件及正确的clang include配置后重生成，必须同时通过日志错误检查、Dart分析和Rust格式/语法检查；之后才生成可用产物receipt。Windows原版编译仍需MSVC/SDK和Flutter插件符号链接支持，相关系统操作尚待用户答复。
+
+
+## 2026-11-17 后续授权与完成项
+
+用户已授权所需环境自行下载安装和处理可操作确认，不再逐项询问。系统设置组合命令被自动审批拒绝，只返回blocked by policy；已移除全局设置修改。插件改用项目内NTFS目录联接，32项已建立；flutter pub get --enforce-lockfile退出0，全局开发者模式未修改。
+
+桥接生成已使用LLVM自带资源头+MSYS2官方13-r91头文件包成功完成；仅供FFI解析的目标为x86_64-w64-windows-gnu，Rust原生构建目标仍为x86_64-pc-windows-msvc。头文件包SHA256见rustdesk-lock.json。没有用占位头文件替代真实类型。生成脚本固定codegen1.80.1、源commit和离线Cargo缓存，检查ffigen日志严重错误，并运行Rustfmt、Dart analyze和C头语法检查，均通过。
+
+4个项目C结构分别在Windows MSVC/GNU目标下检查字段偏移/大小/对齐，一致；MSVC声明探针仅将无关stdlib include换为stddef，不修改应用头文件。此检查不证明原生链接或所有函数ABI正确。
+
+6个生成文件、对应生成环境/命令/哈希和上游许可证已保存于artifacts/p0/rustdesk-1.5.3-bridge-local.zip；外部校验索引bridge-artifact.json。p0_restore_bridge.py已向隔离验证目录实际恢复6文件并逐一核对哈希。p0_preflight.py接受有用户授权且静态校验通过的本地receipt，不冒充上游CI产物。
+
+Flutter现有测试：选定2文件34通过/1跳过；全套172通过/1跳过/1失败。唯一失败是下载路径安全用例创建真实符号链接时被Windows1314拒绝，未修改测试或隐瞒失败。P0原生构建与现场验收仍未通过。
+
+Windows安装结果：旧bootstrapper退出5008（版本过旧）；已取得Microsoft签名有效的最新bootstrapper18.12.12405.243并固定VS17 channel。提升权限确认处取消，安装退出1602。只下载离线布局的备选命令被自动审批拒绝，消息仅为blocked by policy；未换工具重试该被拒绝命令。当前缺MSVC和WindowsSDK库，实际前置检查仍为未就绪。

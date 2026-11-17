@@ -78,23 +78,33 @@
     },
     {
       "name": "bridge:src/bridge_generated.rs",
-      "ok": false,
+      "ok": true,
       "detail": "C:\\hongwai-next-rustdesk\\src\\bridge_generated.rs"
     },
     {
       "name": "bridge:src/bridge_generated.io.rs",
-      "ok": false,
+      "ok": true,
       "detail": "C:\\hongwai-next-rustdesk\\src\\bridge_generated.io.rs"
     },
     {
       "name": "bridge:flutter/lib/generated_bridge.dart",
-      "ok": false,
+      "ok": true,
       "detail": "C:\\hongwai-next-rustdesk\\flutter\\lib\\generated_bridge.dart"
     },
     {
       "name": "bridge:flutter/lib/generated_bridge.freezed.dart",
-      "ok": false,
+      "ok": true,
       "detail": "C:\\hongwai-next-rustdesk\\flutter\\lib\\generated_bridge.freezed.dart"
+    },
+    {
+      "name": "bridge:flutter/macos/Runner/bridge_generated.h",
+      "ok": true,
+      "detail": "C:\\hongwai-next-rustdesk\\flutter\\macos\\Runner\\bridge_generated.h"
+    },
+    {
+      "name": "bridge:flutter/ios/Runner/bridge_generated.h",
+      "ok": true,
+      "detail": "C:\\hongwai-next-rustdesk\\flutter\\ios\\Runner\\bridge_generated.h"
     },
     {
       "name": "Flutter version",
@@ -132,9 +142,9 @@
       "detail": []
     },
     {
-      "name": "Windows Developer Mode setting",
-      "ok": false,
-      "detail": "Flutter plugin symlink preparation requires this setting in the current unelevated session"
+      "name": "Windows plugin directory links",
+      "ok": true,
+      "detail": 17
     },
     {
       "name": "Windows SDK libraries",
@@ -143,8 +153,38 @@
     },
     {
       "name": "bridge artifact provenance",
-      "ok": false,
-      "detail": "authorized local generation has not passed validation"
+      "ok": true,
+      "detail": "95cca3f661f635b3cc85c04935fe8d96d8f432ef"
+    },
+    {
+      "name": "bridge artifact hash:src/bridge_generated.rs",
+      "ok": true,
+      "detail": "78e826bcbe38fb0edc346bceff76a4e3a1474956b5fedfefd12e37dac7b01186"
+    },
+    {
+      "name": "bridge artifact hash:src/bridge_generated.io.rs",
+      "ok": true,
+      "detail": "c4982b6ab59cea3d29a3027cb06b4fdf4b57192af2027c70d62e5a001904cf0d"
+    },
+    {
+      "name": "bridge artifact hash:flutter/lib/generated_bridge.dart",
+      "ok": true,
+      "detail": "ca946acb4d43242a982a0d6f87d77ee3c18699389b1e96efa97f956433bc716a"
+    },
+    {
+      "name": "bridge artifact hash:flutter/lib/generated_bridge.freezed.dart",
+      "ok": true,
+      "detail": "5c41889f95d46ef4b57eba34fc4c29b51e76efaada2abf51e6c0cbbc112ae3d4"
+    },
+    {
+      "name": "bridge artifact hash:flutter/macos/Runner/bridge_generated.h",
+      "ok": true,
+      "detail": "a36ca78f8388bfe8dee8fb479c1b6154f5e71466a993591607fb2e98be96c0ca"
+    },
+    {
+      "name": "bridge artifact hash:flutter/ios/Runner/bridge_generated.h",
+      "ok": true,
+      "detail": "a36ca78f8388bfe8dee8fb479c1b6154f5e71466a993591607fb2e98be96c0ca"
     }
   ],
   "note": "Readiness only. Does not prove compilation, single-decode fanout or hardware acceptance."

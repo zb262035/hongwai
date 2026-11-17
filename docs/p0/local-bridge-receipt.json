@@ -1,0 +1,41 @@
+{
+  "origin": "authorized-local-codegen",
+  "source_commit": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+  "generator_version": "1.80.1",
+  "generator_archive_sha256": "c43e58da7bcc47be819ab1e78084e8611e8609405e8577626a835eed64f5e91a",
+  "command": [
+    "C:\\hongwai-next-tools\\frb-1.80.1\\flutter_rust_bridge_codegen.exe",
+    "--rust-input",
+    "./src/flutter_ffi.rs",
+    "--dart-output",
+    "./flutter/lib/generated_bridge.dart",
+    "--c-output",
+    "./flutter/macos/Runner/bridge_generated.h",
+    "--skip-add-mod-to-lib",
+    "--llvm-path",
+    "C:\\hongwai-next-tools\\llvm",
+    "--llvm-compiler-opts=--target=x86_64-w64-windows-gnu -resource-dir=C:/hongwai-next-tools/llvm/lib/clang/15.0.6 -IC:/hongwai-next-tools/mingw-headers-13-r91/mingw64/include"
+  ],
+  "environment": {
+    "rust": "1.75.0",
+    "Flutter": "3.24.5",
+    "Dart": "3.5.4",
+    "LLVM": "15.0.6"
+  },
+  "ffi_parser_target": "x86_64-w64-windows-gnu",
+  "rust_native_build_target": "x86_64-pc-windows-msvc",
+  "files": {
+    "src/bridge_generated.rs": "78e826bcbe38fb0edc346bceff76a4e3a1474956b5fedfefd12e37dac7b01186",
+    "src/bridge_generated.io.rs": "c4982b6ab59cea3d29a3027cb06b4fdf4b57192af2027c70d62e5a001904cf0d",
+    "flutter/lib/generated_bridge.dart": "ca946acb4d43242a982a0d6f87d77ee3c18699389b1e96efa97f956433bc716a",
+    "flutter/lib/generated_bridge.freezed.dart": "5c41889f95d46ef4b57eba34fc4c29b51e76efaada2abf51e6c0cbbc112ae3d4",
+    "flutter/macos/Runner/bridge_generated.h": "a36ca78f8388bfe8dee8fb479c1b6154f5e71466a993591607fb2e98be96c0ca",
+    "flutter/ios/Runner/bridge_generated.h": "a36ca78f8388bfe8dee8fb479c1b6154f5e71466a993591607fb2e98be96c0ca"
+  },
+  "validation": {
+    "dart_analyze_exit": 0,
+    "rustfmt_check_exit": 0,
+    "header_errors": 0
+  },
+  "scope": "Generated bridge static validation only; native linking/runtime not yet validated."
+}

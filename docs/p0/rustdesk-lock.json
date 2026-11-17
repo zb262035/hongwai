@@ -27,7 +27,6 @@
   },
   "pending": [
     "MSVC and Windows SDK verified installation",
-    "Validated local bridge generation after standard C and VC header paths are complete",
     "Original RustDesk build and all hardware gates",
     "Compile vcpkg native dependencies after MSVC/SDK are installed",
     "Validate custom engine compatibility through actual build and runtime"
@@ -52,5 +51,11 @@
     "sha256": "22e2f2c38be4c44db7a1e9da5e67de2a453c5b4be9cf91e139592a63877ac0a2",
     "bytes": 290951930,
     "installation": "7zip extraction only, system installer not executed"
+  },
+  "local_bridge_artifact": "artifacts/p0/rustdesk-1.5.3-bridge-local.zip",
+  "ffi_header_provider": {
+    "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-headers-git-13.0.0.r91.gfc0b67305-1-any.pkg.tar.zst",
+    "sha256": "d1b3d8d86d1ddd2db0e205ad248ee1414ab21ee78f4b740c681fb9c96320611c",
+    "scope": "C header parsing only with GNU Windows parser target; not the Rust/MSVC build toolchain"
   }
 }

@@ -37,7 +37,7 @@ for exe in ['rustc.exe','cargo.exe']:
     ok,detail=run_version(args.tools/'cargo/bin'/exe,'1.75.0');record(exe,ok,detail)
 for name,path in [('MSVC',args.tools/'vs2022/VC/Tools/MSVC'),('LLVM',args.tools/'llvm/bin/libclang.dll'),('vcpkg',args.tools/'vcpkg/vcpkg.exe'),('Flutter SDK',args.tools/'flutter/bin/cache/flutter_tools.snapshot')]:
     record(name,path.exists(),str(path))
-for name in ['src/bridge_generated.rs','src/bridge_generated.io.rs','flutter/lib/generated_bridge.dart','flutter/lib/generated_bridge.freezed.dart']:
+for name in ['src/bridge_generated.rs','src/bridge_generated.io.rs','flutter/lib/generated_bridge.dart','flutter/lib/generated_bridge.freezed.dart','flutter/macos/Runner/bridge_generated.h','flutter/ios/Runner/bridge_generated.h']:
     record('bridge:'+name,(args.source/name).is_file(),str(args.source/name))
 
 # An SDK directory or generated files alone do not prove the pinned CI artifacts.
@@ -69,11 +69,16 @@ ok,detail=run_version(clang,'15.0.6');record('LLVM version',ok,detail)
 cl_files=list((args.tools/'vs2022/VC/Tools/MSVC').glob('*/bin/Hostx64/x64/cl.exe'))
 record('MSVC compiler executable',bool(cl_files),[str(p) for p in cl_files])
 try:
-    import winreg
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock') as key:
-        developer_mode=winreg.QueryValueEx(key,'AllowDevelopmentWithoutDevLicense')[0]==1
-except (ImportError,OSError):developer_mode=False
-record('Windows Developer Mode setting',developer_mode,'Flutter plugin symlink preparation requires this setting in the current unelevated session')
+    plugin_data=json.loads((args.source/'flutter/.flutter-plugins-dependencies').read_text(encoding='utf-8'))
+    plugins=plugin_data['plugins']['windows']
+    link_root=args.source/'flutter/windows/flutter/ephemeral/.plugin_symlinks'
+    valid_links=bool(plugins)
+    for plugin in plugins:
+        link=link_root/plugin['name'];expected=Path(plugin['path'])
+        if not link.exists() or link.resolve()!=expected.resolve():valid_links=False
+        if not (link.is_symlink() or getattr(link,'is_junction',lambda:False)()):valid_links=False
+    record('Windows plugin directory links',valid_links,len(plugins))
+except (OSError,ValueError,KeyError):record('Windows plugin directory links',False,'plugin links not prepared')
 sdk=Path('C:/Program Files (x86)/Windows Kits/10/Lib')
 record('Windows SDK libraries',any(sdk.glob('*/um/x64/kernel32.lib')),str(sdk))
 authorization_path=Path(__file__).resolve().parents[1]/'docs/p0/local-bridge-authorization.json'
@@ -92,7 +97,7 @@ try:
             validation.get(key)==0 for key in ('dart_analyze_exit','rustfmt_check_exit','header_errors'))
     record('bridge artifact provenance',valid,artifact.get('source_commit'))
     files=artifact.get('files',{})
-    required=['src/bridge_generated.rs','src/bridge_generated.io.rs','flutter/lib/generated_bridge.dart','flutter/lib/generated_bridge.freezed.dart']
+    required=['src/bridge_generated.rs','src/bridge_generated.io.rs','flutter/lib/generated_bridge.dart','flutter/lib/generated_bridge.freezed.dart','flutter/macos/Runner/bridge_generated.h','flutter/ios/Runner/bridge_generated.h']
     for name in required:
         path=args.source/name
         actual=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None

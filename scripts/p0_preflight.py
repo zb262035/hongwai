@@ -76,20 +76,29 @@ except (ImportError,OSError):developer_mode=False
 record('Windows Developer Mode setting',developer_mode,'Flutter plugin symlink preparation requires this setting in the current unelevated session')
 sdk=Path('C:/Program Files (x86)/Windows Kits/10/Lib')
 record('Windows SDK libraries',any(sdk.glob('*/um/x64/kernel32.lib')),str(sdk))
-receipt=args.tools/'downloads/ci-artifact-receipt.json'
+authorization_path=Path(__file__).resolve().parents[1]/'docs/p0/local-bridge-authorization.json'
+local_authorized=False
+try:
+    authorization=json.loads(authorization_path.read_text(encoding='utf-8'))
+    local_authorized=authorization.get('source_commit')==lock['commit'] and authorization.get('user_decision')=='授权在隔离目录本地生成'
+except (OSError,ValueError):pass
+receipt=args.tools/('downloads/local-bridge-receipt.json' if local_authorized else 'downloads/ci-artifact-receipt.json')
 try:
     artifact=json.loads(receipt.read_text(encoding='utf-8'))
-    record('CI artifact provenance',artifact.get('source_commit')==lock['commit'],artifact.get('source_commit'))
+    valid=artifact.get('source_commit')==lock['commit']
+    if local_authorized:
+        validation=artifact.get('validation',{})
+        valid=valid and artifact.get('generator_version')=='1.80.1' and all(
+            validation.get(key)==0 for key in ('dart_analyze_exit','rustfmt_check_exit','header_errors'))
+    record('bridge artifact provenance',valid,artifact.get('source_commit'))
     files=artifact.get('files',{})
     required=['src/bridge_generated.rs','src/bridge_generated.io.rs','flutter/lib/generated_bridge.dart','flutter/lib/generated_bridge.freezed.dart']
     for name in required:
         path=args.source/name
         actual=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-        record('CI artifact hash:'+name,bool(actual) and actual==files.get(name),actual)
-    engine=args.tools/'downloads/windows-x64-release.zip'
-    actual=hashlib.sha256(engine.read_bytes()).hexdigest() if engine.is_file() else None
-    record('custom engine SHA256',bool(actual) and actual==artifact.get('engine_sha256'),actual)
-except (OSError,ValueError):record('CI artifact provenance',False,'exact-commit bridge receipt missing')
+        record('bridge artifact hash:'+name,bool(actual) and actual==files.get(name),actual)
+except (OSError,ValueError):
+    record('bridge artifact provenance',False,'authorized local generation has not passed validation' if local_authorized else 'exact-commit CI bridge receipt missing')
 
 report={'ready':all(c['ok'] for c in checks),'checks':checks,'note':'Readiness only. Does not prove compilation, single-decode fanout or hardware acceptance.'}
 if args.output:

@@ -142,9 +142,9 @@
       "detail": "C:\\Program Files (x86)\\Windows Kits\\10\\Lib"
     },
     {
-      "name": "CI artifact provenance",
+      "name": "bridge artifact provenance",
       "ok": false,
-      "detail": "exact-commit bridge receipt missing"
+      "detail": "authorized local generation has not passed validation"
     }
   ],
   "note": "Readiness only. Does not prove compilation, single-decode fanout or hardware acceptance."

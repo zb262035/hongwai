@@ -1,0 +1,13 @@
+{
+  "authorized_on": "2026-11-17",
+  "user_decision": "授权在隔离目录本地生成",
+  "scope": "Local bridge generation only in C:/hongwai-next-rustdesk; protected C:/hongwai remains untouched",
+  "source_commit": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+  "codegen_version": "1.80.1",
+  "codegen_archive_sha256": "c43e58da7bcc47be819ab1e78084e8611e8609405e8577626a835eed64f5e91a",
+  "overrides": "C:/hongwai-next-rustdesk/AGENTS.md local codegen prohibition for this task only",
+  "does_not_authorize": [
+    "MSVC/Windows SDK system installation",
+    "Windows Developer Mode changes"
+  ]
+}

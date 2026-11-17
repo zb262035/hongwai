@@ -9,7 +9,9 @@
   "compiled": false,
   "pending_user_decisions": [
     "MSVC/Windows SDK system installation",
-    "Windows Developer Mode for Flutter plugin symlinks",
-    "Exact-commit CI bridge artifacts or explicit exception to local codegen restriction"
-  ]
+    "Windows Developer Mode for Flutter plugin symlinks"
+  ],
+  "codegen_workspace_fetch_locked_exit": 0,
+  "local_bridge_generation_authorized": true,
+  "local_bridge_usable": false
 }

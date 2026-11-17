@@ -13,7 +13,8 @@
     "llvm": "15.0.6",
     "vcpkg_commit": "9e593bb18ea69cc5095e012465dcd675a822ed0d",
     "vcpkg_triplet": "x64-windows-static",
-    "bridge_codegen_upstream_ci_only": "1.80.1"
+    "bridge_codegen_upstream_ci_only": "1.80.1",
+    "local_bridge_codegen_authorized": "1.80.1 (user exception, 2026-11-17)"
   },
   "files": {
     "Cargo.lock": "d5d283d30cccc4e22e20feafed70ebcd1f2941833c9099ff5831f6224b331f8a",
@@ -26,7 +27,7 @@
   },
   "pending": [
     "MSVC and Windows SDK verified installation",
-    "Exact-commit bridge artifact acquisition; do not run prohibited local codegen",
+    "Validated local bridge generation after standard C and VC header paths are complete",
     "Original RustDesk build and all hardware gates",
     "Compile vcpkg native dependencies after MSVC/SDK are installed",
     "Validate custom engine compatibility through actual build and runtime"

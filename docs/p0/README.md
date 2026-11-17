@@ -60,3 +60,14 @@ scripts/p0_display_inventory.ps1已只读执行。当前会话Screen.AllScreens�
 cargo fetch --locked --target x86_64-pc-windows-msvc最终退出0；随后cargo fetch --locked --offline --target x86_64-pc-windows-msvc再次退出0，证明当前锁定的Windows目标依赖可从隔离缓存读取。RustDesk工作树干净，Cargo.lock/pubspec.lock与固定commit一致。这里只验证依赖获取，不代表原生编译成功。Git OpenSSL后端只对下载进程生效，未改全局Git配置；未关闭证书校验。
 
 当前已无运行中的依赖下载任务。P0本机构建阻塞在MSVC/WindowsSDK安装权限、Flutter符号链接支持及匹配bridge产物；三项用户确认已提出，尚未收到答复。对应固定commit的CI/check-runs未找到产物；仓库AGENTS.md明确禁止运行本地flutter_rust_bridge_codegen，因此申请仅隔离目录内生成的明确例外，收到授权前不生成。多屏与发送端现场条件也仍未满足验收。
+
+
+## 本地桥接生成授权与验证（2026-11-17）
+
+用户明确授权仅在隔离目录本地生成，覆盖上游AGENTS的禁止项；不包含MSVC系统安装或开发者模式修改授权。已取得上游Windows预编译codegen1.80.1，并与上游.sha256核验一致；工具与来源见local-bridge-authorization.json。
+
+补齐全工作区锁定Cargo依赖后，生成器退出0，生成Rust/Dart/Freezed/C头文件；但Dart静态检查退出1，130项问题。日志包含ffigen缺stdbool.h的致命预处理错误，因此不接受“Success”日志作为产物有效性证据。LLVM自带stdbool/stdint；额外仅从Microsoft.Windows.SDK.CPP10.0.22621.3233解出头文件并通过NuGet catalog SHA512核验，探测仍缺Visual C++ vcruntime.h。获取VC头文件的官方清单下载与其advertised SHA256不一致，未采用该未验证清单及其依赖。
+
+五个无效输出已从RustDesk构建路径移至工具downloads/rejected-bridge-20261117隔离保存。其哈希、生成环境及失败原因见local-bridge-attempt.json。tracked源码及锁文件未变。桥接产物仍标未就绪；没有伪造CI receipt，也没有把不正确的FFI输出接入构建。
+
+下一步：在补齐经验证的Visual C++头文件及正确的clang include配置后重生成，必须同时通过日志错误检查、Dart分析和Rust格式/语法检查；之后才生成可用产物receipt。Windows原版编译仍需MSVC/SDK和Flutter插件符号链接支持，相关系统操作尚待用户答复。

@@ -1,0 +1,29 @@
+{
+  "date": "2026-11-17",
+  "authorized_local_generation": true,
+  "source_commit": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+  "generator_version": "1.80.1",
+  "generator_archive_sha256": "c43e58da7bcc47be819ab1e78084e8611e8609405e8577626a835eed64f5e91a",
+  "generator_exit": 0,
+  "rustfmt_check_exit": 0,
+  "dart_analyze_exit": 1,
+  "dart_analyze_findings": 130,
+  "usable": false,
+  "reason": "ffigen omitted valid C types after missing stdbool.h; standard-header probe additionally confirms missing vcruntime.h in the local environment",
+  "quarantine": "C:\\hongwai-next-tools\\downloads\\rejected-bridge-20261117",
+  "files_sha256": {
+    "src/bridge_generated.rs": "78e826bcbe38fb0edc346bceff76a4e3a1474956b5fedfefd12e37dac7b01186",
+    "src/bridge_generated.io.rs": "c4982b6ab59cea3d29a3027cb06b4fdf4b57192af2027c70d62e5a001904cf0d",
+    "flutter/lib/generated_bridge.dart": "7cc45502a26096021973f6ade6b5e7e9a9ca8eb523c929767c518075415f98ba",
+    "flutter/lib/generated_bridge.freezed.dart": "508fe31fe9a175612d8e12132a42d658a0386f05d350b7238e90cb5054b0b823",
+    "flutter/macos/Runner/bridge_generated.h": "a36ca78f8388bfe8dee8fb479c1b6154f5e71466a993591607fb2e98be96c0ca"
+  },
+  "environment": {
+    "rust": "1.75.0",
+    "flutter": "3.24.5",
+    "dart": "3.5.4",
+    "LLVM": "15.0.6"
+  },
+  "ci_deviation": "Local codegen uses Flutter3.24.5 package lock; upstream default bridge CI uses Flutter3.22.3 and a pubspec patch. Not claimed bit-identical to CI.",
+  "system_settings_changed": false
+}

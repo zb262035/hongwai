@@ -12,6 +12,9 @@ MANUAL_HTTP_PORT = int(os.environ.get("HONGWAI_MANUAL_PORT", "35888"))  # 手动
 DOMAIN_HTTP_PORT = 0      # hosts 域名入口。0 = 由 nginx 占 80/443(见 deploy/nginx-hongwai.conf, 推荐);
                           # 无 nginx 时可设 80 让应用直听(裸域名直达), 设 0 之外端口同理; 80 被占自动跳过
 
+# Startup model loading can be disabled for isolated HTTP verification.
+PRELOAD_MODELS = os.environ.get("HONGWAI_PRELOAD_MODELS", "1") == "1"
+
 # ── Serial port ───────────────────────────────────────────────
 SERIAL_BAUD_RATE = 9600
 SERIAL_WRITE_TIMEOUT_S = 1.0

@@ -75,3 +75,5 @@ Flow: audio in (WS `/ws/audio` or POST `/api/process_audio`) → server-channel 
 - `红外ppt演示脚本.md` — per-speaker demo anchor scripts for presentation mode; one `锚点短语,页码` (anchor phrase + English comma + page) per line, imported via 演示模式 → 导入完整台词. Anchors are verbatim substrings unique within each speaker's script — use as the reference for anchor-format rules.
 
 The original `docs/` directory (architecture, api-reference, development, deployment, migration-guide, voiceprint-training, html-presentation-guide, recording-guide) and root docs were lost in the 2026-09-10 workspace deletion — see the warning above. Surviving docs: `AGENTS.md` (this file), `docs/ppt-control.md`, code comments, `models/README.md`, `deploy/README.md` (nginx topology + cert generation), and `tests/diagnostic/README.md` (diagnostics guide; note its `cd D:\HongWai\hongwai` example path is stale — diagnostics self-bootstrap, any cwd works).
+
+新开发启动使用 `C:/hongwai-next-tools/python-env/python.exe`；启动器默认禁用模型预加载并关闭自动录音。真实无设备启动验证：`python -m scripts.h0_startup_smoke`。`HONGWAI_PRELOAD_MODELS=1` 可恢复模型启动加载，执行前确认旧服务与 GPU 资源安排。

@@ -61,3 +61,15 @@ Rust下载任务已终止并成功，离线锁定获取复核通过，源码及�
 所需环境已获用户持续授权。项目内32个目录联接解决插件准备，pub get锁定模式通过；无需全局开发者模式修改。有效桥接产物已生成、静态校验、结构布局对照和实际归档恢复验证通过，6文件已存入版本化ZIP。Flutter全套172通过/1跳过/1因真实符号链接权限失败，未把环境失败改成跳过。
 
 原生MSVC安装仍受Windows安全桌面UAC不可操作限制；最新安装器退出1602。离线布局命令也被自动审批拒绝，仅返回blocked by policy。当前P0闸门仍未通过，后续优先打通原生编译环境；不进入P1产品化。
+
+
+## 同版本原生 FFI 验证
+
+已用本地生成绑定成功调用上游官方1.5.3原生DLL的只读版本接口，得到1.5.3，探针退出0。MSI官方digest及DLL字节hash均已记录；只提取库，不安装MSI，不调用mainInit/远控/服务/硬件。此验证不替代本机原版构建，MSVC/SDK环境仍待打通。
+
+## 2026-11-17 H0 独立运行环境与真实启动验证
+
+- 独立 Python 环境：`C:/hongwai-next-tools/python-env`，通过 Conda `--clone --offline --copy` 从现有环境复制；不在旧环境安装依赖。Python 3.10.21、PyTorch 2.8.0+cu126、ONNX Runtime GPU 1.23.2，CUDA provider 保留。
+- 三个启动批处理固定使用新环境。`scripts/start_dev.py` 默认 `HONGWAI_PRELOAD_MODELS=0`、自动录音关闭、该模式对子进程隐藏 CUDA。此开关只控制启动加载；用户主动调用模型/录音/设备操作仍可能产生相应行为。
+- 真实 `app.main` lifespan、主/手动两个入口鉴权与关闭均通过：`python -m scripts.h0_startup_smoke`（固定验证端口 35989/35988）。新数据库仅创建在新项目目录，未复制生产数据。证据 `docs/h0/startup-smoke.json`。
+- 新环境执行 23 项单元测试和 5 组 PPT 逻辑检查均通过；本次验证没有进行推理、录音、串口通信或原生 PPT 操作。硬件验收仍待执行。

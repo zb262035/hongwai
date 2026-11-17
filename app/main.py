@@ -45,7 +45,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.control_access import AccessPolicy, ControlAccessMiddleware
 from app.config import CONTROL_ALLOWED_ORIGINS
 
-from app.config import DATA_DIRS, HTTP_HOST, HTTP_PORT, MANUAL_HTTP_PORT, DOMAIN_HTTP_PORT, ASR_MAX_WORKERS
+from app.config import DATA_DIRS, HTTP_HOST, HTTP_PORT, MANUAL_HTTP_PORT, DOMAIN_HTTP_PORT, ASR_MAX_WORKERS, PRELOAD_MODELS
 from app.managers.serial_manager import SerialManager
 from app.managers.user_manager import UserManager
 from app.managers.prompt_manager import PromptManager
@@ -266,98 +266,102 @@ async def lifespan(app):
     storage.migrate_from_json()
     print("SQLite database ready", flush=True)
 
-    print("\n=== Pre-loading models (FastAPI) ===")
-    print(f"VoiceprintManager id: {id(voiceprint_manager)}", flush=True)
-    print("Loading voiceprint model...", flush=True)
-    try:
-        voiceprint_manager.load_model()
-        vp_ok = voiceprint_manager.loaded
-        print(f"  VP result: eres2netv2={voiceprint_manager.eres2netv2_model is not None}, campplus={voiceprint_manager.campplus_model is not None}, wespeaker={voiceprint_manager.wespeaker_model is not None}, device={voiceprint_manager.device}", flush=True)
-        if vp_ok:
-            print(f"  [OK] Voiceprint loaded (device: {voiceprint_manager.device})", flush=True)
-        else:
-            print("  [FAIL] Voiceprint model failed to load", flush=True)
-            logger.error("Voiceprint model failed to load")
-    except Exception as e:
-        print(f"  [ERROR] Error loading voiceprint model: {e}", flush=True)
-        import traceback; traceback.print_exc()
-
-    print("Loading SenseVoice ASR model...", flush=True)
-    try:
-        listen_manager.load_asr_model()
-        asr_ok = listen_manager._model_loaded.get("sensevoice", False)
-        print(f"  ASR result: sensevoice={asr_ok}, engine={listen_manager._asr.asr_model is not None}", flush=True)
-        if asr_ok:
-            print("  [OK] SenseVoice loaded", flush=True)
-        else:
-            print("  [FAIL] SenseVoice failed to load", flush=True)
-    except Exception as e:
-        print(f"  [ERROR] Error loading ASR model: {e}", flush=True)
-        import traceback; traceback.print_exc()
-
-    # Clear GPU status cache after models are loaded
-    from app.api.routes import invalidate_cache
-    invalidate_cache('get_gpu_status', 'get_voiceprint_models')
-    logger.info("Model loading complete, GPU status cache cleared")
-
-    # Warmup: run dummy inference through executor threads so CUDA/ONNX
-    # per-thread initialization happens at startup, not on first request
-    print("Warming up models...", flush=True)
-    import torch
-    import numpy as np
-    from app.config import TARGET_SAMPLE_RATE
-
-    def warmup_task():
-        t0 = time.perf_counter()
-        dummy = torch.randn(1, TARGET_SAMPLE_RATE)
-        if voiceprint_manager.campplus_model is not None:
-            voiceprint_manager._get_embedding_from_waveform(dummy)
-        if listen_manager._asr.asr_model and listen_manager._asr.asr_frontend:
-            dummy_np = np.random.randn(TARGET_SAMPLE_RATE).astype(np.float32) * 0.01
-            listen_manager._transcribe(None, waveform=dummy_np)
-        return (time.perf_counter() - t0) * 1000
-
-    import time
-    # Submit both warmups BEFORE waiting: ThreadPoolExecutor reuses idle
-    # threads, so sequential submit-then-wait would warm the same thread twice
-    # and leave the second executor thread cold.
-    # 预热全部 worker 线程: 重叠语句/多任务并发时不会踩到冷线程的
-    # CUDA/ONNX 逐线程初始化 (单次数百 ms, 正好落在延迟敏感的那句上)
-    warmup_futures = [listen_manager._executor.submit(warmup_task)
-                      for _ in range(ASR_MAX_WORKERS)]
-    for thread_index, future in enumerate(warmup_futures):
+    if PRELOAD_MODELS:
+        print("\n=== Pre-loading models (FastAPI) ===")
+        print(f"VoiceprintManager id: {id(voiceprint_manager)}", flush=True)
+        print("Loading voiceprint model...", flush=True)
         try:
-            ms = future.result(timeout=30)
-            print(f"  Executor warmup (thread {thread_index}): {ms:.0f}ms", flush=True)
+            voiceprint_manager.load_model()
+            vp_ok = voiceprint_manager.loaded
+            print(f"  VP result: eres2netv2={voiceprint_manager.eres2netv2_model is not None}, campplus={voiceprint_manager.campplus_model is not None}, wespeaker={voiceprint_manager.wespeaker_model is not None}, device={voiceprint_manager.device}", flush=True)
+            if vp_ok:
+                print(f"  [OK] Voiceprint loaded (device: {voiceprint_manager.device})", flush=True)
+            else:
+                print("  [FAIL] Voiceprint model failed to load", flush=True)
+                logger.error("Voiceprint model failed to load")
         except Exception as e:
-            future.cancel()
-            print(f"  Executor warmup (thread {thread_index}) failed: {e}", flush=True)
-            logger.warning(f"Executor warmup failed on thread {thread_index}: {e}")
+            print(f"  [ERROR] Error loading voiceprint model: {e}", flush=True)
+            import traceback; traceback.print_exc()
 
-    # Warmup Silero VAD (lazy-loaded in app.vad, would cause ~1s delay on first audio)
-    print("Warming up Silero VAD...", flush=True)
-    try:
-        from app.vad import is_speech
-        t0 = time.perf_counter()
-        vad_dummy = np.random.randn(TARGET_SAMPLE_RATE).astype(np.float32) * 0.01
-        is_speech(vad_dummy, sample_rate=TARGET_SAMPLE_RATE)
-        print(f"  VAD warmup: {(time.perf_counter()-t0)*1000:.0f}ms", flush=True)
-    except Exception as e:
-        print(f"  VAD warmup failed: {e}", flush=True)
+        print("Loading SenseVoice ASR model...", flush=True)
+        try:
+            listen_manager.load_asr_model()
+            asr_ok = listen_manager._model_loaded.get("sensevoice", False)
+            print(f"  ASR result: sensevoice={asr_ok}, engine={listen_manager._asr.asr_model is not None}", flush=True)
+            if asr_ok:
+                print("  [OK] SenseVoice loaded", flush=True)
+            else:
+                print("  [FAIL] SenseVoice failed to load", flush=True)
+        except Exception as e:
+            print(f"  [ERROR] Error loading ASR model: {e}", flush=True)
+            import traceback; traceback.print_exc()
 
-    # Preload voiceprint embeddings cache
-    try:
-        users = user_manager.get_users()
-        if users:
-            import time as _t
-            t0 = _t.perf_counter()
-            for u in users:
-                voiceprint_manager._get_cached_embedding(u)
-            print(f"  Preloaded {len(users)} voiceprint embeddings: {(_t.perf_counter()-t0)*1000:.0f}ms", flush=True)
-    except Exception as e:
-        print(f"  Voiceprint cache preload failed: {e}", flush=True)
+        # Clear GPU status cache after models are loaded
+        from app.api.routes import invalidate_cache
+        invalidate_cache('get_gpu_status', 'get_voiceprint_models')
+        logger.info("Model loading complete, GPU status cache cleared")
 
-    print("=====================================\n")
+        # Warmup: run dummy inference through executor threads so CUDA/ONNX
+        # per-thread initialization happens at startup, not on first request
+        print("Warming up models...", flush=True)
+        import torch
+        import numpy as np
+        from app.config import TARGET_SAMPLE_RATE
+
+        def warmup_task():
+            t0 = time.perf_counter()
+            dummy = torch.randn(1, TARGET_SAMPLE_RATE)
+            if voiceprint_manager.campplus_model is not None:
+                voiceprint_manager._get_embedding_from_waveform(dummy)
+            if listen_manager._asr.asr_model and listen_manager._asr.asr_frontend:
+                dummy_np = np.random.randn(TARGET_SAMPLE_RATE).astype(np.float32) * 0.01
+                listen_manager._transcribe(None, waveform=dummy_np)
+            return (time.perf_counter() - t0) * 1000
+
+        import time
+        # Submit both warmups BEFORE waiting: ThreadPoolExecutor reuses idle
+        # threads, so sequential submit-then-wait would warm the same thread twice
+        # and leave the second executor thread cold.
+        # 预热全部 worker 线程: 重叠语句/多任务并发时不会踩到冷线程的
+        # CUDA/ONNX 逐线程初始化 (单次数百 ms, 正好落在延迟敏感的那句上)
+        warmup_futures = [listen_manager._executor.submit(warmup_task)
+                          for _ in range(ASR_MAX_WORKERS)]
+        for thread_index, future in enumerate(warmup_futures):
+            try:
+                ms = future.result(timeout=30)
+                print(f"  Executor warmup (thread {thread_index}): {ms:.0f}ms", flush=True)
+            except Exception as e:
+                future.cancel()
+                print(f"  Executor warmup (thread {thread_index}) failed: {e}", flush=True)
+                logger.warning(f"Executor warmup failed on thread {thread_index}: {e}")
+
+        # Warmup Silero VAD (lazy-loaded in app.vad, would cause ~1s delay on first audio)
+        print("Warming up Silero VAD...", flush=True)
+        try:
+            from app.vad import is_speech
+            t0 = time.perf_counter()
+            vad_dummy = np.random.randn(TARGET_SAMPLE_RATE).astype(np.float32) * 0.01
+            is_speech(vad_dummy, sample_rate=TARGET_SAMPLE_RATE)
+            print(f"  VAD warmup: {(time.perf_counter()-t0)*1000:.0f}ms", flush=True)
+        except Exception as e:
+            print(f"  VAD warmup failed: {e}", flush=True)
+
+        # Preload voiceprint embeddings cache
+        try:
+            users = user_manager.get_users()
+            if users:
+                import time as _t
+                t0 = _t.perf_counter()
+                for u in users:
+                    voiceprint_manager._get_cached_embedding(u)
+                print(f"  Preloaded {len(users)} voiceprint embeddings: {(_t.perf_counter()-t0)*1000:.0f}ms", flush=True)
+        except Exception as e:
+            print(f"  Voiceprint cache preload failed: {e}", flush=True)
+
+        print("=====================================\n")
+
+    else:
+        logger.info("Startup model loading and inference warmup disabled")
 
     # --- 手动保底控制台: 第二端口轻量应用 (复用同一 router 与管理器单例;
     #     manual_app 无 lifespan, 模型只在主服务加载一次) ---

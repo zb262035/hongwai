@@ -1,3 +1,3 @@
 @echo off
 cd /d "%~dp0"
-python scripts/start_dev.py
+"C:\hongwai-next-tools\python-env\python.exe" scripts/start_dev.py

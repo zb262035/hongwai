@@ -1,0 +1,18 @@
+{
+  "date": "2026-11-17",
+  "passed": true,
+  "function": "mainGetVersion",
+  "actual": "1.5.3",
+  "expected": "1.5.3",
+  "upstream_msi_url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-x86_64.msi",
+  "msi_sha256": "27f6bfb48a93d524860dd7f4a79e349be14b6dc71295746cf132a060ba4869c8",
+  "msi_digest_verified_against": "GitHub release asset digest",
+  "dll_sha256": "05b647cf443bbb2851059d0d0d19fb450fd8096ab453df84c464bf5a9c99e563",
+  "used_local_generated_binding": true,
+  "msi_installed": false,
+  "mainInit_called": false,
+  "session_started": false,
+  "service_or_hardware_action": false,
+  "native_built_locally": false,
+  "scope": "Only an async constant version query through the actual upstream Windows DLL and generated Dart/Rust bridge; no video/rendering/linking acceptance inferred."
+}

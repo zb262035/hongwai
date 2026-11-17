@@ -86,3 +86,12 @@ cargo fetch --locked --target x86_64-pc-windows-msvc最终退出0；随后cargo 
 Flutter现有测试：选定2文件34通过/1跳过；全套172通过/1跳过/1失败。唯一失败是下载路径安全用例创建真实符号链接时被Windows1314拒绝，未修改测试或隐瞒失败。P0原生构建与现场验收仍未通过。
 
 Windows安装结果：旧bootstrapper退出5008（版本过旧）；已取得Microsoft签名有效的最新bootstrapper18.12.12405.243并固定VS17 channel。提升权限确认处取消，安装退出1602。只下载离线布局的备选命令被自动审批拒绝，消息仅为blocked by policy；未换工具重试该被拒绝命令。当前缺MSVC和WindowsSDK库，实际前置检查仍为未就绪。
+
+
+## 同版本原生库只读 FFI 冒烟验证
+
+从官方1.5.3 release下载MSI，SHA256与GitHub资产digest一致：27f6bfb48a93d524860dd7f4a79e349be14b6dc71295746cf132a060ba4869c8。只解出librustdesk.dll，没有运行或安装MSI，没有运行GUI/服务/驱动。DLL SHA256为05b647cf443bbb2851059d0d0d19fb450fd8096ab453df84c464bf5a9c99e563。
+
+p0_native_version_probe.dart通过本地生成RustdeskImpl调用mainGetVersion，返回1.5.3，退出0。原生函数源码只返回crate::VERSION。未调用mainInit/连接/捕获/远控/硬件动作；探针进程的APPDATA/LOCALAPPDATA重定向至tools隔离状态目录。结果见native-ffi-smoke.json。它证明一次真实异步返回值跨语言解码，不等于自编译原生库成功，更不证明多源解码、纹理共享或无线性能。
+
+复现：先用p0_prepare_reference_dll.py按固定digest提取库，再用隔离Dart SDK和RustDesk package_config运行p0_native_version_probe.dart；运行目录为tools/rustdesk-native-version-probe，状态目录仍应隔离。未将上游DLL/MSI提交到Gogs，保存来源和固定hash即可重新取得。

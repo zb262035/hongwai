@@ -1,0 +1,8 @@
+{
+  "sample_count": 0,
+  "counter_resets": 0,
+  "has_decode_evidence": false,
+  "acceptance_assessed": false,
+  "scope": "Latest counter run only. Not proof of connection count, visible TV frames, fps or latency.",
+  "log_file_count": 3
+}

@@ -1,0 +1,27 @@
+{
+  "application_name_observed": "HongwaiP0",
+  "profile_namespace_created": true,
+  "new_profile_file_count": 3,
+  "accessibility_loaded": true,
+  "screenshot_verified": false,
+  "screenshot_error": "window capture timed out: timed out waiting on channel",
+  "close_click_error": "element 34 has no cached bounds",
+  "test_process_terminated_by_exact_path": true,
+  "preexisting_process_ids_preserved": [
+    5176,
+    6748,
+    7004,
+    20308
+  ],
+  "prior_launcher_misresolution": true,
+  "prior_launcher_new_process_terminated": 23196,
+  "original_rustdesk_profile_changed_counts": {
+    "roaming": 6,
+    "local": 0
+  },
+  "original_profile_snapshot_limit": "Shared installed app was mistakenly opened once by the launcher and existing RustDesk service was running; do not infer original-profile immutability from application-name isolation alone. No profile rollback was attempted.",
+  "remote_connect_actions_requested": false,
+  "product_gui_accepted": false,
+  "scope": "Internal transport diagnostic UI only; not final director/output GUI",
+  "checked_utc": "2026-11-18T10:47:03.590693+00:00"
+}

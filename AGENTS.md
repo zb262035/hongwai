@@ -8,6 +8,7 @@
 - Both app entry points require ControlAccessMiddleware, including WebSockets. Do not log control tokens or put them in URLs.
 - Offline regressions: `python -m unittest discover -s tests/unit -v` and `python tests/diagnostic/test_ppt_logic.py`. These do not establish real hardware acceptance.
 - Follow docs/CONSTRUCTION.md and preserve the keyword-only timeline behavior.
+- Video direction and product boundary: follow docs/p0/VIDEO_PIPELINE.md. Windows/macOS senders capture their screens; this Windows host receives/decodes, composes/switches and outputs independent windows through its HDMI/DP to TVs. Never confuse remote display IDs with local physical output targets. No sender keyboard/mouse control or unrelated remote-administration functions in the final product. Full upstream clients are diagnostic references only.
 
 
 Guidance for AI coding agents working in this repository.

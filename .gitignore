@@ -21,3 +21,6 @@ deploy/certs/
 .vscode/
 Thumbs.db
 .DS_Store
+
+# Separate Git checkout for the pinned RustDesk P0 experiment.
+/rustdesk-p0/

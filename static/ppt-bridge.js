@@ -29,6 +29,18 @@
     }
 
     // ---- 状态采集 ----
+    var stateSeq = 0, authenticated = false;
+    function deckId() {
+        var value = window.PPT_BRIDGE_DECK_ID || window.__pptDeckId;
+        if (typeof value === 'function') value = value();
+        return typeof value === 'string' && value ? value :
+            (location.pathname || document.title || 'default-deck');
+    }
+    function stateMessage(type) {
+        return Object.assign({}, collectStatus() || {}, {
+            type: type, deck_id: deckId(), state_seq: ++stateSeq
+        });
+    }
     function collectStatus() {
         try {
             if (typeof window.__pptStatus === 'function') {
@@ -108,8 +120,15 @@
     }
 
     function report() {
-        var s = collectStatus();
-        if (s) send(s);
+        if (authenticated) send(stateMessage('status'));
+    }
+
+    function startReports() {
+        if (authenticated) return;
+        authenticated = true;
+        setBadge('on');
+        send(stateMessage('hello'));
+        if (!hbTimer) hbTimer = setInterval(report, 2000);
     }
 
     function connect() {
@@ -118,22 +137,37 @@
 
         ws.onopen = function () {
             attempts = 0;
-            setBadge('on');
-            console.debug('[ppt-bridge] connected');
-            report();
-            if (!hbTimer) hbTimer = setInterval(report, 2000);  // 心跳
+            authenticated = false;
+            if (window.PPT_BRIDGE_TOKEN) {
+                send({type: 'auth', token: window.PPT_BRIDGE_TOKEN});
+            } else {
+                startReports();
+            }
         };
         ws.onmessage = function (ev) {
             var msg;
             try { msg = JSON.parse(ev.data); } catch (e) { return; }
-            if (!msg || !msg.action) return;
-            if (msg.action === 'goto') execGoto(msg.page, msg.click || 0);
-            else if (msg.action === 'next') execStep(1);
-            else if (msg.action === 'prev') execStep(-1);
-            // ping: 回报状态即可
-            setTimeout(report, 120);  // 执行后回报真实状态
+            if (msg && msg.type === 'auth_ok') { startReports(); return; }
+            if (!authenticated || !msg || !msg.action) return;
+            var ok = true, reason = '';
+            try {
+                if (msg.expected_deck_id && msg.expected_deck_id !== deckId()) {
+                    ok = false; reason = 'deck_mismatch';
+                } else if (msg.action === 'goto') execGoto(msg.page, msg.click || 0);
+                else if (msg.action === 'next') execStep(1);
+                else if (msg.action === 'prev') execStep(-1);
+                else if (msg.action !== 'ping') { ok = false; reason = 'unknown_action'; }
+            } catch (e) { ok = false; reason = 'execution_failed'; }
+            if (msg.action_id) {
+                send(Object.assign(stateMessage('ack'), {
+                    action_id: msg.action_id, ok: ok, reason: reason
+                }));
+            }
+            setTimeout(report, 120);
         };
-        ws.onclose = function () { setBadge('off'); scheduleReconnect(); };
+        ws.onclose = function () {
+            authenticated = false; setBadge('off'); scheduleReconnect();
+        };
         ws.onerror = function () { try { ws.close(); } catch (e) { } };
     }
 
@@ -163,5 +197,5 @@
 
     setBadge('wait');
     connect();
-    console.debug('[ppt-bridge] loaded ->', bridgeUrl());
+
 })();

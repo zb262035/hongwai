@@ -9,6 +9,7 @@ import subprocess
 import platform
 import time
 import functools
+import json
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -1409,6 +1410,7 @@ async def _ensure_log_broadcaster():
 
 
 # --- HTML 演示桥 ---
+BRIDGE_AUTH_TIMEOUT_S = 3.0
 
 @router.websocket('/ws/ppt_bridge')
 async def ppt_bridge_ws(ws: WebSocket):
@@ -1418,16 +1420,40 @@ async def ppt_bridge_ws(ws: WebSocket):
         await ws.close(code=1011)
         return
     await ws.accept()
+    policy = ws.scope.get('hongwai_access_policy')
+    preauth = bool(ws.scope.get('hongwai_bridge_preauthenticated', False))
+    if policy is not None and not preauth:
+        try:
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=BRIDGE_AUTH_TIMEOUT_S)
+            if len(raw.encode('utf-8')) > 4096:
+                raise ValueError('auth payload too large')
+            data = json.loads(raw)
+            valid = (isinstance(data, dict) and data.get('type') == 'auth'
+                     and isinstance(data.get('token'), str)
+                     and policy.verify_bridge_token(data['token']))
+            if not valid:
+                raise ValueError('invalid bridge authentication')
+        except WebSocketDisconnect:
+            return
+        except (asyncio.TimeoutError, ValueError, KeyError):
+            await ws.close(code=4401)
+            return
+        await ws.send_json({'type': 'auth_ok'})
     mgr.attach(ws)
     try:
         while True:
             data = await ws.receive_json()
             if isinstance(data, dict):
-                mgr.on_status(data)
+                if data.get('type') == 'auth':
+                    await ws.send_json({'type': 'auth_ok'})
+                else:
+                    # A replaced socket must not overwrite the new deck's state.
+                    if mgr._ws is ws:
+                        mgr.on_message(data)
     except WebSocketDisconnect:
         pass
-    except Exception as e:
-        logger.debug(f"ppt_bridge closed: {e}")
+    except Exception:
+        logger.debug('ppt_bridge closed')
     finally:
         mgr.detach(ws)
 
@@ -1435,6 +1461,17 @@ async def ppt_bridge_ws(ws: WebSocket):
 @router.get('/api/html_ppt/status')
 async def html_ppt_status():
     return _managers['html_ppt'].get_status()
+
+
+class HtmlDeckBindingRequest(BaseModel):
+    deck_id: Optional[str] = None
+
+
+@router.post('/api/html_ppt/bind_deck')
+async def html_ppt_bind_deck(req: HtmlDeckBindingRequest):
+    bound = _managers['html_ppt'].bind_deck(req.deck_id)
+    invalidate_cache('get_ppt_status', 'presentation_status')
+    return {'status': 'success', 'bound_deck_id': bound}
 
 
 class HtmlGotoRequest(BaseModel):

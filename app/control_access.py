@@ -1,5 +1,6 @@
 """ASGI access boundary shared by main and manual servers, including WebSockets."""
 import secrets
+from typing import Optional
 from http.cookies import SimpleCookie
 from starlette.responses import JSONResponse, HTMLResponse, RedirectResponse
 from starlette.requests import Request
@@ -23,6 +24,16 @@ class AccessPolicy:
         self.cookie_name = cookie_name
         self.token = None
         self.session = None
+        self.bridge_token = None
+        self.allow_bridge_first_message_auth = True
+
+    def set_bridge_token(self, token: Optional[str]):
+        if token is not None and (not isinstance(token, str) or len(token) < 32):
+            raise ValueError('Bridge token must contain at least 32 characters')
+        self.bridge_token = token
+
+    def verify_bridge_token(self, token: Optional[str]) -> bool:
+        return isinstance(token, str) and self._equal(token, self.bridge_token or self.token)
 
     def initialize(self, token):
         if not token or len(token) < 32:
@@ -58,6 +69,13 @@ class ControlAccessMiddleware:
         origin_ok = origin is None or origin in self.policy.allowed_origins
         path = scope.get('path', '/')
         is_ws = scope['type'] == 'websocket'
+        if is_ws and path == '/ws/ppt_bridge':
+            preauth = origin_ok and self.policy.authorized(headers)
+            if preauth or self.policy.allow_bridge_first_message_auth:
+                scope['hongwai_bridge_preauthenticated'] = preauth
+                scope['hongwai_access_policy'] = self.policy
+                return await self.app(scope, receive, send)
+            return await send({'type': 'websocket.close', 'code': 1008})
         if not origin_ok:
             if is_ws:
                 return await send({'type':'websocket.close','code':1008})

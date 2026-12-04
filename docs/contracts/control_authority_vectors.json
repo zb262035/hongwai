@@ -1,0 +1,4001 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "id": "disarm_rearm_advances_generations_and_invalidates_queued_auto",
+      "description": "Both arm and disarm increment every generation, including repeated calls; queued AUTO never revives.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "disarm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 3,
+              "presentation": 3,
+              "ir": 3
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "stale_generation_before_execute",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "get_receipt",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "stale_generation_before_execute",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1",
+            "receipt_generation": 2
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 5,
+              "layout": 5,
+              "presentation": 5,
+              "ir": 5
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "disarm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 6,
+              "layout": 6,
+              "presentation": 6,
+              "ir": 6
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "disarm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 7,
+              "layout": 7,
+              "presentation": 7,
+              "ir": 7
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "supervisor_rotate_session_disarms_and_rejects_old_recognition",
+      "description": "Rotation disarms, invalidates fences and old session proposals, while preserving validation precedence.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-2"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 3,
+              "presentation": 3,
+              "ir": 3
+            },
+            "armed": false,
+            "recognition_session_id": "rs-2"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "disarmed",
+            "generation": {
+              "program": 3,
+              "layout": 3,
+              "presentation": 3,
+              "ir": 3
+            },
+            "armed": false,
+            "recognition_session_id": "rs-2",
+            "action_id": "a-2"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-2"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-3",
+            "request_id": "r-a-3",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "stale_recognition_session",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-2",
+            "action_id": "a-3"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "stale_recognition_session_before_execute",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-2"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-4",
+            "request_id": "r-a-4",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-4",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-2",
+            "fence_id": "f-1",
+            "expected_generation": 4
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "unknown_fence",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-2",
+            "action_id": "a-4"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-2",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-2",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-2",
+              "fence_id": "f-2",
+              "target_generations": {
+                "program": 4,
+                "layout": 4,
+                "presentation": 4,
+                "ir": 4
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-5",
+            "request_id": "r-a-5",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-5",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-2",
+            "fence_id": "f-2",
+            "expected_generation": 4
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-2",
+            "action_id": "a-5"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fence_expiry_bounds_delayed_delivery_even_with_zero_capture_age",
+      "description": "Fence equality is valid; one millisecond later server time rejects even fresh-looking capture age.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 100
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 100
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 100,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 101,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 0,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "fence_expired",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2"
+          }
+        }
+      ]
+    },
+    {
+      "id": "capture_age_exceeds_ttl_rejected",
+      "description": "Capture age and positive TTL boundaries; submit does not add fence age, execution does add queue time.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 1001,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "expired",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 1000,
+            "capture_age_ms": -1,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "expired",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-3",
+            "request_id": "r-a-3",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-3",
+            "ttl_ms": 0,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "expired",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-3"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 100,
+          "args": {
+            "action_id": "a-4",
+            "request_id": "r-a-4",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-4",
+            "ttl_ms": 1000,
+            "capture_age_ms": 1000,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-4"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 100,
+          "args": {
+            "action_id": "a-4"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 100,
+          "args": {
+            "action_id": "a-5",
+            "request_id": "r-a-5",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-5",
+            "ttl_ms": 1000,
+            "capture_age_ms": 1000,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-5"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 101,
+          "args": {
+            "action_id": "a-5"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "expired_before_execute",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "strict_missing_fence_fields_rejected",
+      "description": "Each strict field is mandatory; boot/session/fence/generation failures have deterministic precedence.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "missing_fence_fields",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "missing_fence_fields",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-3",
+            "request_id": "r-a-3",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-3",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "missing_fence_fields",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-3"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-4",
+            "request_id": "r-a-4",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-4",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "missing_fence_fields",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-4"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-5",
+            "request_id": "r-a-5",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-5",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-old",
+            "recognition_session_id": "rs-old",
+            "fence_id": "f-missing",
+            "expected_generation": 99
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "stale_boot_epoch",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-5"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-6",
+            "request_id": "r-a-6",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-6",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-missing",
+            "expected_generation": 99
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "unknown_fence",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-6"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-7",
+            "request_id": "r-a-7",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-7",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 1
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "stale_generation",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-7"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-8",
+            "request_id": "r-a-8",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-8",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 3
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "invalid_generation",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-8"
+          }
+        }
+      ]
+    },
+    {
+      "id": "manual_bypasses_disarm_lock_suppression_and_bumps_generation",
+      "description": "MANUAL bypasses AUTO gates at admission and execution, increments only its target once.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "manual_lock",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 2,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "manual_override",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation",
+            "suppress_ms": 100
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 3,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 3
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "disarmed",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 3,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "m-1",
+            "request_id": "rm-1",
+            "target": "presentation",
+            "source": "manual",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 9
+            }
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 4,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1",
+            "action_id": "m-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "m-1"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 4,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 5,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 5
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "target_locked",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 5,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2"
+          }
+        },
+        {
+          "op": "resume_auto",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 5,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "manual_override",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation",
+            "suppress_ms": 100
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 6,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-3",
+            "request_id": "r-a-3",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-3",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 6
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "manual_suppressed",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 6,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-3"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 100,
+          "args": {
+            "fence_id": "f-2",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 6,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-2",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 6,
+                "ir": 2
+              },
+              "issued_at_ms": 100,
+              "expires_at_ms": 20100
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 100,
+          "args": {
+            "action_id": "a-4",
+            "request_id": "r-a-4",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-4",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-2",
+            "expected_generation": 6
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 6,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-4"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ir_irreversible_commit_survives_disarm_and_owner_reports_result",
+      "description": "Committed IR is not cancelled by disarm or rotation; original owner may finish only that action.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "ir",
+            "source": "auto",
+            "action_kind": "send",
+            "desired_state": {
+              "code_id": "lamp-on"
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "disarm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 3,
+              "presentation": 3,
+              "ir": 3
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-2"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": false,
+            "recognition_session_id": "rs-2"
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-1",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": {
+              "sent": true
+            }
+          },
+          "expect": {
+            "status": "completed",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": false,
+            "recognition_session_id": "rs-2"
+          }
+        },
+        {
+          "op": "get_receipt",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "completed",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": false,
+            "recognition_session_id": "rs-2",
+            "action_id": "a-1",
+            "receipt_generation": 2,
+            "observed_state": {
+              "sent": true
+            }
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-1",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": null
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "invalid_action_state",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": false,
+            "recognition_session_id": "rs-2"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ir_wrong_reporter_or_timeout_transitions_to_unknown",
+      "description": "Wrong reporter cannot change execution; timeout is strictly past deadline and cannot be overwritten.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "ir",
+            "source": "auto",
+            "action_kind": "send",
+            "desired_state": {
+              "code_id": "lamp-on"
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-other",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": null
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "forbidden_reporter",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-1",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": null
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "invalid_action_state",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-other",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": null
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "forbidden_reporter",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "expire_inflight",
+          "now_ms": 2000,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "receipts": {
+              "a-1": {
+                "status": "executing",
+                "reason": ""
+              }
+            }
+          }
+        },
+        {
+          "op": "expire_inflight",
+          "now_ms": 2001,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "receipts": {
+              "a-1": {
+                "status": "unknown",
+                "reason": "execution_timeout"
+              }
+            }
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 2001,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-1",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": null
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "invalid_action_state",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "get_receipt",
+          "now_ms": 2001,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "unknown",
+            "reason": "execution_timeout",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1",
+            "observed_state": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "request_id_idempotent_replay_and_conflict",
+      "description": "Replay returns evolving original receipt; mismatch never replaces receipt or bumps manual generation.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "unused-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "unused-2",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 3
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "request_id_conflict",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-1",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": null
+          },
+          "expect": {
+            "status": "completed",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "unused-3",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "completed",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "m-1",
+            "request_id": "rm-1",
+            "target": "ir",
+            "source": "manual",
+            "action_kind": "send",
+            "desired_state": {
+              "code_id": "lamp-on"
+            }
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 3
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "m-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "unused-4",
+            "request_id": "rm-1",
+            "target": "ir",
+            "source": "manual",
+            "action_kind": "send",
+            "desired_state": {
+              "code_id": "lamp-on"
+            }
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 3
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "m-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "unused-5",
+            "request_id": "rm-1",
+            "target": "ir",
+            "source": "manual",
+            "action_kind": "send",
+            "desired_state": {
+              "code_id": "lamp-off"
+            }
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "request_id_conflict",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 3
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "m-1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "utterance_dedup_canonical_keys_and_failure_keeps_dedup",
+      "description": "Object order canonicalizes; target/kind/state distinguish actions; failure keeps key until exact dedup deadline.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2,
+              "step": 0
+            },
+            "utterance_id": "u-shared",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "reporter_session_id": "rs-1",
+            "outcome": "failed",
+            "reason": "device_failed",
+            "observed_state": null
+          },
+          "expect": {
+            "status": "failed",
+            "reason": "device_failed",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "step": 0,
+              "page": 2
+            },
+            "utterance_id": "u-shared",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "duplicate_utterance_action",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-3",
+            "request_id": "r-a-3",
+            "target": "program",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2,
+              "step": 0
+            },
+            "utterance_id": "u-shared",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-3"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-4",
+            "request_id": "r-a-4",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "preview",
+            "desired_state": {
+              "page": 2,
+              "step": 0
+            },
+            "utterance_id": "u-shared",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-4"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-5",
+            "request_id": "r-a-5",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 3,
+              "step": 0
+            },
+            "utterance_id": "u-shared",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-5"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 9999,
+          "args": {
+            "action_id": "a-6",
+            "request_id": "r-a-6",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "step": 0,
+              "page": 2
+            },
+            "utterance_id": "u-shared",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "duplicate_utterance_action",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-6"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 10000,
+          "args": {
+            "action_id": "a-7",
+            "request_id": "r-a-7",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "step": 0,
+              "page": 2
+            },
+            "utterance_id": "u-shared",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-7"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mark_executing_rechecks_disarm_lock_generation_and_fence_expiry",
+      "description": "Execution gate checks disarm, lock, suppression, generation, fence expiry, TTL; cannot execute twice.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "disarm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 3,
+              "presentation": 3,
+              "ir": 3
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "disarmed_before_execute",
+            "generation": {
+              "program": 3,
+              "layout": 3,
+              "presentation": 3,
+              "ir": 3
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-2",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-2",
+              "target_generations": {
+                "program": 4,
+                "layout": 4,
+                "presentation": 4,
+                "ir": 4
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-2",
+            "expected_generation": 4
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 4,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2"
+          }
+        },
+        {
+          "op": "manual_lock",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 5,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "target_locked_before_execute",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 5,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "resume_auto",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 5,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-3",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 5,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-3",
+              "target_generations": {
+                "program": 4,
+                "layout": 4,
+                "presentation": 5,
+                "ir": 4
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-3",
+            "request_id": "r-a-3",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-3",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-3",
+            "expected_generation": 5
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 5,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-3"
+          }
+        },
+        {
+          "op": "manual_override",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation",
+            "suppress_ms": 100
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 6,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-3"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "manual_suppressed_before_execute",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 6,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "resume_auto",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 6,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-4",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 6,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-4",
+              "target_generations": {
+                "program": 4,
+                "layout": 4,
+                "presentation": 6,
+                "ir": 4
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-4",
+            "request_id": "r-a-4",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-4",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-4",
+            "expected_generation": 6
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 6,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-4"
+          }
+        },
+        {
+          "op": "manual_override",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation",
+            "suppress_ms": 0
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-4"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "stale_generation_before_execute",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-5",
+            "ttl_ms": 10
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-5",
+              "target_generations": {
+                "program": 4,
+                "layout": 4,
+                "presentation": 7,
+                "ir": 4
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 10
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-5",
+            "request_id": "r-a-5",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-5",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-5",
+            "expected_generation": 7
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-5"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 11,
+          "args": {
+            "action_id": "a-5"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "fence_expired_before_execute",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 11,
+          "args": {
+            "fence_id": "f-6",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-6",
+              "target_generations": {
+                "program": 4,
+                "layout": 4,
+                "presentation": 7,
+                "ir": 4
+              },
+              "issued_at_ms": 11,
+              "expires_at_ms": 20011
+            }
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 11,
+          "args": {
+            "action_id": "a-6",
+            "request_id": "r-a-6",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-6",
+            "ttl_ms": 10,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-6",
+            "expected_generation": 7
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-6"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 21,
+          "args": {
+            "action_id": "a-6"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 21,
+          "args": {
+            "action_id": "a-6"
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "invalid_action_state",
+            "generation": {
+              "program": 4,
+              "layout": 4,
+              "presentation": 7,
+              "ir": 4
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "per_target_lock_isolation_and_observed_state_separation",
+      "description": "Lock and manual generation changes are per target; intent never fabricates observations.",
+      "init": {
+        "boot_epoch": "ep-1",
+        "armed": false,
+        "strict_fencing": true,
+        "dedup_ttl_ms": 10000,
+        "exec_timeout_ms": 2000
+      },
+      "steps": [
+        {
+          "op": "rotate_recognition_session",
+          "now_ms": 0,
+          "args": {
+            "recognition_session_id": "rs-1"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 1,
+              "layout": 1,
+              "presentation": 1,
+              "ir": 1
+            },
+            "armed": false,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "arm",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "issue_fence",
+          "now_ms": 0,
+          "args": {
+            "fence_id": "f-1",
+            "ttl_ms": 20000
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "fence": {
+              "boot_epoch": "ep-1",
+              "recognition_session_id": "rs-1",
+              "fence_id": "f-1",
+              "target_generations": {
+                "program": 2,
+                "layout": 2,
+                "presentation": 2,
+                "ir": 2
+              },
+              "issued_at_ms": 0,
+              "expires_at_ms": 20000
+            }
+          }
+        },
+        {
+          "op": "update_observed_state",
+          "now_ms": 0,
+          "args": {
+            "target": "presentation",
+            "observed_state": {
+              "page": 1
+            }
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 2,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "observed_state": {
+              "page": 1
+            }
+          }
+        },
+        {
+          "op": "manual_lock",
+          "now_ms": 0,
+          "args": {
+            "target": "program"
+          },
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-1",
+            "request_id": "r-a-1",
+            "target": "program",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 2
+            },
+            "utterance_id": "u-a-1",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "rejected",
+            "reason": "target_locked",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-1"
+          }
+        },
+        {
+          "op": "submit",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "request_id": "r-a-2",
+            "target": "presentation",
+            "source": "auto",
+            "action_kind": "goto",
+            "desired_state": {
+              "page": 8
+            },
+            "utterance_id": "u-a-2",
+            "ttl_ms": 1000,
+            "capture_age_ms": 0,
+            "boot_epoch": "ep-1",
+            "recognition_session_id": "rs-1",
+            "fence_id": "f-1",
+            "expected_generation": 2
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2"
+          }
+        },
+        {
+          "op": "get_receipt",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2"
+          },
+          "expect": {
+            "status": "accepted",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "action_id": "a-2",
+            "observed_state": null
+          }
+        },
+        {
+          "op": "snapshot",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "observed_state": {
+              "program": null,
+              "layout": null,
+              "presentation": {
+                "page": 1
+              },
+              "ir": null
+            },
+            "locked": {
+              "program": true,
+              "layout": false,
+              "presentation": false,
+              "ir": false
+            }
+          }
+        },
+        {
+          "op": "mark_executing",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2"
+          },
+          "expect": {
+            "status": "executing",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "report_result",
+          "now_ms": 0,
+          "args": {
+            "action_id": "a-2",
+            "reporter_session_id": "rs-1",
+            "outcome": "completed",
+            "reason": "",
+            "observed_state": {
+              "page": 8
+            }
+          },
+          "expect": {
+            "status": "completed",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1"
+          }
+        },
+        {
+          "op": "snapshot",
+          "now_ms": 0,
+          "args": {},
+          "expect": {
+            "status": "ok",
+            "reason": "",
+            "generation": {
+              "program": 3,
+              "layout": 2,
+              "presentation": 2,
+              "ir": 2
+            },
+            "armed": true,
+            "recognition_session_id": "rs-1",
+            "observed_state": {
+              "program": null,
+              "layout": null,
+              "presentation": {
+                "page": 8
+              },
+              "ir": null
+            },
+            "locked": {
+              "program": true,
+              "layout": false,
+              "presentation": false,
+              "ir": false
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

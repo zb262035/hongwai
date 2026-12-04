@@ -651,6 +651,12 @@ class ListenManager:
             self.add_emit_log(identified_user, matched_prompt, False, error="Port not connected")
             return {"type": "IR", "success": False, "error": "Port not connected"}
         # 防抖: 回声/断句重叠/KWS 与常规路径并行会让同一指令短时间内双发
+        from app.control import ActionProposal, ActionSource, ActionStatus, ControlTarget
+        from uuid import uuid4
+
+        authority = (getattr(getattr(self, '_presentation_router', None), 'authority', None)
+                     or getattr(self, '_control_authority', None))
+        receipt = None
         key = (identified_user, matched_prompt)
         now = time.time()
         with self._process_lock:
@@ -658,13 +664,63 @@ class ListenManager:
             if now - last < IR_DEBOUNCE_S:
                 suppress = True
             else:
+                if authority is not None:
+                    try:
+                        if authority.strict_fencing:
+                            fence = authority.issue_fence(3000)
+                            fencing = dict(boot_epoch=fence.boot_epoch,
+                                           recognition_session_id=fence.recognition_session_id,
+                                           fence_id=fence.fence_id,
+                                           expected_generation=fence.target_generations['ir'],
+                                           capture_age_ms=0)
+                        else:
+                            epoch, generation, issued = authority.capture_auto_fence(ControlTarget.IR)
+                            fencing = dict(boot_epoch=epoch, expected_generation=generation,
+                                           issued_monotonic=issued)
+                        request_id = uuid4().hex
+                        receipt = authority.submit(ActionProposal(
+                            target=ControlTarget.IR, action_kind='send_ir',
+                            desired_state={'ir_code': ir_code, 'prompt': matched_prompt},
+                            source=ActionSource.AUTO, request_id=request_id,
+                            utterance_id=request_id, ttl_ms=3000, **fencing))
+                        if receipt.status == ActionStatus.ACCEPTED:
+                            receipt = authority.mark_executing(receipt.action_id)
+                        if receipt.status != ActionStatus.EXECUTING:
+                            self.add_emit_log(identified_user, matched_prompt, False,
+                                              error=receipt.reason)
+                            return {'type': 'IR', 'success': False, 'error': receipt.reason,
+                                    'action_id': receipt.action_id}
+                    except Exception:
+                        self.add_emit_log(identified_user, matched_prompt, False,
+                                          error='ir_authorization_failed')
+                        return {'type': 'IR', 'success': False, 'error': 'ir_authorization_failed'}
+                # A rejected authorization must not consume the debounce window.
                 self._ir_last_fire[key] = now
                 suppress = False
         if suppress:
             self.log(f"[防抖] 抑制重复发射: {identified_user}「{matched_prompt}」"
                      f"({now - last:.1f}s 内重复)")
             return {"type": "IR", "success": None, "debounced": True}
-        success, msg = self._serial_manager.send_hex(ir_code)
+        try:
+            success, msg = self._serial_manager.send_hex(ir_code)
+        except Exception:
+            if authority is None:
+                raise
+            authority.mark_unknown(receipt.action_id, reason='serial_exception')
+            self.add_emit_log(identified_user, matched_prompt, False, error='serial_exception')
+            return {'type': 'IR', 'success': False, 'error': 'serial_exception',
+                    'action_id': receipt.action_id}
+        if authority is not None:
+            uncertain = any(word in str(msg).lower() for word in
+                            ('partial', 'incomplete', 'timeout', 'timed out', 'unknown',
+                             '部分', '超时', '未知'))
+            if uncertain:
+                authority.mark_unknown(receipt.action_id, reason=msg)
+                success = False
+            elif success:
+                authority.mark_completed(receipt.action_id)
+            else:
+                authority.mark_failed(receipt.action_id, reason=msg)
         ir_bytes = len(ir_code.replace(" ", "")) // 2
         self.add_emit_log(identified_user, matched_prompt, success, ir_bytes=ir_bytes)
         if success:

@@ -52,7 +52,11 @@ class ControlAuthorityTests(unittest.TestCase):
         self.assertEqual(receipt.generation, 3)
         self.assertEqual(authority.mark_executing(receipt.action_id).status, ActionStatus.EXECUTING)
         self.assertTrue(authority.arm("ready")["armed"])
+        self.assertEqual({s['generation'] for s in authority.snapshot()['targets'].values()},
+                         {1, 4})  # presentation/layout/IR=1, program=4
         self.assertFalse(authority.disarm("stop")["armed"])
+        self.assertEqual(authority.target_state(ControlTarget.PROGRAM).generation, 5)
+        self.assertEqual(authority.target_state(ControlTarget.IR).generation, 2)
 
     def test_identifiers_defaults_and_frozen_proposals(self):
         other = ControlAuthority(clock=self.clock)

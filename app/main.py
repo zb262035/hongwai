@@ -137,6 +137,7 @@ listen_manager.set_managers(user_manager, voiceprint_manager,
                              presentation_manager, html_ppt_manager)
 
 listen_manager._presentation_router = presentation_router
+listen_manager._control_authority = control_authority
 
 # Note: set_managers will be called in lifespan to ensure correct instance
 

@@ -2,7 +2,7 @@
 
 from .authority import (
     ActionProposal, ActionReceipt, ActionSource, ActionStatus,
-    ControlAuthority, ControlTarget, TargetState,
+    ControlAuthority, ControlTarget, FenceRecord, TargetState,
 )
 from .speaker_tracker import (
     EvidenceSource, IdentityEvidence, SpeakerDecision, SpeakerStatus, SpeakerTracker,
@@ -10,6 +10,6 @@ from .speaker_tracker import (
 
 __all__ = [
     "ActionProposal", "ActionReceipt", "ActionSource", "ActionStatus",
-    "ControlAuthority", "ControlTarget", "TargetState",
+    "ControlAuthority", "ControlTarget", "FenceRecord", "TargetState",
     "EvidenceSource", "IdentityEvidence", "SpeakerDecision", "SpeakerStatus", "SpeakerTracker",
 ]

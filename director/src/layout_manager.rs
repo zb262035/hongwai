@@ -308,16 +308,45 @@ pub(crate) fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
 // bounded nesting, UTF-16 surrogate pairs, and exact integer parsing.
 pub(crate) mod json {
     use super::BTreeMap;
-    #[derive(Debug)]
+    #[derive(Debug, Clone, PartialEq)]
     pub enum Value {
         Object(BTreeMap<String, Value>),
         Array(Vec<Value>),
         String(String),
         Number(String),
-        Bool,
+        Bool(bool),
         Null,
     }
     impl Value {
+        /// Deterministic JSON: object keys sorted recursively, arrays unchanged.
+        pub fn to_canonical_json(&self) -> String {
+            match self {
+                Self::Object(v) => format!(
+                    "{{{}}}",
+                    v.iter()
+                        .map(|(k, v)| format!("{}:{}", quote(k), v.to_canonical_json()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                Self::Array(v) => format!(
+                    "[{}]",
+                    v.iter()
+                        .map(Self::to_canonical_json)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                Self::String(v) => quote(v),
+                Self::Number(v) => {
+                    if v == "-0" {
+                        "0".into()
+                    } else {
+                        v.clone()
+                    }
+                }
+                Self::Bool(v) => v.to_string(),
+                Self::Null => "null".into(),
+            }
+        }
         pub fn object(self) -> Result<BTreeMap<String, Value>, String> {
             if let Self::Object(v) = self {
                 Ok(v)
@@ -559,11 +588,11 @@ pub(crate) mod json {
                 }
                 Some(b't') => {
                     self.literal("true")?;
-                    Ok(Value::Bool)
+                    Ok(Value::Bool(true))
                 }
                 Some(b'f') => {
                     self.literal("false")?;
-                    Ok(Value::Bool)
+                    Ok(Value::Bool(false))
                 }
                 Some(b'n') => {
                     self.literal("null")?;

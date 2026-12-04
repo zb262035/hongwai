@@ -310,11 +310,18 @@ class ListenManager:
 
     def _ppt_goto(self, page, click=0, *, source="auto", utterance_id=None,
                   evidence_id=None, boot_epoch=None, expected_generation=None,
-                  issued_monotonic=None):
+                  issued_monotonic=None, recognition_session_id=None, fence_id=None,
+                  capture_age_ms=0, ttl_ms=3000):
         """Manual and voice control share the same explicitly selected backend."""
         router = getattr(self, '_presentation_router', None)
         if router is None:
             return False, "演示路由未就绪"
+        if getattr(router, 'is_remote', False):
+            return router.execute('goto', page, click, source=source, utterance_id=utterance_id,
+                                  evidence_id=evidence_id, boot_epoch=boot_epoch,
+                                  recognition_session_id=recognition_session_id, fence_id=fence_id,
+                                  expected_generation=expected_generation,
+                                  capture_age_ms=capture_age_ms, ttl_ms=ttl_ms)
         if getattr(router, 'authority', None) is None:
             return router.execute('goto', page, click)
         return router.execute('goto', page, click, source=source, utterance_id=utterance_id,
@@ -638,33 +645,49 @@ class ListenManager:
             text, embedding, utterance_s=waveform.shape[-1] / TARGET_SAMPLE_RATE)
 
     def _fire_ir_for_prompt(self, identified_user, matched_prompt):
-        """IR 发射链: 查绑定 → 防抖 → 串口发送。常规匹配路径与 KWS 命中路径共用。
-        返回 action dict; 该用户未绑定该提示词时返回 None (与原内联行为一致)。"""
+        """Shared automatic IR path: debounce, authorize, commit, send once, report."""
         if not self._ir_manager:
             return None
-        ir_codes = self._ir_manager.get_codes(identified_user)
-        ir_code = ir_codes.get(matched_prompt)
+        ir_code = self._ir_manager.get_codes(identified_user).get(matched_prompt)
         if not ir_code or not self._serial_manager:
             return None
-        port_status = self._serial_manager.get_status()
-        if not port_status['is_bound']:
+        if not self._serial_manager.get_status()['is_bound']:
             self.add_emit_log(identified_user, matched_prompt, False, error="Port not connected")
             return {"type": "IR", "success": False, "error": "Port not connected"}
-        # 防抖: 回声/断句重叠/KWS 与常规路径并行会让同一指令短时间内双发
         from app.control import ActionProposal, ActionSource, ActionStatus, ControlTarget
         from uuid import uuid4
 
+        remote_ir = getattr(self, '_remote_ir_authorizer', None)
         authority = (getattr(getattr(self, '_presentation_router', None), 'authority', None)
-                     or getattr(self, '_control_authority', None))
+                     or getattr(self, '_control_authority', None)) if remote_ir is None else None
         receipt = None
+        grant = {}
+        send_deadline = None
+        gate_error = None
         key = (identified_user, matched_prompt)
         now = time.time()
         with self._process_lock:
             last = self._ir_last_fire.get(key, 0.0)
-            if now - last < IR_DEBOUNCE_S:
-                suppress = True
-            else:
-                if authority is not None:
+            suppress = now - last < IR_DEBOUNCE_S
+            if not suppress:
+                if remote_ir is not None:
+                    try:
+                        started = time.monotonic()
+                        ok_grant, grant = remote_ir.request_grant(ir_code, matched_prompt)
+                        if not ok_grant or grant.get('status') != 'executing' or not grant.get('action_id'):
+                            gate_error = grant.get('reason') or 'ir_authorization_failed'
+                        else:
+                            window = grant.get('max_send_ms', 3000)
+                            if type(window) is not int or window < 0:
+                                gate_error = 'send_window_expired'
+                            else:
+                                send_deadline = min(started + window / 1000,
+                                                    grant.get('_send_deadline_monotonic', started + 3.0))
+                                if time.monotonic() >= send_deadline:
+                                    gate_error = 'send_window_expired'
+                    except Exception:
+                        gate_error = 'ir_authorization_failed'
+                elif authority is not None:
                     try:
                         if authority.strict_fencing:
                             fence = authority.issue_fence(3000)
@@ -686,41 +709,55 @@ class ListenManager:
                         if receipt.status == ActionStatus.ACCEPTED:
                             receipt = authority.mark_executing(receipt.action_id)
                         if receipt.status != ActionStatus.EXECUTING:
-                            self.add_emit_log(identified_user, matched_prompt, False,
-                                              error=receipt.reason)
-                            return {'type': 'IR', 'success': False, 'error': receipt.reason,
-                                    'action_id': receipt.action_id}
+                            gate_error = receipt.reason
                     except Exception:
-                        self.add_emit_log(identified_user, matched_prompt, False,
-                                          error='ir_authorization_failed')
-                        return {'type': 'IR', 'success': False, 'error': 'ir_authorization_failed'}
-                # A rejected authorization must not consume the debounce window.
-                self._ir_last_fire[key] = now
-                suppress = False
+                        gate_error = 'ir_authorization_failed'
+                if gate_error is None:
+                    self._ir_last_fire[key] = now
+        # Logging acquires _process_lock too: never call it while holding that lock.
+        if gate_error is not None:
+            if remote_ir is not None and gate_error == 'send_window_expired' and grant.get('action_id'):
+                remote_ir.report_result(grant['action_id'], 'failed', 'send_window_expired')
+            self.add_emit_log(identified_user, matched_prompt, False, error=gate_error)
+            result = {'type': 'IR', 'success': False, 'error': gate_error}
+            if receipt is not None:
+                result['action_id'] = receipt.action_id
+            return result
         if suppress:
-            self.log(f"[防抖] 抑制重复发射: {identified_user}「{matched_prompt}」"
-                     f"({now - last:.1f}s 内重复)")
+            self.log(f"[??] ??????: {identified_user}?{matched_prompt}?"
+                     f"({now - last:.1f}s ???)")
             return {"type": "IR", "success": None, "debounced": True}
+        # Recheck immediately before the physical call; no network refresh/retry.
+        if remote_ir is not None and time.monotonic() >= send_deadline:
+            remote_ir.report_result(grant['action_id'], 'failed', 'send_window_expired')
+            self.add_emit_log(identified_user, matched_prompt, False, error='send_window_expired')
+            return {'type': 'IR', 'success': False, 'error': 'send_window_expired'}
         try:
             success, msg = self._serial_manager.send_hex(ir_code)
         except Exception:
-            if authority is None:
+            if remote_ir is not None:
+                remote_ir.report_result(grant['action_id'], 'unknown', 'serial_exception')
+            elif authority is not None:
+                authority.mark_unknown(receipt.action_id, reason='serial_exception')
+            else:
                 raise
-            authority.mark_unknown(receipt.action_id, reason='serial_exception')
             self.add_emit_log(identified_user, matched_prompt, False, error='serial_exception')
-            return {'type': 'IR', 'success': False, 'error': 'serial_exception',
-                    'action_id': receipt.action_id}
-        if authority is not None:
+            return {'type': 'IR', 'success': False, 'error': 'serial_exception'}
+        if remote_ir is not None or authority is not None:
             uncertain = any(word in str(msg).lower() for word in
                             ('partial', 'incomplete', 'timeout', 'timed out', 'unknown',
-                             '部分', '超时', '未知'))
-            if uncertain:
+                             '??', '??', '??'))
+            outcome = 'unknown' if uncertain else ('completed' if success else 'failed')
+            if remote_ir is not None:
+                remote_ir.report_result(grant['action_id'], outcome, '' if outcome == 'completed' else msg)
+            elif outcome == 'unknown':
                 authority.mark_unknown(receipt.action_id, reason=msg)
-                success = False
-            elif success:
+            elif outcome == 'completed':
                 authority.mark_completed(receipt.action_id)
             else:
                 authority.mark_failed(receipt.action_id, reason=msg)
+            if uncertain:
+                success = False
         ir_bytes = len(ir_code.replace(" ", "")) // 2
         self.add_emit_log(identified_user, matched_prompt, success, ir_bytes=ir_bytes)
         if success:
@@ -906,7 +943,8 @@ class ListenManager:
 
         # 演示模式: 台词锚点驱动帧级跳转 (页+动画步), 激活时接管 PPT,
         # 正常页码绑定不再参与 (IR 绑定不受影响, "请看大屏幕"照常工作)
-        if (self._ppt_manager and self._presentation_manager
+        if ((self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False))
+                and self._presentation_manager
                 and self._presentation_manager.active):
             matched_seg = None
             try:
@@ -1618,7 +1656,8 @@ class ListenManager:
             return
         try:
             fields = ('boot_epoch', 'expected_generation', 'issued_monotonic',
-                      'utterance_id', 'evidence_id')
+                      'utterance_id', 'evidence_id', 'recognition_session_id', 'fence_id',
+                      'capture_age_ms', 'ttl_ms')
             kwargs = {key: meta[key] for key in fields if key in meta} if isinstance(meta, dict) else {}
             ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0), source="auto", **kwargs)
             if ok:

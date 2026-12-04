@@ -14,7 +14,7 @@ import json
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from typing import List, Optional
-from app.control import ControlTarget
+from app.control import ControlTarget, RuntimeMode
 
 from app.config import (
     MAX_PROCESS_AUDIO_BASE64_CHARS,
@@ -157,7 +157,8 @@ _log_queue = _queue_mod.Queue(maxsize=LOG_QUEUE_MAXSIZE)
 
 def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
                  voiceprint_mgr, listen_mgr, ppt_mgr, presentation_mgr=None,
-                 html_ppt_mgr=None, presentation_router=None, control_authority=None):
+                 html_ppt_mgr=None, presentation_router=None, control_authority=None,
+                 runtime_mode=None):
     logger.debug(f"set_managers called: voiceprint_mgr id={id(voiceprint_mgr)}")
     _managers['serial'] = serial_mgr
     _managers['user'] = user_mgr
@@ -166,17 +167,26 @@ def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
     _managers['voiceprint'] = voiceprint_mgr
     _managers['listen'] = listen_mgr
     _managers['ppt'] = ppt_mgr
+    _managers['runtime_mode'] = runtime_mode
     if control_authority is not None:
         _managers['control_authority'] = control_authority
+    else:
+        _managers.pop('control_authority', None)
     if presentation_router is not None:
         _managers['presentation_router'] = presentation_router
     if presentation_mgr is not None:
         _managers['presentation'] = presentation_mgr
     if html_ppt_mgr is not None:
         _managers['html_ppt'] = html_ppt_mgr
+    else:
+        _managers.pop('html_ppt', None)
 
 
 # --- GET endpoints ---
+
+def _require_standalone():
+    if _managers.get('runtime_mode') == RuntimeMode.STACK:
+        raise HTTPException(503, "Stack mode active: use Director for manual/control/presentation operations")
 
 def _control_authority():
     authority = _managers.get('control_authority')
@@ -196,11 +206,13 @@ class ControlTargetRequest(ControlReasonRequest):
 
 @router.get('/api/control/status')
 async def control_status():
+    _require_standalone()
     return _control_authority().snapshot()
 
 
 @router.post('/api/control/arm')
 async def control_arm(req: Optional[ControlReasonRequest] = None):
+    _require_standalone()
     result = _control_authority().arm(req.reason if req else '')
     invalidate_cache('get_ppt_status', 'presentation_status')
     return result
@@ -208,6 +220,7 @@ async def control_arm(req: Optional[ControlReasonRequest] = None):
 
 @router.post('/api/control/disarm')
 async def control_disarm(req: Optional[ControlReasonRequest] = None):
+    _require_standalone()
     result = _control_authority().disarm(req.reason if req else '')
     invalidate_cache('get_ppt_status', 'presentation_status')
     return result
@@ -215,6 +228,7 @@ async def control_disarm(req: Optional[ControlReasonRequest] = None):
 
 @router.post('/api/control/lock')
 async def control_lock(req: ControlTargetRequest):
+    _require_standalone()
     result = _control_authority().manual_lock(req.target, actor=req.actor, reason=req.reason)
     invalidate_cache('get_ppt_status', 'presentation_status')
     return result.to_dict()
@@ -222,6 +236,7 @@ async def control_lock(req: ControlTargetRequest):
 
 @router.post('/api/control/resume')
 async def control_resume(req: ControlTargetRequest):
+    _require_standalone()
     result = _control_authority().resume_auto(req.target, actor=req.actor, reason=req.reason)
     invalidate_cache('get_ppt_status', 'presentation_status')
     return result.to_dict()
@@ -546,7 +561,8 @@ async def delete_user(req: UserRequest):
         invalidate_cache('get_users', 'get_binding_relations')
         _managers['listen'].invalidate_prompt_cache(req.username)
         _managers['listen'].invalidate_highlight_cache()
-        _managers['ppt'].invalidate_cache(req.username)
+        if _managers.get('ppt') is not None:
+            _managers['ppt'].invalidate_cache(req.username)
         _managers['voiceprint'].invalidate_embedding_cache(req.username)
         return {"status": "success", "message": msg}
     raise HTTPException(404, msg)
@@ -579,8 +595,10 @@ async def rename_user(req: RenameUserRequest):
         _managers['listen'].invalidate_prompt_cache(req.username)
         _managers['listen'].invalidate_prompt_cache(req.new_username)
         _managers['listen'].invalidate_highlight_cache()
-        _managers['ppt'].invalidate_cache(req.username)
-        _managers['ppt'].invalidate_cache(req.new_username)
+        if _managers.get('ppt') is not None:
+            _managers['ppt'].invalidate_cache(req.username)
+        if _managers.get('ppt') is not None:
+            _managers['ppt'].invalidate_cache(req.new_username)
         _managers['voiceprint'].invalidate_embedding_cache(req.username)
         _managers['voiceprint'].invalidate_embedding_cache(req.new_username)
         # 演示模式若绑定旧名, 台词查找已失效, 直接结束避免静默失灵
@@ -618,7 +636,8 @@ async def delete_prompt(req: DeletePromptRequest):
         invalidate_cache('get_users', 'get_binding_relations')
         _managers['listen'].invalidate_prompt_cache(req.username)
         _managers['listen'].invalidate_highlight_cache()
-        _managers['ppt'].invalidate_cache(req.username)
+        if _managers.get('ppt') is not None:
+            _managers['ppt'].invalidate_cache(req.username)
         return {"status": "success", "message": msg}
     raise HTTPException(404, msg)
 
@@ -642,6 +661,7 @@ async def bind_ir_code(req: IRCodeRequest):
 
 @router.post('/api/test_ir')
 async def test_ir(req: TestIRRequest):
+    _require_standalone()
     cleaned = req.ir_code.replace(" ", "").replace("0x", "").replace("0X", "")
     if not cleaned or not all(c in '0123456789abcdefABCDEF' for c in cleaned) or len(cleaned) % 2 != 0:
         raise HTTPException(400, "Invalid hex IR code")
@@ -1317,6 +1337,7 @@ async def set_voice_follow(req: PresentationVoiceFollowRequest):
 @router.post('/api/presentation/confirm_near_miss')
 async def confirm_near_miss():
     """确认一次边际命中 (得分略低于阈值的等待段) 并执行跳转。"""
+    _require_standalone()
     if 'presentation' not in _managers or 'listen' not in _managers:
         raise HTTPException(503, "演示模式未就绪")
     seg = await asyncio.to_thread(_managers['presentation'].confirm_near_miss, commit=False)
@@ -1342,6 +1363,7 @@ async def dryrun_report():
 
 @router.post('/api/ppt/next_step')
 async def ppt_next_step():
+    _require_standalone()
     success, msg = await asyncio.to_thread(_managers['presentation_router'].execute, 'next')
     if success and 'presentation' in _managers:
         # 带上实际换到的页: 保留只前进锚与钳制基准 (而不是清空重新对齐)
@@ -1356,6 +1378,7 @@ async def ppt_next_step():
 
 @router.post('/api/ppt/prev_step')
 async def ppt_prev_step():
+    _require_standalone()
     success, msg = await asyncio.to_thread(_managers['presentation_router'].execute, 'prev')
     if success and 'presentation' in _managers:
         page = None  # wait for observed state; send completion is not page confirmation
@@ -1373,6 +1396,7 @@ class PPTJumpRequest(BaseModel):
 @router.post('/api/ppt/jump')
 async def ppt_jump(req: PPTJumpRequest):
     """导播台直接跳页 (等同手动翻页, 会重锚演示进度)。"""
+    _require_standalone()
     success, msg = await asyncio.to_thread(_managers['presentation_router'].execute, 'goto', req.page)
     if success and 'presentation' in _managers:
         await asyncio.to_thread(_managers['presentation'].on_manual_jump, None)
@@ -1384,6 +1408,7 @@ async def ppt_jump(req: PPTJumpRequest):
 
 @router.post('/api/test_ppt_jump')
 async def test_ppt_jump(req: PPTBindingRequest):
+    _require_standalone()
     success, msg = await asyncio.to_thread(
         _managers['presentation_router'].execute, 'goto', req.page_number, req.click)
     if success:
@@ -1467,6 +1492,9 @@ BRIDGE_AUTH_TIMEOUT_S = 3.0
 @router.websocket('/ws/ppt_bridge')
 async def ppt_bridge_ws(ws: WebSocket):
     """HTML 演示页的桥接通道: 下发 goto/next/prev, 接收状态回报。"""
+    if _managers.get('runtime_mode') == RuntimeMode.STACK:
+        await ws.close(code=4503)
+        return
     mgr = _managers.get('html_ppt')
     if mgr is None:
         await ws.close(code=1011)
@@ -1512,6 +1540,7 @@ async def ppt_bridge_ws(ws: WebSocket):
 
 @router.get('/api/html_ppt/status')
 async def html_ppt_status():
+    _require_standalone()
     return _managers['html_ppt'].get_status()
 
 
@@ -1521,6 +1550,7 @@ class HtmlDeckBindingRequest(BaseModel):
 
 @router.post('/api/html_ppt/bind_deck')
 async def html_ppt_bind_deck(req: HtmlDeckBindingRequest):
+    _require_standalone()
     bound = _managers['html_ppt'].bind_deck(req.deck_id)
     invalidate_cache('get_ppt_status', 'presentation_status')
     return {'status': 'success', 'bound_deck_id': bound}
@@ -1533,6 +1563,7 @@ class HtmlGotoRequest(BaseModel):
 
 @router.post('/api/html_ppt/goto')
 async def html_ppt_goto(req: HtmlGotoRequest):
+    _require_standalone()
     success, msg = await asyncio.to_thread(
         _managers['presentation_router'].execute, 'goto', req.page, req.click, 'html')
     if success:
@@ -1549,6 +1580,7 @@ class HtmlStepRequest(BaseModel):
 
 @router.post('/api/html_ppt/step')
 async def html_ppt_step(req: HtmlStepRequest):
+    _require_standalone()
     action = 'next' if req.direction > 0 else 'prev'
     success, msg = await asyncio.to_thread(
         _managers['presentation_router'].execute, action, required_backend='html')
@@ -1639,12 +1671,14 @@ class PresentationTargetRequest(BaseModel):
 
 @router.get('/api/presentation/target')
 async def presentation_target():
+    _require_standalone()
     return await asyncio.to_thread(_managers['presentation_router'].get_status)
 
 
 @router.post('/api/presentation/target')
 async def select_presentation_target(req: PresentationTargetRequest):
     # Pause voice following before changing target, preventing timeline cross-over.
+    _require_standalone()
     pres = _managers.get('presentation')
     if pres is not None and pres.active:
         raise HTTPException(409, '请先停止演示跟页，再切换演示目标')

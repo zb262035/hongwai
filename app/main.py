@@ -19,6 +19,13 @@ import logging.handlers
 import os
 import sys
 import warnings
+from app.control import (
+    RuntimeMode, resolve_runtime_mode, RemoteDirectorClient,
+    RemotePresentationProxy, RemoteIRAuthorizer,
+)
+
+# Resolve once before manager construction. Environment edits cannot switch owners.
+RUNTIME_MODE = resolve_runtime_mode(os.environ.get("HONGWAI_MODE"))
 
 # Suppress torchaudio warnings
 warnings.filterwarnings("ignore", message=".*torchaudio._backend.list_audio_backends.*")
@@ -121,11 +128,20 @@ user_manager = UserManager()
 prompt_manager = PromptManager()
 ir_code_manager = IRCodeManager(serial_manager)
 voiceprint_manager = VoiceprintManager(user_manager)
-ppt_manager = PPTManager()
 presentation_manager = PresentationManager()
-html_ppt_manager = HtmlPptManager()
-control_authority = ControlAuthority(armed=False)
-presentation_router = PresentationRouter(ppt_manager, html_ppt_manager, authority=control_authority)
+remote_ir_authorizer = None
+if RUNTIME_MODE == RuntimeMode.STANDALONE:
+    ppt_manager = PPTManager()
+    html_ppt_manager = HtmlPptManager()
+    control_authority = ControlAuthority(armed=False)
+    presentation_router = PresentationRouter(ppt_manager, html_ppt_manager, authority=control_authority)
+else:
+    ppt_manager = html_ppt_manager = control_authority = None
+    director_client = RemoteDirectorClient(
+        os.environ.get('HONGWAI_DIRECTOR_URL', 'http://127.0.0.1:35890'),
+        os.environ.get('HONGWAI_RECOGNITION_TOKEN'))
+    presentation_router = RemotePresentationProxy(director_client)
+    remote_ir_authorizer = RemoteIRAuthorizer(director_client)
 presentation_manager.set_managers(ppt_manager, html_ppt_manager)
 presentation_manager._presentation_router = presentation_router
 listen_manager = ListenManager(user_manager, voiceprint_manager,
@@ -138,6 +154,7 @@ listen_manager.set_managers(user_manager, voiceprint_manager,
 
 listen_manager._presentation_router = presentation_router
 listen_manager._control_authority = control_authority
+listen_manager._remote_ir_authorizer = remote_ir_authorizer
 
 # Note: set_managers will be called in lifespan to ensure correct instance
 
@@ -244,7 +261,8 @@ async def lifespan(app):
     # Register managers first to ensure correct instances
     set_managers(serial_manager, user_manager, prompt_manager, ir_code_manager,
                  voiceprint_manager, listen_manager, ppt_manager, presentation_manager,
-                 html_ppt_manager, presentation_router, control_authority=control_authority)
+                 html_ppt_manager, presentation_router, control_authority=control_authority,
+                 runtime_mode=RUNTIME_MODE)
 
     # 启动即开日志广播器: 不必等首个 /ws/logs 客户端, 也避免懒启动时的积压回放
     await _ensure_log_broadcaster()

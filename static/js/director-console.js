@@ -1,0 +1,168 @@
+﻿'use strict';
+(() => {
+  const $ = id => document.getElementById(id);
+  const routes = {
+    status: ['GET', '/api/control/status'], sources: ['GET', '/api/sources'],
+    addSource: ['POST', '/api/sources'], connect: ['POST', '/api/sources/{id}/connect'],
+    disconnect: ['POST', '/api/sources/{id}/disconnect'], deleteSource: ['DELETE', '/api/sources/{id}'],
+    arm: ['POST', '/api/control/arm'], disarm: ['POST', '/api/control/disarm'],
+    lock: ['POST', '/api/control/lock'], resume: ['POST', '/api/control/resume'], override: ['POST', '/api/control/override'],
+    layout: ['GET', '/api/layout'], draft: ['PUT', '/api/layout/draft'], apply: ['POST', '/api/layout/apply'], discard: ['POST', '/api/layout/discard'],
+    program: ['POST', '/api/program/select'], physical: ['GET', '/api/outputs/physical'], bindings: ['GET', '/api/outputs/bindings'],
+    bind: ['POST', '/api/outputs/bind'], unbind: ['DELETE', '/api/outputs/bind/{id}'],
+    presentation: ['GET', '/api/observations/presentation'], backend: ['POST', '/api/presentation/target'],
+    deck: ['POST', '/api/presentation/bind_deck'], prev: ['POST', '/api/presentation/prev'], next: ['POST', '/api/presentation/next'], goto: ['POST', '/api/presentation/goto'],
+    tv1: ['GET', '/api/preview/tv1.bmp'], tv2: ['GET', '/api/preview/tv2.bmp']
+  };
+  let authenticated = false, refreshing = false, sources = [], draft = null;
+  const previews = new Map();
+  const pretty = value => JSON.stringify(value, null, 2);
+  const requestId = () => crypto.randomUUID();
+  function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
+  function clearPreviews() {
+    for (const [id, state] of previews) {
+      if (state.controller) state.controller.abort();
+      if (state.url) URL.revokeObjectURL(state.url);
+      state.url = null; $(id).removeAttribute('src');
+    }
+  }
+  function requireLogin() { authenticated = false; $('auth').hidden = false; clearPreviews(); }
+  async function response(path, options = {}) {
+    const r = await fetch(path, {credentials: 'same-origin', cache: 'no-store', ...options});
+    if (r.status === 401) { requireLogin(); throw new Error('需要操作员登录'); }
+    if (!r.ok) throw new Error(`请求失败 HTTP ${r.status}`);
+    return r;
+  }
+  async function api(key, body, id) {
+    const [method, pattern] = routes[key];
+    const path = pattern.replace('{id}', encodeURIComponent(id || ''));
+    const options = {method};
+    if (body !== undefined) { options.headers = {'Content-Type': 'application/json'}; options.body = JSON.stringify(body); }
+    const r = await response(path, options);
+    return r.status === 204 ? null : r.json();
+  }
+  async function run(work, button) {
+    if (button) button.disabled = true;
+    try { const result = await work(); $('message').textContent = result ? pretty(result) : '已更新'; }
+    catch (_) { $('message').textContent = authenticated ? '操作未完成，请检查连接、参数和控制状态后重试。' : '需要操作员登录'; }
+    finally { if (button) button.disabled = false; }
+  }
+  function button(label, work, cls) { const b = el('button', label, cls); b.type = 'button'; b.addEventListener('click', () => run(work, b)); return b; }
+  function action(id, work) { $(id).addEventListener('click', () => run(work, $(id))); }
+  async function mutate(key, body = {}, id) {
+    const result = await api(key, body, id); await refresh(); return result;
+  }
+  function renderSources() {
+    $('sources').replaceChildren(); $('program-sources').replaceChildren();
+    for (const s of sources) {
+      const box = el('div', undefined, 'target'); box.append(el('h3', `${s.alias} · ${s.source_id}`));
+      box.append(el('pre', pretty({host: s.endpoint.host, port: s.endpoint.port, remote_display: s.endpoint.remote_display, status: s.status, last_frame_seq: s.last_frame_seq, last_frame_age_ms: s.last_frame_age_ms, last_error: s.last_error})));
+      const row = el('div', undefined, 'row');
+      for (const [label, key] of [['Connect','connect'], ['Disconnect','disconnect'], ['Delete','deleteSource']]) row.append(button(label, () => mutate(key, undefined, s.source_id)));
+      box.append(row); $('sources').append(box);
+      $('program-sources').append(button(`${s.alias} (${s.source_id})`, () => mutate('program', {request_id: requestId(), source_id: s.source_id})));
+    }
+  }
+  function select(values, current) { const e = el('select'); for (const value of [...new Set(values.concat(current ? [current] : []))]) { const o = el('option', value); o.value = value; e.append(o); } e.value = current || ''; return e; }
+  function jsonDraft() { $('draft-json').textContent = pretty(draft); }
+  function renderDraft() {
+    $('regions').replaceChildren();
+    draft.regions.forEach((r, index) => {
+      const row = el('tr');
+      const source = select(sources.map(s => s.source_id), r.source_id); source.onchange = () => {r.source_id = source.value; jsonDraft();};
+      let td = el('td'); td.append(source); row.append(td);
+      for (const key of ['x','y','w','h']) {
+        const input = el('input'); input.type = 'number'; input.step = '0.01'; input.min = '0'; input.max = '1'; input.value = r.rect[key]; input.setAttribute('aria-label', key);
+        input.oninput = () => {r.rect[key] = Number(input.value); jsonDraft();}; td = el('td'); td.append(input); row.append(td);
+      }
+      const fit = select(['contain','cover','stretch'], r.fit); fit.onchange = () => {r.fit = fit.value; jsonDraft();}; td = el('td'); td.append(fit); row.append(td);
+      const z = el('input'); z.type = 'number'; z.step = '1'; z.value = r.z_order; z.setAttribute('aria-label', 'z_order'); z.oninput = () => {r.z_order = Number(z.value); jsonDraft();}; td = el('td'); td.append(z); row.append(td);
+      td = el('td'); td.append(button('Remove', () => {draft.regions.splice(index, 1); renderDraft();})); row.append(td); $('regions').append(row);
+    }); jsonDraft();
+  }
+  function region(source, rect, z) { return {region_id: requestId(), source_id: source, rect: {x:rect[0], y:rect[1], w:rect[2], h:rect[3]}, fit:'contain', z_order:z}; }
+  const presets = {
+    Single: [[0,0,1,1]], '2-Split (50/50)': [[0,0,.5,1],[.5,0,.5,1]],
+    '1-Big-3-Small': [[0,0,.75,1],[.75,0,.25,1/3],[.75,1/3,.25,1/3],[.75,2/3,.25,1/3]],
+    '2x2 Grid': [[0,0,.5,.5],[.5,0,.5,.5],[0,.5,.5,.5],[.5,.5,.5,.5]]
+  };
+  for (const [name, rects] of Object.entries(presets)) $('presets').append(button(name, () => {
+    if (!sources.length) throw new Error('no_sources');
+    draft = {name, regions:rects.map((r,i) => region(sources[i % sources.length].source_id, r, i))}; renderDraft();
+  }));
+  function renderOutputs(physical, data) {
+    $('physical').replaceChildren(el('pre', pretty(physical))); $('bindings').replaceChildren();
+    const bindings = data.bindings || [];
+    $('pending').hidden = !(data.pending_rebind || bindings.some(b => b.pending_rebind || physical.filter(p => p.device_path === b.device_path).length !== 1));
+    for (const role of ['tv1','tv2','tv3','operator']) {
+      const bound = bindings.find(b => b.role === role); const box = el('div', undefined, 'target');
+      box.append(el('h3', role), el('pre', bound ? pretty(bound) : '未绑定'));
+      const output = el('select'); output.setAttribute('aria-label', `${role} physical output`);
+      for (const p of physical) { const o = el('option', `${p.friendly_name} · ${p.gdi_name} · ${p.device_path}`); o.value = p.device_path; output.append(o); }
+      if (bound) output.value = bound.device_path;
+      const alias = el('input'); alias.value = bound ? bound.alias : role; alias.setAttribute('aria-label', `${role} alias`);
+      box.append(output, alias, button('Bind', () => mutate('bind', {role, device_path:output.value, alias:alias.value})), button('Unbind', () => mutate('unbind', undefined, role))); $('bindings').append(box);
+    }
+  }
+  let outputSignature = '';
+  async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const status = await api('status'); authenticated = true; $('auth').hidden = true;
+      $('armed').textContent = status.armed ? '已布防 ARMED' : '已撤防 DISARMED'; $('armed').className = `badge ${status.armed ? 'armed' : 'disarmed'}`;
+      $('global').textContent = pretty({boot_epoch:status.boot_epoch, recognition_session_id:status.recognition_session_id});
+      $('targets').replaceChildren();
+      for (const target of ['program','layout','presentation','ir']) {
+        const box = el('div', undefined, 'target'); box.append(el('h3', target), el('pre', pretty(status.targets[target])));
+        for (const key of ['lock','resume','override']) box.append(button(key, () => mutate(key, {target}))); $('targets').append(box);
+      }
+      $('program').textContent = `活动 TV2: ${pretty(status.targets.program.observed_state)}`;
+      const [ss, layout, physical, bindings, observation] = await Promise.all(['sources','layout','physical','bindings','presentation'].map(k => api(k)));
+      const changed = pretty(ss.map(s => [s.source_id,s.alias])) !== pretty(sources.map(s => [s.source_id,s.alias]));
+      sources = ss; renderSources();
+      $('revision').textContent = `Active revision: ${layout.revision}`;
+      if (!draft) {draft = layout.draft; renderDraft();} else if (changed && ! $('regions').contains(document.activeElement)) renderDraft();
+      const signature = pretty([physical, bindings]);
+      if (signature !== outputSignature) {renderOutputs(physical, bindings); outputSignature = signature;}
+      $('presentation').textContent = pretty(observation);
+    } finally { refreshing = false; }
+  }
+  $('login').addEventListener('submit', e => {
+    e.preventDefault(); const input = $('token'); let token = input.value; input.value = '';
+    const body = JSON.stringify({token}); token = '';
+    run(async () => {
+      $('login-status').textContent = '';
+      try { await response('/auth/session', {method:'POST', headers:{'Content-Type':'application/json'}, body}); await refresh(); }
+      catch (_) { $('login-status').textContent = '登录失败，请检查令牌或服务连接。'; }
+    });
+  });
+  function form(id, work) { $(id).addEventListener('submit', e => {e.preventDefault(); const values = Object.fromEntries(new FormData(e.currentTarget)); run(() => work(values), e.submitter);}); }
+  form('add-source', v => mutate('addSource', {source_id:v.source_id, alias:v.alias, endpoint:{host:v.host, port:Number(v.port), remote_display:Number(v.remote_display)}}));
+  form('backend-form', v => mutate('backend', {backend:v.backend, request_id:requestId()}));
+  form('deck-form', v => mutate('deck', {deck_id:v.deck_id, request_id:requestId()}));
+  form('goto-form', v => mutate('goto', {page:Number(v.page), click:Number(v.click), request_id:requestId()}));
+  for (const key of ['arm','disarm','prev','next']) action(key, () => mutate(key, key === 'prev' || key === 'next' ? {request_id:requestId()} : {}));
+  action('refresh', refresh);
+  action('add-region', () => {if (!sources.length) throw new Error('no_sources'); draft.regions.push(region(sources[0].source_id,[0,0,1,1],draft.regions.length)); renderDraft();});
+  action('draft', async () => {const result = await api('draft', draft); await refresh(); return result;});
+  action('apply', async () => {await api('draft', draft); const result = await api('apply', {}); draft = result.draft; renderDraft(); await refresh(); return result;});
+  action('discard', async () => {const result = await api('discard', {}); draft = result.draft; renderDraft(); await refresh(); return result;});
+  async function preview(id) {
+    if (!authenticated || document.hidden) return;
+    let state = previews.get(id); if (!state) {state = {busy:false, url:null, controller:null}; previews.set(id,state);}
+    if (state.busy) return; state.busy = true; state.controller = new AbortController();
+    try {
+      const r = await response(routes[id][1], {signal:state.controller.signal}); const blob = await r.blob();
+      if (!authenticated || document.hidden) return;
+      const url = URL.createObjectURL(blob); const old = state.url; state.url = url; $(id).src = url; if (old) URL.revokeObjectURL(old);
+      $(`${id}-status`).textContent = '活动画面 · 1 FPS';
+    } catch (_) { $(`${id}-status`).textContent = '预览不可用'; }
+    finally {state.busy = false; state.controller = null;}
+  }
+  setInterval(() => {preview('tv1'); preview('tv2');}, 1000);
+  setInterval(() => {if (authenticated && !document.hidden) run(refresh);}, 3000);
+  document.addEventListener('visibilitychange', () => {if (document.hidden) clearPreviews();});
+  window.addEventListener('pagehide', clearPreviews);
+  run(refresh);
+})();

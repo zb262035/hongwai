@@ -411,6 +411,20 @@ async fn dispatch(
     policy: &AuthPolicy,
     handler: &dyn RequestHandler,
 ) -> HttpResponse {
+    if request.method == "GET" {
+        let asset = match request.path.as_str() {
+            "/" | "/director.html" => Some(("text/html; charset=utf-8", include_bytes!("../../templates/director.html").as_slice())),
+            "/static/js/director-console.js" => Some(("application/javascript; charset=utf-8", include_bytes!("../../static/js/director-console.js").as_slice())),
+            _ => None,
+        };
+        if let Some((content_type, body)) = asset {
+            return HttpResponse { status: 200, headers: vec![
+                ("Content-Type".into(), content_type.into()),
+                ("Cache-Control".into(), "no-store".into()),
+                ("Content-Security-Policy".into(), "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'".into()),
+            ], body: body.to_vec() };
+        }
+    }
     if request.method == "GET" && request.path == "/auth" {
         return HttpResponse {status:200,headers:vec![("Content-Type".into(),"text/html; charset=utf-8".into()),("Cache-Control".into(),"no-store".into()),("Content-Security-Policy".into(),"default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'".into())],body:br#"<!doctype html><meta charset="utf-8"><title>Director login</title><form id="login"><label>Operator token <input id="token" type="password" autocomplete="off"></label><button>Sign in</button></form><p id="status"></p><script>document.getElementById('login').onsubmit=async(e)=>{e.preventDefault();const i=document.getElementById('token');const token=i.value;i.value='';const r=await fetch('/auth/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});document.getElementById('status').textContent=r.ok?'Signed in':'Sign-in failed';};</script>"#.to_vec()};
     }
@@ -439,7 +453,8 @@ async fn dispatch(
         None => return failure(401),
     };
     let origin = header(&request.headers, "origin");
-    if (origin.is_none() && !request.headers.contains_key("authorization"))
+    if (origin.is_none() && !request.headers.contains_key("authorization")
+        && !(request.method == "GET" && header(&request.headers, "sec-fetch-site") == Some("same-origin")))
         || (origin.is_some() && matches!(role, Role::Supervisor | Role::Recognition))
     {
         return failure(403);
@@ -952,6 +967,26 @@ mod tests {
             ),
             403
         );
+        f.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn console_assets_and_same_origin_cookie_get() {
+        let mut f = Fixture::start().await;
+        for path in ["/", "/director.html", "/static/js/director-console.js?v=20261204a"] {
+            let r = f.request("GET", path, &[], b"").await;
+            assert_eq!(status(&r), 200);
+            assert_eq!(response_header(&r, "Cache-Control").as_deref(), Some("no-store"));
+            assert_eq!(response_header(&r, "Content-Security-Policy").as_deref(), Some("default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'"));
+        }
+        let login = serde_json::to_vec(&serde_json::json!({"token":"o".repeat(32)})).unwrap();
+        let r = f.request("POST", "/auth/session", &[("Origin", CONSOLE.into())], &login).await;
+        assert_eq!(status(&r), 204);
+        let cookie = response_header(&r, "Set-Cookie").unwrap().split(';').next().unwrap().to_owned();
+        for (method, site, expected) in [("GET", Some("same-origin"), 200), ("GET", Some("cross-site"), 403), ("GET", None, 403), ("POST", Some("same-origin"), 403)] {
+            let mut headers = vec![("Cookie", cookie.clone())];
+            if let Some(site) = site { headers.push(("Sec-Fetch-Site", site.into())); }
+            assert_eq!(status(&f.request(method, "/health", &headers, b"").await), expected);
+        }
         f.server.shutdown().await.unwrap();
     }
     #[tokio::test]

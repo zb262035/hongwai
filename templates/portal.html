@@ -57,6 +57,10 @@
       <p>完整功能：用户与声纹注册、<b>演示模式</b>（台词驱动 PPT）、模型装载、
          环境音与阈值设置、实时日志监控。</p>
     </a>
+    <a class="card" id="director-link" href="http://localhost:35890/director.html">
+      <div class="icon">▦</div><h2>Director 导播控制台（35890）</h2>
+      <p>TV1 多源布局 / TV2 独立切源 / TV3 演示路由 / 物理输出绑定 / 全局急停。</p>
+    </a>
   </div>
 
   <div class="status">
@@ -68,6 +72,7 @@
 
 <script>
 'use strict';
+document.getElementById('director-link').href = `http://${location.hostname}:35890/director.html`;
 // 主控台在 35889 端口: 按当前访问的主机名动态生成, 局域网设备也能直达
 document.getElementById('main-link').href = `http://${location.hostname}:35889/`;
 

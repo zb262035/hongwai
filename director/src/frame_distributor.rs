@@ -5,14 +5,24 @@ use std::time::{Duration, Instant};
 use crate::source_registry::age_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PixelFormat { Bgra8, Rgba8, Nv12 }
+pub enum PixelFormat {
+    /// Literal memory bytes [B, G, R, A].
+    Bgra8,
+    /// Literal memory bytes [R, G, B, A].
+    Rgba8,
+    /// scrap/libyuv ABGR register order: little-endian memory [R, G, B, A].
+    Abgr8,
+    /// scrap/libyuv ARGB register order: little-endian memory [B, G, R, A].
+    Argb8,
+    Nv12,
+}
 impl PixelFormat {
     /// NV12 requires even dimensions and a shared luma/chroma stride.
     pub fn min_buffer_len(self, width: u32, height: u32, stride: u32) -> Result<usize, FrameError> {
         if width == 0 || height == 0 { return Err(FrameError::InvalidDimensions); }
         let (w,h,s) = (width as usize, height as usize, stride as usize);
         let rows = match self {
-            Self::Bgra8 | Self::Rgba8 => {
+            Self::Bgra8 | Self::Rgba8 | Self::Abgr8 | Self::Argb8 => {
                 let minimum = w.checked_mul(4).ok_or(FrameError::InvalidStride)?;
                 if s < minimum { return Err(FrameError::InvalidStride); } h
             }

@@ -1,6 +1,7 @@
 //! One owning thread per output: HWND, message dispatch, presenter, repaint and
 //! destruction all live on that thread. Producers retain only a wakeup handle.
 //! Frames coalesce in a single Arc slot; control commands use a bounded channel.
+use crate::d3d11_presenter::D3D11BgraPresenter;
 use hongwai_director::{
     CanvasBuffer, Compositor, CompositorConfig, ConsumerFrameState, FitMode, OutputRect, OutputRole,
 };
@@ -29,6 +30,8 @@ pub enum WindowError {
     QueueFull,
     Closed,
     ThreadFailed,
+    DeviceLost,
+    GraphicsUnavailable,
     Windows(i32),
 }
 impl fmt::Display for WindowError {
@@ -43,7 +46,7 @@ fn win(e: windows::core::Error) -> WindowError {
 fn last_error() -> WindowError {
     win(windows::core::Error::from_win32())
 }
-fn dimensions(w: u32, h: u32) -> Result<usize, WindowError> {
+pub(crate) fn dimensions(w: u32, h: u32) -> Result<usize, WindowError> {
     if w == 0 || h == 0 || w > 7680 || h > 4320 {
         return Err(WindowError::InvalidBounds);
     }
@@ -52,7 +55,7 @@ fn dimensions(w: u32, h: u32) -> Result<usize, WindowError> {
         .and_then(|n| n.checked_mul(4))
         .ok_or(WindowError::InvalidBounds)
 }
-fn validate_canvas(canvas: &CanvasBuffer) -> Result<(), WindowError> {
+pub(crate) fn validate_canvas(canvas: &CanvasBuffer) -> Result<(), WindowError> {
     if dimensions(canvas.width, canvas.height).map_err(|_| WindowError::InvalidCanvas)?
         != canvas.bgra.len()
     {
@@ -64,7 +67,19 @@ pub trait WindowPresenter {
     fn backend_name(&self) -> &'static str;
     fn resize(&mut self, width: u32, height: u32) -> Result<(), WindowError>;
     fn present_bgra(&mut self, canvas: &CanvasBuffer) -> Result<(), WindowError>;
+    fn adapter_name(&self) -> Option<String> {
+        None
+    }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresenterPreference {
+    #[default]
+    AutoD3D11ThenGdi,
+    D3D11Only,
+    GdiOnly,
+}
+/// Backend selection policy (the actual backend is reported separately).
+pub type PresenterBackend = PresenterPreference;
 /// Deliberately !Send/!Sync: construct and use on the HWND owning thread.
 pub struct GdiDibPresenter {
     hwnd: HWND,
@@ -153,11 +168,14 @@ pub struct OutputWindowConfig {
     pub title: String,
     pub bounds: OutputRect,
     pub visible: bool,
+    pub presenter_preference: PresenterPreference,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputWindowStatus {
     pub role: OutputRole,
     pub backend_name: &'static str,
+    pub fallback_reason: Option<String>,
+    pub adapter_name: Option<String>,
     pub bounds: OutputRect,
     pub presented_frames: u64,
     pub pending_rebind: bool,
@@ -193,7 +211,9 @@ impl OutputWindowHandle {
             Mutex::new(Shared {
                 status: OutputWindowStatus {
                     role: config.role,
-                    backend_name: "gdi-dib",
+                    backend_name: "initializing",
+                    fallback_reason: None,
+                    adapter_name: None,
                     bounds: config.bounds,
                     presented_frames: 0,
                     pending_rebind: false,
@@ -351,6 +371,85 @@ impl Drop for OwnedWindow {
         }
     }
 }
+// Lives only on the HWND thread. GDI fallback is explicit and permanent for this
+// window instance; D3D11Only never silently changes backend.
+struct ActivePresenter {
+    inner: Box<dyn WindowPresenter>,
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    preference: PresenterPreference,
+    fallback_reason: Option<String>,
+}
+impl ActivePresenter {
+    unsafe fn new(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        preference: PresenterPreference,
+    ) -> Result<Self, WindowError> {
+        let mut fallback_reason = None;
+        let inner: Box<dyn WindowPresenter> = if preference == PresenterPreference::GdiOnly {
+            Box::new(GdiDibPresenter::new(hwnd, width, height)?)
+        } else {
+            match D3D11BgraPresenter::new(hwnd, width, height) {
+                Ok(p) => Box::new(p),
+                Err(e) if preference == PresenterPreference::AutoD3D11ThenGdi => {
+                    fallback_reason = Some(format!("d3d11_initialization_failed: {e}"));
+                    Box::new(GdiDibPresenter::new(hwnd, width, height)?)
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        Ok(Self {
+            inner,
+            hwnd,
+            width,
+            height,
+            preference,
+            fallback_reason,
+        })
+    }
+    fn fallback(&mut self, error: WindowError, operation: &str) -> Result<(), WindowError> {
+        if self.preference != PresenterPreference::AutoD3D11ThenGdi
+            || self.inner.backend_name() != "d3d11-bgra"
+            || !matches!(
+                error,
+                WindowError::DeviceLost
+                    | WindowError::Windows(_)
+                    | WindowError::GraphicsUnavailable
+            )
+        {
+            return Err(error);
+        }
+        // SAFETY: this controller and its HWND remain on the owning thread.
+        self.inner = Box::new(unsafe { GdiDibPresenter::new(self.hwnd, self.width, self.height) }?);
+        self.fallback_reason = Some(format!("d3d11_{operation}_failed: {error}"));
+        Ok(())
+    }
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), WindowError> {
+        dimensions(width, height)?;
+        self.width = width;
+        self.height = height;
+        if let Err(e) = self.inner.resize(width, height) {
+            self.fallback(e, "resize")?;
+        }
+        Ok(())
+    }
+    fn present_bgra(&mut self, canvas: &CanvasBuffer) -> Result<(), WindowError> {
+        if let Err(e) = self.inner.present_bgra(canvas) {
+            self.fallback(e, "present")?;
+            self.inner.present_bgra(canvas)?;
+        }
+        Ok(())
+    }
+    fn diagnostics(&self, shared: &SharedState) {
+        let mut s = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.status.backend_name = self.inner.backend_name();
+        s.status.fallback_reason = self.fallback_reason.clone();
+        s.status.adapter_name = self.inner.adapter_name();
+    }
+}
 fn run(
     config: OutputWindowConfig,
     commands: Receiver<Command>,
@@ -381,8 +480,14 @@ fn run(
             return Err(last_error());
         }
         let window = OwnedWindow(hwnd);
-        let presenter =
-            unsafe { GdiDibPresenter::new(hwnd, config.bounds.width, config.bounds.height) }?;
+        let presenter = unsafe {
+            ActivePresenter::new(
+                hwnd,
+                config.bounds.width,
+                config.bounds.height,
+                config.presenter_preference,
+            )
+        }?;
         Ok((window, presenter))
     })();
     let (window, mut presenter) = match initialized {
@@ -392,6 +497,7 @@ fn run(
             return Err(e);
         }
     };
+    presenter.diagnostics(shared);
     {
         let mut s = shared.0.lock().unwrap_or_else(|e| e.into_inner());
         s.hwnd = window.0 .0;
@@ -435,7 +541,7 @@ fn pending_canvas(bounds: OutputRect) -> Result<Arc<CanvasBuffer>, WindowError> 
 }
 fn pump(
     hwnd: HWND,
-    presenter: &mut dyn WindowPresenter,
+    presenter: &mut ActivePresenter,
     commands: Receiver<Command>,
     shared: &SharedState,
 ) -> Result<(), WindowError> {
@@ -489,6 +595,7 @@ fn pump(
                     }
                     .map_err(win)?;
                     presenter.resize(bounds.width, bounds.height)?;
+                    presenter.diagnostics(shared);
                     let mut s = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     s.status.bounds = bounds;
                     if s.status.pending_rebind {
@@ -519,6 +626,7 @@ fn pump(
         };
         if let Some(frame) = frame {
             presenter.present_bgra(&frame)?;
+            presenter.diagnostics(shared);
             retained = Some(frame);
             let mut s = shared.0.lock().unwrap_or_else(|e| e.into_inner());
             s.status.presented_frames = s.status.presented_frames.saturating_add(1);
@@ -526,6 +634,7 @@ fn pump(
         } else if repaint {
             if let Some(frame) = &retained {
                 presenter.present_bgra(frame)?;
+                presenter.diagnostics(shared);
             }
             shared.1.notify_all();
         }
@@ -548,6 +657,7 @@ mod tests {
                 height: 48,
             },
             visible: false,
+            presenter_preference: PresenterPreference::GdiOnly,
         }
     }
     fn canvas(color: [u8; 4]) -> Arc<CanvasBuffer> {
@@ -577,6 +687,7 @@ mod tests {
     fn hidden_window_present_resize_pending_shutdown() {
         let handle = OutputWindowHandle::spawn(config()).unwrap();
         assert_eq!(handle.status().backend_name, "gdi-dib");
+        assert_eq!(handle.status().fallback_reason, None);
         handle.present(canvas([0, 0, 255, 255])).unwrap();
         wait(&handle, |s| s.presented_frames >= 1);
         handle.present(canvas([255, 0, 0, 255])).unwrap();
@@ -605,6 +716,74 @@ mod tests {
         assert!(handle.thread.lock().unwrap().is_none());
         assert_eq!(handle.present(canvas([0; 4])), Err(WindowError::Closed));
         handle.shutdown().unwrap();
+    }
+    #[test]
+    fn auto_d3d11_multiple_frames_two_resizes_and_shutdown() {
+        let mut config = config();
+        config.presenter_preference = PresenterPreference::AutoD3D11ThenGdi;
+        let handle = OutputWindowHandle::spawn(config).unwrap();
+        let initial = handle.status();
+        println!(
+            "Auto presenter: backend_name={}, adapter_name={:?}, fallback_reason={:?}",
+            initial.backend_name, initial.adapter_name, initial.fallback_reason
+        );
+        match initial.backend_name {
+            "d3d11-bgra" => {
+                assert!(initial
+                    .adapter_name
+                    .as_ref()
+                    .map_or(false, |s| !s.is_empty()));
+                assert_eq!(initial.fallback_reason, None);
+            }
+            "gdi-dib" => assert!(initial
+                .fallback_reason
+                .as_ref()
+                .map_or(false, |s| !s.is_empty())),
+            other => panic!("unexpected active backend: {other}"),
+        }
+        handle.present(canvas([0, 0, 255, 255])).unwrap();
+        wait(&handle, |s| s.presented_frames >= 1);
+        handle.present(canvas([255, 0, 0, 255])).unwrap();
+        wait(&handle, |s| s.presented_frames >= 2);
+        for (index, bounds) in [
+            OutputRect {
+                x: 10,
+                y: 20,
+                width: 96,
+                height: 72,
+            },
+            OutputRect {
+                x: 30,
+                y: 40,
+                width: 48,
+                height: 32,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            handle.set_bounds(bounds).unwrap();
+            wait(&handle, |s| s.bounds == bounds);
+            handle.present(canvas([10, 20, 30, 255])).unwrap();
+            wait(&handle, |s| s.presented_frames >= 3 + index as u64);
+            let status = handle.status();
+            println!(
+                "After resize {}: backend_name={}, adapter_name={:?}, fallback_reason={:?}",
+                index + 1,
+                status.backend_name,
+                status.adapter_name,
+                status.fallback_reason
+            );
+            // A resize/upload bug must fail this test, not be hidden by Auto's fallback.
+            assert_eq!(status.backend_name, initial.backend_name);
+            assert_eq!(status.fallback_reason, initial.fallback_reason);
+            assert_eq!(status.last_error, None);
+        }
+        handle.shutdown().unwrap();
+        let status = handle.status();
+        assert!(!status.alive);
+        assert_eq!(status.last_error, None);
+        assert!(handle.thread.lock().unwrap().is_none());
     }
     #[test]
     fn validation_coalescing_and_raii_shutdown() {

@@ -87,3 +87,11 @@ vcpkg 原生依赖已启动真实编译，使用固定上游 manifest、x64-wind
 旧项目180个基线文件再次逐一校验，无变化。下一道闸门是原生GUI与真实远控/多屏测试；没有通过现场实验前，不宣称单解码、多屏性能或完整P0通过，也不进入P1产品化。
 
 GUI启动补查：--no-server 测试进程已创建本地窗口，但Computer Use捕获连续两次超时。新进程7084已关闭，原有RustDesk进程保留。GUI渲染尚未验证；原生配置使用Windows已知文件夹，APPDATA环境覆盖本身不足以证明隔离。该项见 docs/p0/native-ui-smoke.json，不计为GUI验收通过。
+
+## 2026-12-04 架构审阅、H0/P0 问题修复与 V2 修订
+
+- 已完成 H0/P0 审阅问题修复并经独立回归验收（`883d8f0` / `rustdesk-p0` `ee9bdf4`）：统一演示命中提交与执行成功强绑定、手动跳页状态重观测与语音抑制窗口、`PresentationRouter` 显式后端状态/启动校验、SQLite 跨线程回收修复、`main.py` 缺失 `import queue` 修复、以及 `rustdesk-p0` `texture_uploads_accepted` 逐帧统计与 `session_add_existed` 会话类型拦截修复。
+- 架构与路线修订已固化至 `docs/ARCHITECTURE_V2.md`：
+  1. `HongwaiP0` 仅用于 P0 传输/解码/清晰度验证；P1 导播输出改为原生 Rust `FrameDistributor` + Win32 无边框独立输出窗口（D3D11/WGPU 合成），不再投入 Flutter 多窗口产品化。
+  2. 进程拓扑由 3 进程简化为 2 进程（`Director` 统筹控制权权威、视频引擎、本地控制 API 与 HTML 桥；`Recognition` Python 进程只负责识别证据与提案），去掉跨进程租约/离线锁复杂度。
+  3. 后续按 `docs/ARCHITECTURE_V2.md` 第 3 节小颗粒度切片（Slice 1..9）逐片实施与逐片验收。

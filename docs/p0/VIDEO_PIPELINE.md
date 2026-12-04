@@ -70,3 +70,9 @@ P0 继续按以下顺序验收，不提前进入 P1：
 5. 按原施工方案验证 TV3/PPT 并行、热插拔、无线条件和资源预算。
 
 目前本机会话仅枚举到一个显示区域；这不证明物理电视数量或接口能力。尚无单路无线画面、双窗口单解码或多电视通过证据。
+
+## 2026-12-04 P1 渲染路线修订摘要（详见 `docs/ARCHITECTURE_V2.md`）
+
+- 本文件中的 `HongwaiP0`（完整 RustDesk + Flutter 前端）继续严格作为 P0 传输、编解码、画质与 1→2→4 路解码负载验证载体。
+- P1 产品化阶段不再继续扩展 Flutter 多窗口（`desktop_multi_window` + `flutter_gpu_texture_renderer`），而是复用 RustDesk 的 Rust 接收/解码核心，直接对接原生 Rust `FrameDistributor` + Win32 无边框独立输出窗口（D3D11/WGPU 合成）输出 TV1/TV2，彻底解耦操作屏生命周期。
+- 远端屏幕标识与本地物理输出标识分离、禁止键鼠/控制注入等红线保持不变。

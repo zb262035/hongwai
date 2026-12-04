@@ -46,10 +46,12 @@ def _get_conn() -> sqlite3.Connection:
                 conn = _connection_registry.pop(tid)
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"Dead-thread connection close error: {e}")
     if not hasattr(_local, 'conn') or _local.conn is None:
-        _local.conn = sqlite3.connect(DB_PATH, timeout=10)
+        # Reads/writes remain owner-thread-only via threading.local(). Disable the
+        # SQLite thread check solely for dead-thread reaping and process cleanup.
+        _local.conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
         _local.conn.row_factory = sqlite3.Row
         _local.conn.execute("PRAGMA journal_mode=WAL")
         _local.conn.execute("PRAGMA foreign_keys=ON")

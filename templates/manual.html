@@ -159,11 +159,6 @@
   <!-- 外部设置 -->
   <section class="card">
     <h2>外部设置 <span class="tag">后端地址 · 监听设备</span></h2>
-    <div class="row" style="margin-bottom:10px">
-      <input type="text" id="apiBaseInput" placeholder="http://192.168.1.100:35889 （留空 = 与本页面同源）" style="flex:1;min-width:260px">
-      <button class="primary" onclick="applyApiBase()">应用</button>
-      <button onclick="resetApiBase()">恢复默认</button>
-    </div>
     <div class="status-line" id="apiBaseStatus" style="margin:0 0 14px">当前后端: 与本页面同源（默认）</div>
     <div class="row">
       <select id="serverMicSelect" style="min-width:280px"><option value="">加载中…</option></select>
@@ -533,35 +528,7 @@ function apiUrl(path) {
 function renderApiBaseStatus() {
   document.getElementById('apiBaseStatus').textContent = apiBase
     ? `当前后端: ${apiBase}`
-    : '当前后端: 与本页面同源（默认）· 35888 与 35889 是同一服务，数据互通实时同步';
-}
-
-function applyApiBase() {
-  const v = document.getElementById('apiBaseInput').value.trim().replace(/\/+$/, '');
-  if (v && !/^https?:\/\/[^/]+$/i.test(v)) return toast('地址格式应为 http://IP:端口', 'error');
-  if (v && v !== location.origin) return toast('开发副本只允许控制当前同源服务', 'error');
-  apiBase = '';
-  // Do not write the legacy page's localStorage setting.
-  window.__logApi.base = apiBase;  // 日志面板同源切换
-  renderApiBaseStatus();
-  // 后端切换: 页内状态全部作废, 重连 WS 并从新后端重新拉取
-  closeLogWebSocket();
-  resetLogPanelState();
-  currentUser = null;
-  lastUsersSig = '';
-  lastIRSig = '';
-  lastPptSig = '';
-  connectLogWebSocket();
-  loadPorts();
-  loadUsers();
-  refreshServerMics();
-  pollPptStatus();
-  toast(v ? `已切换后端: ${v}` : '已恢复同源后端', 'success');
-}
-
-function resetApiBase() {
-  document.getElementById('apiBaseInput').value = '';
-  applyApiBase();
+    : `当前后端: ${location.origin}（固定同源服务）`;
 }
 
 let micShowAll = false;
@@ -646,7 +613,7 @@ function syncAll() {
 }
 
 /* ---------- 启动 ---------- */
-document.getElementById('apiBaseInput').value = apiBase;
+
 renderApiBaseStatus();
 loadPorts();
 loadUsers();

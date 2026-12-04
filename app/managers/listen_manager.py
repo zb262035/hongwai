@@ -170,7 +170,8 @@ class ListenManager:
                 return
             ppt_ok = False
             try:
-                st = self._ppt_manager.get_status() if self._ppt_manager else {}
+                router = getattr(self, '_presentation_router', None)
+                st = router.get_status(probe_native=True) if router is not None else {}
                 ppt_ok = bool(st.get("running") and st.get("presentation_count"))
             except Exception:
                 ppt_ok = False
@@ -206,7 +207,13 @@ class ListenManager:
             try:
                 if not AUTO_LISTEN_WITH_PPT or self._ppt_manager is None:
                     continue
-                st = self._ppt_manager.get_status()
+                router = getattr(self, '_presentation_router', None)
+                if router is not None:
+                    if router.selected_backend != 'native':
+                        continue
+                    st = router.get_status(probe_native=True)
+                else:
+                    st = self._ppt_manager.get_status()
                 ppt_open = bool(st.get("running") and st.get("presentation_count"))
                 if not ppt_open:
                     latched = False
@@ -839,7 +846,7 @@ class ListenManager:
             matched_seg = None
             try:
                 matched, matched_seg = self._presentation_manager.handle_text(
-                    text, username=identified_user)
+                    text, username=identified_user, commit=False)
             except Exception as e:
                 logger.error(f"Presentation match error: {e}")
             if matched and matched_seg:
@@ -855,6 +862,8 @@ class ListenManager:
                     return result
                 success, msg = self._ppt_goto(
                     matched_seg["page"], matched_seg.get("click", 0))
+                if success:
+                    self._presentation_manager.commit_hit(matched_seg["position"], matched_seg)
                 self.log(f"[演示] 段落跳转: 第{matched_seg['page']}页"
                          f"第{matched_seg.get('click', 0)}步 ({'OK' if success else msg})")
                 self.add_emit_log(identified_user,
@@ -1313,14 +1322,11 @@ class ListenManager:
                             # 不等断句确认; pass-2 的重复匹配由 forward_only 去重
                             if not live_anchored and self._presentation_manager is not None:
                                 try:
-                                    recent = (self._last_speaker
-                                              if time.time() - self._speaker_last_ts <= KWS_SPEAKER_MAX_AGE_S
-                                              else None)
                                     seg = self._presentation_manager.handle_live_text(
-                                        live_text, username=recent)
+                                        live_text, username=None, commit=False)
                                     if seg:
                                         live_anchored = True  # 先置位防同句重复入队
-                                        self._enqueue_work('anchor', (seg, recent))
+                                        self._enqueue_work('anchor', (seg, None))
                                 except Exception as e:
                                     logger.warning(f"live anchor error: {e}")
                     except Exception as e:
@@ -1532,12 +1538,16 @@ class ListenManager:
 
     def _handle_live_anchor(self, payload):
         """流式锚点先行跳页 (dispatcher 线程执行, COM/桥调用不阻塞采集)。"""
-        seg, recent = payload
+        seg, _ = payload
+        if not self._presentation_manager.can_commit_hit(seg["position"]):
+            return
         try:
             ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0))
+            if ok:
+                self._presentation_manager.commit_hit(seg["position"], seg)
             self.log(f"[演示] 流式先行跳转: 第{seg['page']}页"
                      f"第{seg.get('click', 0)}步 ({'OK' if ok else msg})")
-            self.add_emit_log(recent or '',
+            self.add_emit_log(seg.get('username', ''),
                               f"[PPT] 演示·流式·{seg['anchor'][:12]}…",
                               ok, ir_bytes=seg["page"])
         except Exception as e:

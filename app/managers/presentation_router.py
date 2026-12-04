@@ -12,6 +12,11 @@ class PresentationRouter:
         self._backend = None
         self._lock = threading.RLock()
 
+    @property
+    def selected_backend(self):
+        with self._lock:
+            return self._backend
+
     def select(self, backend):
         if backend not in ("native", "html"):
             return False, "请选择 native 或 html"

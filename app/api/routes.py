@@ -1172,6 +1172,9 @@ async def save_presentation_script_all(req: PresentationBulkScriptRequest):
 
 @router.post('/api/presentation/start')
 async def start_presentation(req: PresentationPositionRequest):
+    target = _managers.get('presentation_router')
+    if not req.dry_run and target is not None and target.selected_backend is None:
+        raise HTTPException(400, "请先选择演示目标（原生 PPT 或 HTML）")
     from app.managers.user_manager import is_safe_username
     if req.username and not is_safe_username(req.username):
         raise HTTPException(400, "Invalid username")
@@ -1264,11 +1267,13 @@ async def confirm_near_miss():
     """确认一次边际命中 (得分略低于阈值的等待段) 并执行跳转。"""
     if 'presentation' not in _managers or 'listen' not in _managers:
         raise HTTPException(503, "演示模式未就绪")
-    seg = await asyncio.to_thread(_managers['presentation'].confirm_near_miss)
+    seg = await asyncio.to_thread(_managers['presentation'].confirm_near_miss, commit=False)
     if not seg:
         raise HTTPException(404, "没有待确认的边际命中（或已超时）")
     success, msg = await asyncio.to_thread(
         _managers['listen']._ppt_goto, seg['page'], seg.get('click', 0))
+    if success:
+        await asyncio.to_thread(_managers['presentation'].commit_hit, seg['position'], seg)
     invalidate_cache('presentation_status')
     return {"status": "success" if success else "error",
             "message": msg,
@@ -1442,6 +1447,9 @@ async def html_ppt_goto(req: HtmlGotoRequest):
     success, msg = await asyncio.to_thread(
         _managers['presentation_router'].execute, 'goto', req.page, req.click, 'html')
     if success:
+        if "presentation" in _managers:
+            await asyncio.to_thread(_managers["presentation"].on_manual_jump, None)
+        invalidate_cache("get_ppt_status", "presentation_status")
         return {"status": "success", "message": msg}
     raise HTTPException(503, msg)
 
@@ -1456,6 +1464,9 @@ async def html_ppt_step(req: HtmlStepRequest):
     success, msg = await asyncio.to_thread(
         _managers['presentation_router'].execute, action, required_backend='html')
     if success:
+        if "presentation" in _managers:
+            await asyncio.to_thread(_managers["presentation"].on_manual_jump, None)
+        invalidate_cache("get_ppt_status", "presentation_status")
         return {"status": "success", "message": msg}
     raise HTTPException(503, msg)
 

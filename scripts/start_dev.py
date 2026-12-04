@@ -8,7 +8,10 @@ import sys
 root = Path(__file__).resolve().parents[1]
 if root.name.lower() != 'hongwai-next':
     raise SystemExit('Expected isolated C:/hongwai-next directory')
-python = Path('C:/hongwai-next-tools/python-env/python.exe')
+python = Path(os.environ.get('HONGWAI_PYTHON', 'C:/hongwai-next-tools/python-env/python.exe')).resolve()
+legacy = Path('C:/hongwai')
+if python == legacy or legacy in python.parents:
+    raise SystemExit('Python interpreter must not point into protected legacy directory')
 if not python.is_file():
     raise SystemExit('Isolated Python environment missing: ' + str(python))
 

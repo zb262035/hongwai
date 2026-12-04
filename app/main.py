@@ -10,6 +10,7 @@ Features over original:
 - Silero VAD integrated in audio pipeline
 - Thread-safe model management with locks
 """
+import queue
 import asyncio
 import concurrent.futures
 import datetime as _dt

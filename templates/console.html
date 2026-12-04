@@ -150,9 +150,10 @@ async function tickOnce() {
     $('voice-btn').innerText = lastPaused ? '恢复语音跟页' : '暂停语音跟页';
 
     const b = d.bridge;
-    if (b && b.connected) chip($('chip-ppt'), 'HTML 演示桥已连接' + (d.bridge_sticky ? '(粘性)' : ''), 'on');
-    else if (d.bridge_sticky) chip($('chip-ppt'), '桥断开·跳转冻结', 'err');
-    else chip($('chip-ppt'), 'PPT: COM/未连接');
+    if (d.backend === 'html' && b && b.connected) chip($('chip-ppt'), 'HTML 演示桥已连接', 'on');
+    else if (d.backend === 'html') chip($('chip-ppt'), 'HTML 桥断开·跳转冻结', 'err');
+    else if (d.backend === 'native') chip($('chip-ppt'), '原生 PPT / WPS');
+    else chip($('chip-ppt'), '未选择演示目标', 'warn');
 
     chip($('chip-page'), `页 ${d.current_page ?? '—'} / 步 ${d.current_click ?? '—'}`);
 

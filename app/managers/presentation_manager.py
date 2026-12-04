@@ -116,7 +116,8 @@ class PresentationManager:
         self._html_ppt_manager = None
         self._dry_run = False           # 排练评分: 匹配记分但不跳转
         self._voice_paused = False      # 导播屏暂停语音跟页
-        self._bridge_sticky = False     # 以 HTML 桥开局: 桥断线时冻结跳转, 不回退 COM
+        self._manual_suppress_until = 0.0
+        self._manual_reobserve_pending = False
         self._near_miss = None          # {position, anchor, page, click, score, ts}
         self._near_miss_streak = {}     # {position: 上次边际分} 连续命中且分数不降自动确认
         self._dry_run_stats = None      # {"hits":{}, "near":{}, "scores":{}, "suppressed":n, "started_at":t}
@@ -247,7 +248,6 @@ class PresentationManager:
             return False, "没有任何用户的台词脚本，请先为各讲者导入并保存"
         if position is None:
             position = 0
-        html = self._html_ppt_manager
         with self._lock:
             # 配置项锁内更新: 避免并发 handle_text 读到半更新状态
             if window is not None:
@@ -267,8 +267,8 @@ class PresentationManager:
             self._voice_paused = False
             self._near_miss = None
             self._near_miss_streak = {}
-            # 桥粘性: 以桥开局则中途断线冻结跳转, 静默回退 COM 可能误控另一份 PPT
-            self._bridge_sticky = bool(html is not None and html.connected)
+            self._manual_suppress_until = 0.0
+            self._manual_reobserve_pending = False
             if self._dry_run:
                 self._dry_run_stats = {"hits": {}, "near": {}, "scores": {},
                                        "suppressed": 0, "started_at": time.time()}
@@ -292,7 +292,7 @@ class PresentationManager:
         mode = "排练评分(不跳转)" if self._dry_run else "正式"
         logger.info(f"Presentation mode started (keyword-only, {len(self._get_merged_cached())} 段), "
                     f"window={self._window}, dry_run={self._dry_run}, "
-                    f"bridge_sticky={self._bridge_sticky}")
+                    f"backend={getattr(getattr(self, '_presentation_router', None), 'selected_backend', None)}")
         return True, (f"演示总开关已开启（{mode}）：只认关键词不区分说话人，"
                       f"严格逐段推进（每次前进最多 {self._window} 页）"
                       "。演示模式期间常规页码绑定不参与跳页，IR 口令不受影响")
@@ -305,10 +305,11 @@ class PresentationManager:
             self._pres_speaker = None
             self._deck_page = None
             self._merged = []
-            self._bridge_sticky = False
             self._voice_paused = False
             self._near_miss = None
             self._near_miss_streak = {}
+            self._manual_suppress_until = 0.0
+            self._manual_reobserve_pending = False
             self._dry_run_stats = None  # 统计随演示关闭; 报表应在关闭前经 dry_run_report 获取
         logger.info("Presentation mode stopped")
         return True, "演示模式已结束"
@@ -325,6 +326,8 @@ class PresentationManager:
             self._deck_page = int(merged[position]["page"])
             self._near_miss = None
             self._near_miss_streak = {}
+            self._manual_suppress_until = 0.0
+            self._manual_reobserve_pending = False
         return True, (f"已重同步：等待第 {position + 1} 段"
                       f"「{merged[position]['anchor'][:12]}…」(第{merged[position]['page']}页)")
 
@@ -334,7 +337,18 @@ class PresentationManager:
             self._voice_paused = bool(paused)
         return True, "语音跟页已暂停" if paused else "语音跟页已恢复"
 
-    def confirm_near_miss(self):
+    def can_commit_hit(self, idx: int) -> bool:
+        with self._lock:
+            return (self._active and idx > self._progress and not self._voice_paused
+                    and (self._dry_run or time.monotonic() >= self._manual_suppress_until))
+
+    def commit_hit(self, idx: int, seg: dict) -> dict | None:
+        with self._lock:
+            if not self._active or idx <= self._progress:
+                return None
+            return dict(self._commit_hit_locked(idx, seg))
+
+    def confirm_near_miss(self, commit: bool = True):
         """导播屏确认一次边际命中: 按已记录的等待段直接视为命中并跳转。
         超时(NEAR_MISS_TTL_S)或已被新命中覆盖后返回 None。"""
         with self._lock:
@@ -344,16 +358,18 @@ class PresentationManager:
             pos = nm["position"]
         merged = self._get_merged_cached()
         with self._lock:
-            if not self._active:
-                return None  # 演示已结束, 过期确认不再提交
+            if not self._active or pos <= self._progress:
+                return None
             if not (0 <= pos < len(merged)):
                 return None
             if (self._window > 0 and self._deck_page is not None
                     and int(merged[pos]["page"]) - self._deck_page > max(self._window, 3)):
                 # 人工已翻远: 旧边际确认会把页码/进度带回旧页, 丢弃
-                self._near_miss = None
+                if commit:
+                    self._near_miss = None
                 return None
-            seg = self._commit_hit_locked(pos, merged[pos])
+            seg = (self._commit_hit_locked(pos, merged[pos]) if commit
+                   else dict(merged[pos], position=pos))
         logger.info(f"[演示] 边际命中人工确认: 段{pos + 1} "
                     f"「{seg['anchor'][:16]}…」score={nm['score']:.2f} "
                     f"-> 第{seg['page']}页第{seg.get('click', 0)}步")
@@ -373,7 +389,8 @@ class PresentationManager:
 
     @property
     def bridge_sticky(self) -> bool:
-        return self._bridge_sticky
+        router = getattr(self, '_presentation_router', None)
+        return router is not None and router.selected_backend == "html"
 
     def dry_run_report(self):
         with self._lock:
@@ -388,6 +405,8 @@ class PresentationManager:
                     "suppressed": stats["suppressed"]}
 
     def status(self):
+        router = getattr(self, '_presentation_router', None)
+        selected_backend = router.selected_backend if router is not None else None
         with self._lock:
             progress = self._progress
             deck_page = self._deck_page
@@ -404,7 +423,8 @@ class PresentationManager:
             extra = {
                 "dry_run": self._dry_run,
                 "voice_paused": self._voice_paused,
-                "bridge_sticky": self._bridge_sticky,
+                "backend": selected_backend,
+                "bridge_sticky": selected_backend == "html",
             }
         merged = self._get_merged_cached()
         waiting = progress + 1
@@ -501,6 +521,8 @@ class PresentationManager:
                 self._progress = last
             self._near_miss = None
             self._near_miss_streak = {}
+            self._manual_suppress_until = 0.0
+            self._manual_reobserve_pending = False
             self._drift_ticks = 0
             self._drift_page = None
         waiting = self._progress + 1
@@ -509,13 +531,25 @@ class PresentationManager:
         page_s = f"实际页 {self._deck_page}" if self._deck_page is not None else "页码未锚定(等轮询)"
         return True, f"已同步: 重载 {len(merged)} 段台词, {page_s}, {waiting_txt}"
 
-    def on_manual_jump(self, page=None):
-        """手动步进/跳页后同步进度锚: page 已知则把全局页码进度锚到该页,
-        并把翻过的页里未命中的段标记跳过; page 未知则仅清漂移计数。"""
+    def on_manual_jump(self, page=None, suppress_s=2.5):
+        """Adopt observed manual navigation; suppress voice while awaiting a report."""
+        observed = None
+        if page is None:
+            try:
+                observed = self._actual_state(probe_com=True)
+            except Exception:
+                logger.debug("Manual page observation failed", exc_info=True)
         with self._lock:
-            if page:
-                self._deck_page = int(page)
-                self._skip_segments_behind(int(page))
+            obs_page = int(observed[0]) if observed and observed[0] else None
+            if page is not None or (obs_page is not None and obs_page != self._deck_page):
+                page = int(page) if page is not None else obs_page
+                self._deck_page = page
+                self._skip_segments_behind(page)
+                self._manual_suppress_until = 0.0
+                self._manual_reobserve_pending = False
+            else:
+                self._manual_suppress_until = time.monotonic() + suppress_s
+                self._manual_reobserve_pending = True
             self._drift_ticks = 0
             self._drift_page = None
 
@@ -594,7 +628,9 @@ class PresentationManager:
                     else:
                         self._drift_page = page
                         self._drift_ticks = 1
-                    if self._drift_ticks >= DRIFT_CONFIRM_TICKS:
+                    if self._manual_reobserve_pending or self._drift_ticks >= DRIFT_CONFIRM_TICKS:
+                        self._manual_reobserve_pending = False
+                        self._manual_suppress_until = 0.0
                         logger.info(f"[演示] 实际页 第{page}页 与进度 "
                                     f"{ref if ref is not None else '未锚定'} 不一致, "
                                     f"采纳为全局页码进度")
@@ -718,7 +754,7 @@ class PresentationManager:
 
     # --- 锚点匹配 (识别管线回调) ---
 
-    def handle_live_text(self, live_text: str, username: str = None):
+    def handle_live_text(self, live_text: str, username: str = None, commit: bool = True):
         """流式字幕的锚点先行命中 (2pass pass-1): 关键词完整出现在当前句
         增量文本中即视为该段已念到, 立即跳转 —— 不等断句/SenseVoice/声纹。
 
@@ -731,6 +767,8 @@ class PresentationManager:
         """
         with self._lock:
             if not self._active or self._voice_paused or self._dry_run:
+                return None
+            if not self._dry_run and time.monotonic() < self._manual_suppress_until:
                 return None
             window = self._window
             deck = self._deck_page
@@ -754,7 +792,10 @@ class PresentationManager:
             with self._lock:
                 if not self._active:
                     return None
-                seg_hit = self._commit_hit_locked(idx, seg)
+                if idx <= self._progress:
+                    return None
+                seg_hit = (self._commit_hit_locked(idx, seg) if commit
+                           else dict(seg, position=idx))
             seg_hit["live"] = True
             logger.info(f"[演示] 流式锚点先行命中 段{idx + 1}/{len(segs)} "
                         f"「{seg['anchor'][:16]}…」-> 第{seg_hit['page']}页 "
@@ -762,7 +803,7 @@ class PresentationManager:
             return seg_hit
         return None
 
-    def handle_text(self, text: str, username: str = None):
+    def handle_text(self, text: str, username: str = None, commit: bool = True):
         """全段扫描匹配: 每段按自己的阈值判断, 取最高分命中。
 
         - 只认关键词、不区分说话人 (username 仅兼容签名);
@@ -784,6 +825,8 @@ class PresentationManager:
                 return False, None
             if self._voice_paused:
                 return False, None  # 导播屏暂停语音跟页
+            if not self._dry_run and time.monotonic() < self._manual_suppress_until:
+                return False, None
             window = self._window
             deck = self._deck_page
             waiting_idx = self._progress + 1
@@ -867,7 +910,10 @@ class PresentationManager:
         with self._lock:
             if not self._active:
                 return False, None
-            seg = self._commit_hit_locked(seg["position"], seg)
+            if seg["position"] <= self._progress:
+                return False, None
+            if self._dry_run or commit:
+                seg = self._commit_hit_locked(seg["position"], seg)
             stats = self._dry_run_stats
             if stats is not None:
                 pos = seg["position"]

@@ -95,3 +95,19 @@ GUI启动补查：--no-server 测试进程已创建本地窗口，但Computer Us
   1. `HongwaiP0` 仅用于 P0 传输/解码/清晰度验证；P1 导播输出改为原生 Rust `FrameDistributor` + Win32 无边框独立输出窗口（D3D11/WGPU 合成），不再投入 Flutter 多窗口产品化。
   2. 进程拓扑由 3 进程简化为 2 进程（`Director` 统筹控制权权威、视频引擎、本地控制 API 与 HTML 桥；`Recognition` Python 进程只负责识别证据与提案），去掉跨进程租约/离线锁复杂度。
   3. 后续按 `docs/ARCHITECTURE_V2.md` 第 3 节小颗粒度切片（Slice 1..9）逐片实施与逐片验收。
+
+## 2026-12-04 MASTER_PLAN_V2 全切片（A1–F3）软件交付与本机验收
+
+以 `docs/MASTER_PLAN_V2.md` 双方批准（Antigravity + Codex Round 3 APPROVE）为交付基线，A1–F3 软件切片已落地；下列是软件范围完成记录，不表示现场硬件全部通过。
+
+- A1–A4：冻结协议/权威向量、隔离接收接口、Python/Rust 控制权一致性与 stack/standalone 模式边界；自动 IR 纳入提交/回执和不可逆发送窗语义。
+- B1–B3：纯 std 合成内核、锁定 runtime 依赖、凭据保护与独立 Win32 输出窗口、D3D11/GDI 呈现及本机窗口生命周期验证。可选 B4（GPU 着色器合成/NV12 直出）不属于已完成必选切片，仅在真实四路性能证据触发后实施。
+- C1–C4：HTTP/WS 鉴权与协议负向验证、来源/布局/绑定/预览 API、版本化 RustDesk DLL ABI、SessionPool 重连 epoch 与资源回收。软件/协议测试不证明无线实屏性能。
+- D1–D4：独立 HTML Origin/专用 bridge_token/ACK、固定文稿身份与防歧义、持久 STA COM worker、Recognition 观测与终态回执闭环；mock COM 不等同真实 PowerPoint 放映验收。
+- E1–E3：导播控制台/绑定向导、带采集时间的新鲜声纹证据、speaker_video_bindings 与 off/shadow/live、评测工具；合成 500 片段仅验证评测管道，不能满足 P3 真实语料闸门。
+- F1–F2：双服务监督/会话轮换/脱敏日志、真实双进程自动故障注入验证面、快照优先迁移与回滚。双进程自动化验证不等同八小时真实会场稳定性。
+- F3：新增 `scripts/generate_compliance_manifest.py`、`docs/p4/compliance-manifest.json`、`tests/unit/test_compliance_manifest.py` 与 `docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md`；清单固定源码身份/协议与锁文件哈希/依赖清单，明确动态加载 librustdesk.dll 不规避 AGPL-3.0 对应源码、补丁、构建说明及通知义务。生成器不采集运行令牌、远程 URL 或本地凭据。
+
+验证分层：软件回归、共享协议向量、本机窗口生命周期、双进程自动故障注入分别提供软件层证据；本条记录不将历史验证或本机能力扩大为物理现场通过，也不声称本次重跑了全仓库 Rust/Python/双进程套件。F3 本次命令与结果以交付报告为准：清单 `--verify` 和专用单测。
+
+**待现场执行**：Windows/macOS 无线 1→2→4 路 1080p30、三台物理电视加操作屏绑定/热插拔、真实 PowerPoint COM 和独立 HTML 窗、真实麦克风 >=500 片段（corpus_kind=real）P3 闸门、真实串口红外急停提交点、8 小时压测及全流程彩排。全部依 `docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md` 留证并签署 Go/No-Go；目前仍 Pending，软件交付完成不代表硬件验收完成或已获发布许可。

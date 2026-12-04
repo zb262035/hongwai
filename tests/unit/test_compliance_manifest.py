@@ -1,0 +1,102 @@
+﻿"""Release metadata integrity and explicit field-acceptance boundaries."""
+import json
+from pathlib import Path
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts.generate_compliance_manifest import ROOT, generate_manifest, locked_packages, main
+
+
+class ComplianceManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.manifest = generate_manifest()
+
+    def test_generated_manifest_schema_and_current_metadata(self):
+        path = ROOT / 'docs/p4/compliance-manifest.json'
+        self.assertTrue(path.is_file())
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(saved, self.manifest)
+        self.assertEqual(saved['schema_version'], 1)
+        self.assertEqual(set(saved), {'schema_version', 'workspace', 'rustdesk_p0', 'director',
+                                     'director_runtime', 'sender_distribution_policy', 'verification_boundary'})
+        for value in (saved['workspace']['plan_commit'], saved['workspace']['protocol_commit'],
+                      saved['rustdesk_p0']['head_commit'], saved['rustdesk_p0']['hbb_common_commit']):
+            self.assertRegex(value, r'^[0-9a-f]{40}$')
+        self.assertTrue(saved['workspace']['branch'])
+        self.assertTrue(saved['rustdesk_p0']['branch'])
+        hashes = list(saved['workspace']['sha256'].values()) + list(saved['rustdesk_p0']['license_sha256'].values())
+        hashes += [saved['director']['cargo_toml_sha256'], saved['director_runtime']['cargo_toml_sha256'],
+                   saved['director_runtime']['cargo_lock_sha256']]
+        self.assertTrue(saved['rustdesk_p0']['license_sha256'])
+        for value in hashes:
+            self.assertRegex(value, r'^[0-9a-f]{64}$')
+        self.assertEqual(saved['rustdesk_p0']['modified_file_count'], len(saved['rustdesk_p0']['modified_files']))
+        self.assertTrue(saved['director']['pure_std'])
+        self.assertEqual(saved['director']['external_crate_count'], 0)
+
+    def test_complete_lock_inventory(self):
+        packages = self.manifest['director_runtime']['locked_crates']
+        text = (ROOT / 'director-runtime/Cargo.lock').read_text(encoding='utf-8')
+        expected = []
+        for block in text.split('[[package]]')[1:]:
+            expected.append((re.search(r'^name = "([^"]+)"', block, re.M)[1],
+                             re.search(r'^version = "([^"]+)"', block, re.M)[1]))
+        self.assertCountEqual([(p['name'], p['version']) for p in packages], expected)
+        self.assertEqual(packages, locked_packages())
+        self.assertIn('tokio', [p['name'] for p in packages if p['kind'] == 'external'])
+        self.assertIn('hongwai-director-runtime', [p['name'] for p in packages if p['kind'] == 'workspace'])
+
+    def test_license_and_honest_boundaries(self):
+        rust = self.manifest['rustdesk_p0']
+        self.assertEqual(rust['license'], 'AGPL-3.0')
+        statement = rust['distribution_obligations']
+        for phrase in ('dynamic loading of librustdesk.dll does NOT avoid', 'rustdesk-p0',
+                       'libs/hbb_common', 'director-runtime', 'source', 'patches', 'build instructions'):
+            self.assertIn(phrase, statement)
+        policy = self.manifest['sender_distribution_policy']
+        self.assertIn('unidirectional', policy['scope'])
+        self.assertGreaterEqual(len(policy['excluded']), 6)
+        self.assertIn('source offers', policy['notices_and_source_offer'])
+        boundary = self.manifest['verification_boundary']
+        self.assertEqual(boundary['field_status'], 'pending')
+        self.assertGreaterEqual(len(boundary['software_verified']), 4)
+        pending = ' '.join(boundary['pending_hardware_acceptance'])
+        for phrase in ('3 physical TVs', 'Wireless Windows/macOS', '500-clip', 'serial IR', 'PowerPoint COM', '8-hour'):
+            self.assertIn(phrase, pending)
+        self.assertIn('not fresh test receipts', boundary['evidence_scope'])
+
+    def test_verify_rejects_tampering_and_unsafe_output(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            output = str(Path(directory) / 'manifest.json')
+            self.assertEqual(main(['--output', output]), 0)
+            self.assertEqual(main(['--output', output, '--verify']), 0)
+            Path(output).write_text('{}', encoding='utf-8')
+            self.assertEqual(main(['--output', output, '--verify']), 1)
+        # Rejected before writing or invoking git.
+        with patch('scripts.generate_compliance_manifest.generate_manifest') as generate:
+            self.assertEqual(main(['--output', '../outside-manifest.json']), 1)
+            generate.assert_not_called()
+
+    def test_runbook_all_seven_field_gates(self):
+        path = ROOT / 'docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md'
+        self.assertTrue(path.is_file())
+        text = path.read_text(encoding='utf-8-sig')
+        gates = re.findall(r'^## ([1-7])\. (.+)$', text, re.M)
+        self.assertEqual([n for n, _ in gates], list('1234567'))
+        for phrase in ('前置安全检查', '1→2→4', '三台物理电视', 'PowerPoint COM', '500 片段', '串口红外', '8 小时'):
+            self.assertIn(phrase, text)
+        for section in re.split(r'^## [1-7]\. ', text, flags=re.M)[1:]:
+            self.assertIn('Go', section)
+            self.assertIn('No-Go', section)
+            self.assertIn('回滚', section)
+        for phrase in ('--source-dir', '--rollback', 'HONGWAI_P0_VIDEO', 'HONGWAI_P0_STREAM',
+                       '/api/outputs/physical', 'device_path', 'PendingRebind', 'bridge_token',
+                       'http://localhost:35891', 'field_gate_satisfied', 'corpus_kind', '0.005',
+                       'non_target_switches', 'switch_latency_p95_ms', '不可逆提交点', 'Stop-Process', 'disarmed'):
+            self.assertIn(phrase, text)
+
+
+if __name__ == '__main__':
+    unittest.main()

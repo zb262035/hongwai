@@ -2,6 +2,8 @@
 
 import difflib
 import logging
+import os
+from typing import Optional
 import threading
 import time
 
@@ -80,8 +82,22 @@ def _office_processes_uncached():
     return found
 
 
+def canonical_deck_id(pres) -> tuple[Optional[str], bool]:
+    """Use document paths, never application focus, as saved deck identity."""
+    full_name = str(pres.FullName or "")
+    name = str(pres.Name or "")
+    if "\\" in full_name or "/" in full_name:
+        return os.path.normcase(os.path.abspath(full_name)), True
+    return f"unsaved:{name}", False
+
+
 class PPTManager:
-    def __init__(self):
+    def __init__(self, *, require_saved_or_bound=True, window_placement_hook=None):
+        self._bound_deck_id = None
+        self.require_saved_or_bound = require_saved_or_bound
+        # MoveWindow-compatible hook: (hwnd, x, y, width, height, repaint).
+        self._window_placement_hook = window_placement_hook
+        self._command_deck_id = None
         self._bindings_cache = {}    # username -> (bindings, timestamp)
         self._cache_ttl = PPT_CACHE_TTL
         self._cache_lock = threading.Lock()
@@ -341,260 +357,224 @@ class PPTManager:
 
     # --- 动画步进控制 (放映状态下, "步"= 一次鼠标点击触发的动画组) ---
 
-    def _get_show_view(self, ppt):
-        """取当前放映视图; 未放映返回 None。"""
-        try:
-            if ppt.SlideShowWindows.Count > 0:
-                return ppt.SlideShowWindows(1).View
-        except Exception:
-            pass
-        return None
+    @property
+    def bound_deck_id(self) -> Optional[str]:
+        return self._bound_deck_id
 
-    def _get_edit_view(self, ppt):
-        """取编辑视图 (普通/编辑模式) 的当前 View; 无打开文稿或无活动窗口返回 None。
-        WPS 演示常见"不开放映直接在编辑模式讲"的用法, 页码检测与跳页都走这里。"""
-        try:
-            if ppt.Presentations.Count > 0:
-                win = ppt.ActiveWindow
-                if win is not None:
-                    return win.View
-        except Exception:
-            pass
-        return None
+    def bind_deck(self, deck_id: Optional[str]) -> Optional[str]:
+        self._bound_deck_id = deck_id
+        self._last_cmd = {"page": 0, "ts": 0.0}
+        return deck_id
 
-    def _edit_current_page(self, ppt):
-        """编辑视图当前页码; 取不到返回 None。"""
-        try:
-            return int(self._get_edit_view(ppt).Slide.SlideIndex)
-        except Exception:
-            return None
+    @staticmethod
+    def _items(collection):
+        return [collection(i) for i in range(1, int(collection.Count) + 1)]
 
-    def next_step(self):
-        """前进一步 (一个动画组或下一页), 等价演示时点一下鼠标。
-        编辑模式下等价于切到下一页。"""
-        with self._ppt_com(allow_launch=True) as ppt:
-            view = self._get_show_view(ppt) if ppt else None
-            if view is not None:
+    @staticmethod
+    def _same_owner(owner, records):
+        # Identity first; COM can expose different Python wrappers for one document.
+        matches = [r for r in records if r["presentation"] is owner]
+        if not matches:
+            deck_id, saved = canonical_deck_id(owner)
+            matches = [r for r in records if r["deck_id"] == deck_id]
+        if not matches:
+            matches = [r for r in records
+                       if r["name"].casefold() == str(owner.Name).casefold()]
+        return matches[0] if len(matches) == 1 else None
+
+    def _open_targets(self, ppt):
+        records = []
+        for pres in self._items(ppt.Presentations):
+            deck_id, saved = canonical_deck_id(pres)
+            records.append(dict(presentation=pres, deck_id=deck_id, name=str(pres.Name),
+                                full_name=str(pres.FullName), saved=saved,
+                                has_slideshow=False, slideshow_hwnd=None, window=None))
+        for window in self._items(ppt.SlideShowWindows):
+            record = self._same_owner(window.Presentation, records)
+            if record is not None:
+                if record["window"] is not None:
+                    raise RuntimeError("ambiguous_slideshow_windows")
+                record["window"] = window
+                record["has_slideshow"] = True
                 try:
-                    cur = None
-                    try:
-                        cur = int(view.Slide.SlideIndex)
-                    except Exception:
-                        pass
-                    view.Next()
-                    if cur is not None:
-                        self._note_cmd_page(cur + 1)
-                    return True, "已前进一步"
-                except Exception as e:
-                    return False, f"步进失败: {e}"
-            if ppt is not None:
-                cur = self._effective_page(self._edit_current_page(ppt))
-                if cur is not None:
-                    try:
-                        total = int(ppt.ActivePresentation.Slides.Count)
-                    except Exception:
-                        total = cur
-                    if cur >= total:
-                        return False, "已是最后一页"
-                    self._get_edit_view(ppt).GotoSlide(cur + 1)
-                    self._note_cmd_page(cur + 1)
-                    return True, f"已切到第 {cur + 1} 页（编辑模式）"
-            return False, "PPT 未在放映状态且无打开的文稿"
-
-    def prev_step(self):
-        """后退一步。编辑模式下等价于切到上一页。"""
-        with self._ppt_com(allow_launch=True) as ppt:
-            view = self._get_show_view(ppt) if ppt else None
-            if view is not None:
-                try:
-                    cur = None
-                    try:
-                        cur = int(view.Slide.SlideIndex)
-                    except Exception:
-                        pass
-                    if cur == 1:
-                        return False, "已是第一页"
-                    view.Previous()
-                    if cur:
-                        self._note_cmd_page(cur - 1)
-                    return True, "已后退一步"
-                except Exception as e:
-                    return False, f"步退失败: {e}"
-            if ppt is not None:
-                cur = self._effective_page(self._edit_current_page(ppt))
-                if cur is not None:
-                    if cur <= 1:
-                        return False, "已是第一页"
-                    self._get_edit_view(ppt).GotoSlide(cur - 1)
-                    self._note_cmd_page(cur - 1)
-                    return True, f"已切到第 {cur - 1} 页（编辑模式）"
-            return False, "PPT 未在放映状态且无打开的文稿"
-
-    def goto_state(self, page, click=0):
-        """精确跳转到 (第 page 页, 第 click 步动画)。
-        click=0 表示到页即止; 越界步数自动钳制到该页最大步数。"""
-        try:
-            page = int(page)
-            click = int(click or 0)
-        except (TypeError, ValueError):
-            return False, f"Invalid target: page={page}, click={click}"
-        if page < 1:
-            return False, f"Page must be >= 1, got {page}"
-        if click < 0:
-            click = 0
-
-        with self._ppt_com(allow_launch=True) as ppt:
-            if ppt is None:
-                return False, "PowerPoint 未运行"
-            try:
-                slide_count = ppt.ActivePresentation.Slides.Count
-            except Exception:
-                slide_count = None
-            if slide_count and page > slide_count:
-                return False, f"Page {page} exceeds slide count ({slide_count})"
-
-            view = self._get_show_view(ppt)
-            if view is None:
-                # 无放映 (WPS 编辑模式常用): 直接在编辑视图切页, 动画步无意义忽略
-                edit = self._get_edit_view(ppt)
-                if edit is None:
-                    return False, "PPT 未在放映状态且无打开的文稿"
-                try:
-                    edit.GotoSlide(page)
-                    self._note_cmd_page(page)
-                    return True, f"已跳转到第 {page} 页（编辑模式）"
-                except Exception as e:
-                    return False, f"编辑模式跳页失败: {e}"
-
-            # 判断当前是否已在目标页: 是则只调步数, 避免整页重播
-            try:
-                current_slide = view.Slide.SlideIndex
-            except Exception:
-                current_slide = None
-
-            if current_slide != page:
-                view.GotoSlide(page)
-            if click > 0:
-                try:
-                    max_click = int(view.GetClickCount())
-                    click = min(click, max_click)
-                except Exception:
-                    max_click = None  # 旧版本无 GetClickCount: 逐步推进兜底
-                try:
-                    view.GotoClick(click)
-                except Exception:
-                    # GotoClick 不可用时: 相对当前步数逐步 Next 推进
-                    if max_click is None:
-                        try:
-                            cur = int(view.GetClickIndex())
-                        except Exception:
-                            cur = 0
-                        for _ in range(max(0, click - cur)):
-                            view.Next()
-            self._note_cmd_page(page)
-            return True, f"已跳转到第 {page} 页第 {click} 步"
-
-    def jump_to_page(self, page_number):
-        logger.info(f"[PPTManager] jump_to_page: {page_number}")
-        try:
-            page = int(page_number)
-        except Exception:
-            return False, f"Invalid page number: {page_number}"
-
-        if page < 1:
-            return False, f"Page number must be >= 1, got {page}"
-
-        with self._ppt_com(allow_launch=True) as ppt:
-            if ppt is None:
-                return False, "PowerPoint is not running or no presentation is open"
-            try:
-                if ppt.SlideShowWindows.Count > 0:
-                    # Validate page against actual slide count
-                    try:
-                        slide_count = ppt.ActivePresentation.Slides.Count
-                        if page > slide_count:
-                            return False, f"Page {page} exceeds slide count ({slide_count})"
-                    except Exception:
-                        pass
-                    target = None
-                    for i in range(1, ppt.SlideShowWindows.Count + 1):
-                        try:
-                            sw = ppt.SlideShowWindows(i)
-                            if sw.Active:
-                                target = sw
-                                break
-                        except Exception:
-                            continue
-                    if target is None:
-                        target = ppt.SlideShowWindows(1)
-                    target.View.GotoSlide(page)
-                    self._note_cmd_page(page)
-                    return True, f"Jumped to slide {page}"
-                elif ppt.Presentations.Count > 0:
-                    pres = ppt.Presentations(1)
-                    if pres.SlideShowWindow:
-                        pres.SlideShowWindow.View.GotoSlide(page)
-                        self._note_cmd_page(page)
-                        return True, f"Jumped to slide {page} (slideshow)"
-                    # 编辑模式 (WPS 常用): 直接在编辑视图切页, 不强行拉起放映
-                    try:
-                        slide_count = int(pres.Slides.Count)
-                        if page > slide_count:
-                            return False, f"Page {page} exceeds slide count ({slide_count})"
-                    except Exception:
-                        pass
-                    try:
-                        ppt.ActiveWindow.View.GotoSlide(page)
-                        self._note_cmd_page(page)
-                        return True, f"Jumped to slide {page} (edit mode)"
-                    except Exception as e:
-                        return False, f"Edit-mode jump failed: {e}"
-            except Exception as e:
-                logger.error(f"PPT COM error: {e}")
-                return False, f"PPT COM error: {e}"
-            return False, "PowerPoint is not running or no presentation is open"
-
-    def get_status(self):
-        # 状态查询绝不启动 PowerPoint (每秒轮询会造出幽灵进程)
-        with self._ppt_com(allow_launch=False) as ppt:
-            if ppt is None:
-                return {"running": False}
-            try:
-                result = {
-                    "running": True,
-                    "presentation_count": ppt.Presentations.Count,
-                    "slideshow_active": ppt.SlideShowWindows.Count > 0
-                }
-                # Extract active presentation details
-                try:
-                    pres = ppt.ActivePresentation
-                    result["presentation_name"] = pres.Name
-                    result["total_slides"] = pres.Slides.Count
+                    record["slideshow_hwnd"] = int(window.HWND) or None
                 except Exception:
                     pass
-                # Extract current slide position during slideshow
-                if result.get("slideshow_active"):
+        return records
+
+    def list_open_presentations(self) -> list[dict]:
+        with self._ppt_com(allow_launch=False) as ppt:
+            if ppt is None:
+                return []
+            return [{k: v for k, v in r.items() if k not in ("presentation", "window")}
+                    for r in self._open_targets(ppt)]
+
+    def _resolve_bound_target(self, ppt_app, *, require_slideshow=False):
+        if ppt_app is None:
+            return None, "bound_deck_not_open" if self._bound_deck_id else "no_presentation_open"
+        try:
+            records = self._open_targets(ppt_app)
+            binding = self._bound_deck_id
+            if binding is not None:
+                matches = [r for r in records if r["deck_id"] == binding]
+                if not matches:
+                    matches = [r for r in records if r["name"].casefold() == binding.casefold()]
+                if not matches:
+                    return None, "bound_deck_not_open"
+                if len(matches) > 1:
+                    return None, "ambiguous_bound_deck"
+                target = matches[0]
+            else:
+                if not records:
+                    return None, "no_presentation_open"
+                if len(records) > 1:
+                    return None, "ambiguous_open_presentations: bind a deck explicitly"
+                target = records[0]
+            if (not target["saved"] and self.require_saved_or_bound
+                    and binding != target["deck_id"]):
+                return None, "unsaved_deck_requires_explicit_binding"
+            if require_slideshow and not target["has_slideshow"]:
+                return None, "slideshow_not_running"
+            if self._command_deck_id != target["deck_id"]:
+                self._last_cmd = {"page": 0, "ts": 0.0}
+                self._command_deck_id = target["deck_id"]
+            return target, None
+        except Exception as exc:
+            return None, f"target_resolution_failed: {exc}"
+
+    def _target_view(self, target):
+        if target["window"] is not None:
+            return target["window"].View
+        # Never use Application.ActiveWindow: it may belong to another deck.
+        windows = self._items(target["presentation"].Windows)
+        return windows[0].View if windows else None
+
+    def _step(self, direction):
+        with self._ppt_com(allow_launch=True) as ppt:
+            target, error = self._resolve_bound_target(ppt)
+            if error:
+                return False, error
+            try:
+                view = self._target_view(target)
+                if view is None:
+                    return False, "no_presentation_window"
+                if target["has_slideshow"]:
+                    (view.Next if direction > 0 else view.Previous)()
+                else:
+                    page = self._effective_page(int(view.Slide.SlideIndex)) + direction
+                    if not 1 <= page <= int(target["presentation"].Slides.Count):
+                        return False, "page_out_of_range"
+                    view.GotoSlide(page)
+                    self._note_cmd_page(page)
+                return True, "Step sent"
+            except Exception as exc:
+                return False, f"PPT COM error: {exc}"
+
+    def next_step(self):
+        return self._step(1)
+
+    def prev_step(self):
+        return self._step(-1)
+
+    def goto_state(self, page, click=0):
+        try:
+            page, click = int(page), max(0, int(click or 0))
+        except (TypeError, ValueError):
+            return False, "Invalid target"
+        with self._ppt_com(allow_launch=True) as ppt:
+            target, error = self._resolve_bound_target(ppt)
+            if error:
+                return False, error
+            try:
+                total = int(target["presentation"].Slides.Count)
+                if not 1 <= page <= total:
+                    return False, f"Page {page} outside slide count ({total})"
+                view = self._target_view(target)
+                if view is None:
+                    return False, "no_presentation_window"
+                if not target["has_slideshow"] or int(view.Slide.SlideIndex) != page:
+                    view.GotoSlide(page)
+                if click and target["has_slideshow"]:
                     try:
-                        sw = ppt.SlideShowWindows(1)
-                        try:
-                            result["current_slide"] = sw.View.CurrentShowPosition
-                        except (AttributeError, Exception):
-                            result["current_slide"] = sw.View.Slide.SlideIndex
-                        # 动画步进度 (步 = 点击触发的动画组)
-                        try:
-                            result["click_index"] = int(sw.View.GetClickIndex())
-                            result["click_count"] = int(sw.View.GetClickCount())
-                        except Exception:
-                            pass
+                        click = min(click, int(view.GetClickCount()))
                     except Exception:
                         pass
-                # 无放映时的编辑模式当前页 (WPS 演示"不开放映直接讲"的用法):
-                # 漂移对齐/排练翻页事件依赖这个页码
-                if not result.get("slideshow_active"):
-                    page = self._edit_current_page(ppt)
-                    if page is not None:
-                        result["current_slide"] = page
-                        result["edit_mode"] = True
+                    try:
+                        view.GotoClick(click)
+                    except Exception:
+                        # Relative advancement requires an observed starting step.
+                        try:
+                            current = int(view.GetClickIndex())
+                        except Exception:
+                            return False, "click_index_unavailable"
+                        if current > click:
+                            return False, "goto_click_unavailable"
+                        for _ in range(click - current):
+                            view.Next()
+                self._note_cmd_page(page)
+                return True, f"Jump sent to slide {page}, step {click}"
+            except Exception as exc:
+                return False, f"PPT COM error: {exc}"
+
+    def jump_to_page(self, page_number):
+        return self.goto_state(page_number)
+
+    def place_slideshow_on_rect(self, x: int, y: int, width: int, height: int,
+                                *, dpi: int = 96) -> tuple[bool, str]:
+        if width <= 0 or height <= 0 or dpi <= 0:
+            return False, "invalid_rectangle_or_dpi"
+        with self._ppt_com(allow_launch=False) as ppt:
+            target, error = self._resolve_bound_target(ppt, require_slideshow=True)
+            if error:
+                return False, error
+            try:
+                hwnd = target["slideshow_hwnd"]
+                if hwnd:
+                    try:
+                        hook = self._window_placement_hook
+                        if hook is None:
+                            import win32gui
+                            hook = win32gui.MoveWindow
+                        result = hook(hwnd, x, y, width, height, True)
+                        if result is not False:
+                            return True, "Slideshow placed (physical pixels)"
+                    except Exception:
+                        pass
+                window = target["window"]
+                scale = 72.0 / dpi
+                window.Left, window.Top = x * scale, y * scale
+                window.Width, window.Height = width * scale, height * scale
+                return True, "Slideshow placed (points)"
+            except Exception as exc:
+                return False, f"Slideshow placement failed: {exc}"
+
+    def get_status(self):
+        with self._ppt_com(allow_launch=False) as ppt:
+            target, error = self._resolve_bound_target(ppt)
+            result = dict(running=ppt is not None, current_slide=None, total_slides=None,
+                          click_index=None, presentation_name=None, deck_id=None,
+                          bound_deck_id=self._bound_deck_id, full_name=None, saved=None,
+                          slideshow_hwnd=None, ambiguity_error=error, slideshow_active=False)
+            if error:
                 return result
-            except Exception as e:
-                return {"running": False, "error": str(e)}
+            result.update({k: target[k] for k in
+                           ("deck_id", "full_name", "saved", "slideshow_hwnd")})
+            result.update(presentation_name=target["name"],
+                          total_slides=int(target["presentation"].Slides.Count),
+                          presentation_count=int(ppt.Presentations.Count),
+                          slideshow_active=target["has_slideshow"])
+            try:
+                view = self._target_view(target)
+                result["current_slide"] = int(view.Slide.SlideIndex)
+                if target["has_slideshow"]:
+                    for key, method in (("click_index", "GetClickIndex"),
+                                        ("click_count", "GetClickCount")):
+                        try:
+                            result[key] = int(getattr(view, method)())
+                        except Exception:
+                            pass
+                else:
+                    result["edit_mode"] = True
+            except Exception:
+                pass
+            return result

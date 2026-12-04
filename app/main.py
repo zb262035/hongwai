@@ -129,6 +129,10 @@ prompt_manager = PromptManager()
 ir_code_manager = IRCodeManager(serial_manager)
 voiceprint_manager = VoiceprintManager(user_manager)
 presentation_manager = PresentationManager()
+from app.control.speaker_tracker import SpeakerTracker
+from app.control.speaker_video import SpeakerVideoController
+
+director_client = None
 remote_ir_authorizer = None
 if RUNTIME_MODE == RuntimeMode.STANDALONE:
     ppt_manager = PPTManager()
@@ -155,6 +159,11 @@ listen_manager.set_managers(user_manager, voiceprint_manager,
 listen_manager._presentation_router = presentation_router
 listen_manager._control_authority = control_authority
 listen_manager._remote_ir_authorizer = remote_ir_authorizer
+
+speaker_tracker = SpeakerTracker(max_evidence_age_s=5.0)
+speaker_video_controller = SpeakerVideoController(
+    director_client=director_client if RUNTIME_MODE == RuntimeMode.STACK else None)
+listen_manager.set_speaker_tracker(speaker_tracker, on_decision=speaker_video_controller.handle_decision)
 
 # Note: set_managers will be called in lifespan to ensure correct instance
 
@@ -262,7 +271,8 @@ async def lifespan(app):
     set_managers(serial_manager, user_manager, prompt_manager, ir_code_manager,
                  voiceprint_manager, listen_manager, ppt_manager, presentation_manager,
                  html_ppt_manager, presentation_router, control_authority=control_authority,
-                 runtime_mode=RUNTIME_MODE)
+                 runtime_mode=RUNTIME_MODE, speaker_tracker=speaker_tracker,
+                 speaker_video=speaker_video_controller)
 
     # 启动即开日志广播器: 不必等首个 /ws/logs 客户端, 也避免懒启动时的积压回放
     await _ensure_log_broadcaster()

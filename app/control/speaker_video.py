@@ -1,0 +1,63 @@
+﻿"""Immediate speaker/video policy. No pending switches, retries, or replay state."""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import threading
+import time
+from uuid import uuid4
+
+from app import storage
+from app.control.director_client import _fence_fields
+from app.control.speaker_tracker import IdentityEvidence, SpeakerDecision
+
+
+class SpeakerVideoController:
+    def __init__(self, director_client=None, shadow_log_path=None, ttl_ms: int = 3000,
+                 clock=time.monotonic):
+        self.director_client = director_client
+        self.shadow_log_path = Path(shadow_log_path or Path(__file__).resolve().parents[2] / 'data/logs/speaker_video_shadow.jsonl')
+        self.ttl_ms = ttl_ms
+        self.clock = clock
+        self._log_lock = threading.Lock()
+
+    def handle_decision(self, evidence: IdentityEvidence, decision: SpeakerDecision) -> dict:
+        mode = storage.get_auto_video_mode()
+        if mode == 'off':
+            return {'mode': 'off', 'action': 'ignored', 'reason': 'mode_off'}
+        if not decision.switched or not decision.current_speaker:
+            return {'mode': mode, 'action': 'noop', 'reason': decision.reason}
+        binding = storage.get_speaker_video_binding(decision.current_speaker)
+        if not binding or not binding['enabled']:
+            return {'mode': mode, 'action': 'noop', 'reason': 'unbound_or_disabled'}
+        latency_ms = max(0.0, (self.clock() - evidence.ended_at) * 1000.0)
+        capture_age_ms = max(0, int(round(latency_ms)))
+        if mode == 'shadow':
+            record = {'ts': datetime.now(timezone.utc).isoformat(), 'mode': mode,
+                      'evidence_id': decision.evidence_id, 'audio_id': evidence.audio_id,
+                      'speaker': decision.current_speaker, 'previous_speaker': decision.previous_speaker,
+                      'source_id': binding['source_id'], 'top1_score': evidence.top1_score,
+                      'top2_score': evidence.top2_score, 'margin': evidence.effective_margin,
+                      'latency_ms': round(latency_ms, 2), 'would_switch': True, 'reason': decision.reason}
+            with self._log_lock:
+                self.shadow_log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.shadow_log_path.open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
+            return {'mode': mode, 'action': 'shadow', 'reason': decision.reason}
+        client = self.director_client
+        if client is None:
+            return {'mode': mode, 'action': 'rejected', 'reason': 'director_unavailable'}
+        try:
+            fields = _fence_fields(client, 'program', self.ttl_ms)
+            proposal = {'request_id': uuid4().hex, 'target': 'program', 'source': 'auto',
+                        'action_kind': 'select_source', 'desired_state': {'source_id': binding['source_id']},
+                        'utterance_id': evidence.audio_id, 'evidence_id': decision.evidence_id,
+                        'ttl_ms': self.ttl_ms, 'capture_age_ms': capture_age_ms, **fields}
+            receipt = (client.submit_proposal(proposal) if hasattr(client, 'submit_proposal')
+                       else client(proposal))
+            status = receipt.get('status', 'unknown')
+            if status not in ('completed', 'rejected', 'failed', 'unknown', 'director_unreachable'):
+                status = 'unknown'
+            # Return only status: never echo arbitrary remote payloads or exceptions.
+            return {'mode': mode, 'action': status, 'status': status}
+        except Exception:
+            return {'mode': mode, 'action': 'director_unreachable', 'status': 'director_unreachable'}

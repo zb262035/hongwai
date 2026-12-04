@@ -1,0 +1,237 @@
+﻿"""E3 persistence, authenticated configuration, immediate policy and replay gates."""
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from app import storage
+from app.api import routes
+from app.control import RuntimeMode
+from app.control.speaker_tracker import IdentityEvidence, SpeakerTracker
+from app.control.speaker_video import SpeakerVideoController
+from app.control_access import AccessPolicy, ControlAccessMiddleware
+from scripts.eval_speaker_video import evaluate_dataset, generate_synthetic
+
+
+class DatabaseCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        storage._close_connection()
+        self.db_patch = patch.object(storage, 'DB_PATH', str(Path(self.temp.name) / 'test.db'))
+        self.db_patch.start()
+        storage.init_db()
+        storage.add_user('alice')
+        storage.add_user('bob')
+
+    def tearDown(self):
+        storage.close_all_connections()
+        storage._local.conn = None
+        self.db_patch.stop()
+        self.temp.cleanup()
+
+
+class PersistenceTests(DatabaseCase):
+    def test_crud_and_cascade(self):
+        self.assertEqual(storage.get_speaker_video_bindings(), [])
+        self.assertIsNone(storage.get_speaker_video_binding('alice'))
+        storage.upsert_speaker_video_binding('bob', 'b')
+        row = storage.upsert_speaker_video_binding('alice', 'a')
+        self.assertTrue(row['enabled'])
+        self.assertTrue(row['updated_at'])
+        self.assertEqual([r['username'] for r in storage.get_speaker_video_bindings()], ['alice', 'bob'])
+        self.assertFalse(storage.upsert_speaker_video_binding('alice', 'a2', False)['enabled'])
+        storage.delete_user('alice')
+        self.assertIsNone(storage.get_speaker_video_binding('alice'))
+        self.assertTrue(storage.delete_speaker_video_binding('bob'))
+        self.assertFalse(storage.delete_speaker_video_binding('bob'))
+
+    def test_modes_and_validation(self):
+        self.assertEqual(storage.get_auto_video_mode(), 'off')
+        for mode in ('shadow', 'live', 'off'):
+            self.assertEqual(storage.set_auto_video_mode(mode), mode)
+            self.assertEqual(storage.get_auto_video_mode(), mode)
+        with self.assertRaises(ValueError): storage.set_auto_video_mode('auto')
+        storage.set_setting('auto_video_mode', 'corrupt')
+        self.assertEqual(storage.get_auto_video_mode(), 'off')
+        for source in ('', '  ', 'a\nb', 'a\x00b', 'a\x7fb'):
+            with self.assertRaises(ValueError): storage.upsert_speaker_video_binding('alice', source)
+        with self.assertRaises(ValueError): storage.upsert_speaker_video_binding('missing', 'a')
+
+
+class RouteTests(DatabaseCase):
+    def test_authenticated_crud_in_both_modes(self):
+        saved = dict(routes._managers)
+        app = FastAPI()
+        app.include_router(routes.router)
+        policy = AccessPolicy([])
+        policy.initialize('t' * 40)
+        app.add_middleware(ControlAccessMiddleware, policy=policy)
+        try:
+            with TestClient(app) as client:
+                headers = {'Authorization': 'Bearer ' + 't' * 40}
+                for mode in (RuntimeMode.STANDALONE, RuntimeMode.STACK):
+                    routes.set_managers(*([None] * 7), runtime_mode=mode, speaker_tracker=SpeakerTracker())
+                    routes.invalidate_cache('get_speaker_video_bindings')
+                    for method, path, body in (
+                        ('GET', '/api/speaker_video/bindings', None),
+                        ('PUT', '/api/speaker_video/bindings/alice', {'source_id': 'a'}),
+                        ('DELETE', '/api/speaker_video/bindings/alice', None),
+                        ('PUT', '/api/speaker_video/mode', {'mode': 'shadow'})):
+                        self.assertEqual(client.request(method, path, json=body).status_code, 401)
+                    result = client.put('/api/speaker_video/bindings/alice', json={'source_id': 'a', 'enabled': True}, headers=headers)
+                    self.assertEqual(result.status_code, 200)
+                    self.assertEqual(result.json()['source_id'], 'a')
+                    result = client.get('/api/speaker_video/bindings', headers=headers).json()
+                    self.assertEqual(len(result['bindings']), 1)
+                    self.assertIsNotNone(result['tracker'])
+                    self.assertEqual(client.put('/api/speaker_video/mode', json={'mode': 'live'}, headers=headers).json(), {'mode': 'live'})
+                    self.assertEqual(client.get('/api/speaker_video/bindings', headers=headers).json()['mode'], 'live')
+                    self.assertEqual(client.put('/api/speaker_video/mode', json={'mode': 'bad'}, headers=headers).status_code, 400)
+                    self.assertEqual(client.put('/api/speaker_video/bindings/missing', json={'source_id': 'a'}, headers=headers).status_code, 400)
+                    for method in ('PUT', 'DELETE'):
+                        self.assertIn(client.request(method, '/api/speaker_video/bindings/..%5Cescape', json={'source_id': 'a'}, headers=headers).status_code, (400, 404))
+                    self.assertTrue(client.delete('/api/speaker_video/bindings/alice', headers=headers).json()['deleted'])
+        finally:
+            routes._managers.clear()
+            routes._managers.update(saved)
+            routes.invalidate_cache('get_speaker_video_bindings')
+
+
+class Director:
+    def __init__(self):
+        self.status = 'rejected'
+        self.reason = 'disarmed'
+        self.calls = []
+        self.fences = 0
+
+    def fetch_fence(self, ttl_ms):
+        self.fences += 1
+        return {'boot_epoch': 'boot', 'recognition_session_id': 'session',
+                'fence_id': f'fence-{self.fences}', 'target_generations': {'program': self.fences}}
+
+    def submit_proposal(self, proposal):
+        self.calls.append(proposal)
+        return {'status': self.status, 'reason': self.reason}
+
+
+class PolicyTests(DatabaseCase):
+    def setUp(self):
+        super().setUp()
+        self.now = 10.0
+        self.tracker = SpeakerTracker(confirm_hits=1, hold_s=0, clock=lambda: self.now)
+        self.evidence = IdentityEvidence('clip', 9.0, 9.8, 'alice', .9, .2)
+        self.decision = self.tracker.ingest(self.evidence)
+        self.director = Director()
+        self.log = Path(self.temp.name) / 'logs/audit.jsonl'
+        self.controller = SpeakerVideoController(self.director, self.log, clock=lambda: self.now)
+        storage.upsert_speaker_video_binding('alice', 'a')
+        storage.upsert_speaker_video_binding('bob', 'b')
+
+    def test_off(self):
+        self.assertEqual(self.controller.handle_decision(self.evidence, self.decision),
+                         {'mode': 'off', 'action': 'ignored', 'reason': 'mode_off'})
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.director.calls, [])
+
+    def test_shadow_exact_record(self):
+        storage.set_auto_video_mode('shadow')
+        self.controller.handle_decision(self.evidence, self.decision)
+        lines = self.log.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0])
+        self.assertTrue(record.pop('ts'))
+        self.assertEqual(record, {'mode': 'shadow', 'evidence_id': self.decision.evidence_id,
+            'audio_id': 'clip', 'speaker': 'alice', 'previous_speaker': None, 'source_id': 'a',
+            'top1_score': .9, 'top2_score': .2, 'margin': self.evidence.effective_margin,
+            'latency_ms': 200.0, 'would_switch': True, 'reason': 'confirmed_initial'})
+        self.assertEqual(self.director.calls, [])
+
+    def test_unbound_disabled_noop_and_unavailable(self):
+        for mode in ('shadow', 'live'):
+            storage.set_auto_video_mode(mode)
+            storage.upsert_speaker_video_binding('alice', 'a', False)
+            self.assertEqual(self.controller.handle_decision(self.evidence, self.decision)['reason'], 'unbound_or_disabled')
+            storage.delete_speaker_video_binding('alice')
+            self.assertEqual(self.controller.handle_decision(self.evidence, self.decision)['action'], 'noop')
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.director.calls, [])
+        storage.upsert_speaker_video_binding('alice', 'a')
+        self.controller.director_client = None
+        self.assertEqual(self.controller.handle_decision(self.evidence, self.decision)['reason'], 'director_unavailable')
+
+    def test_rejections_discarded_no_replay(self):
+        storage.set_auto_video_mode('live')
+        for reason in ('disarmed', 'locked'):
+            with self.subTest(reason=reason):
+                self.director.reason = reason
+                self.director.status = 'rejected'
+                count = len(self.director.calls)
+                self.assertEqual(self.controller.handle_decision(self.evidence, self.decision)['action'], 'rejected')
+                proposal = self.director.calls[-1]
+                self.assertEqual((proposal['target'], proposal['source'], proposal['action_kind']), ('program', 'auto', 'select_source'))
+                self.assertEqual(proposal['desired_state'], {'source_id': 'a'})
+                self.assertEqual(proposal['capture_age_ms'], 200)
+                self.assertEqual(proposal['fence_id'], f'fence-{self.director.fences}')
+                self.director.status = 'completed'
+                maintained = self.tracker.ingest(replace(self.evidence, audio_id=f'maintained-{reason}'))
+                self.assertFalse(maintained.switched)
+                self.assertEqual(self.controller.handle_decision(self.evidence, maintained)['action'], 'noop')
+                self.assertEqual(len(self.director.calls), count + 1)
+        fresh = replace(self.evidence, audio_id='fresh-bob', candidate_user='bob')
+        decision = self.tracker.ingest(fresh)
+        self.assertTrue(decision.switched)
+        self.assertEqual(self.controller.handle_decision(fresh, decision)['action'], 'completed')
+        self.assertEqual(self.director.calls[-1]['desired_state'], {'source_id': 'b'})
+        self.assertEqual(self.director.fences, 3)
+        self.assertFalse(self.log.exists())
+
+    def test_failure_statuses_and_transport_fail_closed(self):
+        storage.set_auto_video_mode('live')
+        for status in ('failed', 'unknown', 'completed', 'executing'):
+            self.director.status = status
+            result = self.controller.handle_decision(self.evidence, self.decision)
+            self.assertEqual(result['action'], 'unknown' if status == 'executing' else status)
+        with patch.object(self.director, 'fetch_fence', side_effect=RuntimeError('secret')):
+            result = self.controller.handle_decision(self.evidence, self.decision)
+            self.assertEqual(result['action'], 'director_unreachable')
+            self.assertNotIn('secret', str(result))
+
+
+class EvaluatorTests(unittest.TestCase):
+    def test_500_synthetic_clips(self):
+        report = evaluate_dataset(generate_synthetic(500), {'alice': 'a', 'bob': 'b'})
+        self.assertEqual(report['total_clips'], 500)
+        self.assertTrue(report['thresholds_passed'])
+        self.assertEqual(report['non_target_switches'], 0)
+        self.assertLessEqual(report['identity_error_rate'], .005)
+        self.assertLessEqual(report['switch_latency_p95_ms'], 2000)
+        self.assertEqual(report['miss_rate'], 0)
+        self.assertGreater(report['switches_total'], 1)
+        self.assertEqual(report['corpus_kind'], 'synthetic')
+        self.assertFalse(report['field_gate_satisfied'])
+
+    def test_wrong_switches_misses_and_corpus_labels(self):
+        records = generate_synthetic(2)
+        records[0]['ground_truth_speaker'] = None
+        records[1]['ground_truth_speaker'] = None
+        report = evaluate_dataset(records, {'alice': 'a'})
+        self.assertEqual(report['non_target_switches'], 1)
+        self.assertEqual(report['identity_error_rate'], 1)
+        self.assertEqual(report['false_switch_rate'], .5)
+        self.assertFalse(report['thresholds_passed'])
+        records = generate_synthetic(2)
+        for row in records: row['candidate_user'] = None
+        report = evaluate_dataset(records, {'alice': 'a'})
+        self.assertEqual(report['miss_rate'], 1)
+        self.assertFalse(report['thresholds_passed'])
+        records = generate_synthetic(500)
+        records[0]['corpus_kind'] = 'real'
+        self.assertEqual(evaluate_dataset(records, {'alice': 'a', 'bob': 'b'})['corpus_kind'], 'mixed')
+        self.assertFalse(evaluate_dataset(records, {'alice': 'a', 'bob': 'b'})['field_gate_satisfied'])
+
+
+if __name__ == '__main__': unittest.main()

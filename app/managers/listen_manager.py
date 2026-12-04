@@ -158,8 +158,9 @@ class ListenManager:
         # PPT 联动看门狗: 检测到 PowerPoint/WPS 打开文稿即自动开启服务器监听
         threading.Thread(target=self._ppt_watch_loop, name="ppt-watch", daemon=True).start()
 
-    def set_speaker_tracker(self, tracker):
+    def set_speaker_tracker(self, tracker, on_decision=None):
         self._speaker_tracker = tracker
+        self._on_speaker_decision = on_decision
 
     @property
     def speaker_tracker(self):

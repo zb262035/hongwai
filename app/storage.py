@@ -137,6 +137,14 @@ def init_db():
             FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS speaker_video_bindings (
+            username TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -756,3 +764,51 @@ def get_binding_relations() -> list[dict]:
         })
 
     return relations
+
+
+# Recognition-side speaker/video configuration.
+def get_speaker_video_bindings() -> list[dict]:
+    return [dict(row, enabled=bool(row['enabled'])) for row in
+            _get_conn().execute("SELECT * FROM speaker_video_bindings ORDER BY username")]
+
+
+def get_speaker_video_binding(username: str) -> dict | None:
+    row = _get_conn().execute("SELECT * FROM speaker_video_bindings WHERE username = ?", (username,)).fetchone()
+    return dict(row, enabled=bool(row['enabled'])) if row else None
+
+
+def upsert_speaker_video_binding(username: str, source_id: str, enabled: bool = True) -> dict:
+    import unicodedata
+    from app.managers.user_manager import is_safe_username
+    if not is_safe_username(username) or get_user_details(username) is None:
+        raise ValueError("Unknown or invalid username")
+    if (not isinstance(source_id, str) or not source_id.strip()
+            or any(unicodedata.category(c).startswith('C') for c in source_id)):
+        raise ValueError("Invalid source_id")
+    conn = _get_conn()
+    with conn:
+        conn.execute("""INSERT INTO speaker_video_bindings VALUES (?, ?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET source_id=excluded.source_id,
+            enabled=excluded.enabled, updated_at=excluded.updated_at""",
+            (username, source_id, int(enabled), datetime.now(timezone.utc).isoformat()))
+    return get_speaker_video_binding(username)
+
+
+def delete_speaker_video_binding(username: str) -> bool:
+    conn = _get_conn()
+    with conn:
+        return conn.execute("DELETE FROM speaker_video_bindings WHERE username = ?", (username,)).rowcount > 0
+
+
+def get_auto_video_mode() -> str:
+    mode = get_setting('auto_video_mode', 'off')
+    return mode if mode in ('off', 'shadow', 'live') else 'off'
+
+
+def set_auto_video_mode(mode: str) -> str:
+    if mode not in ('off', 'shadow', 'live'):
+        raise ValueError("Invalid auto_video_mode")
+    conn = _get_conn()
+    with conn:
+        conn.execute("INSERT INTO settings VALUES ('auto_video_mode', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (mode,))
+    return mode

@@ -158,7 +158,7 @@ _log_queue = _queue_mod.Queue(maxsize=LOG_QUEUE_MAXSIZE)
 def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
                  voiceprint_mgr, listen_mgr, ppt_mgr, presentation_mgr=None,
                  html_ppt_mgr=None, presentation_router=None, control_authority=None,
-                 runtime_mode=None):
+                 runtime_mode=None, speaker_tracker=None, speaker_video=None):
     logger.debug(f"set_managers called: voiceprint_mgr id={id(voiceprint_mgr)}")
     _managers['serial'] = serial_mgr
     _managers['user'] = user_mgr
@@ -167,6 +167,8 @@ def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
     _managers['voiceprint'] = voiceprint_mgr
     _managers['listen'] = listen_mgr
     _managers['ppt'] = ppt_mgr
+    _managers['speaker_tracker'] = speaker_tracker
+    _managers['speaker_video'] = speaker_video
     _managers['runtime_mode'] = runtime_mode
     if control_authority is not None:
         _managers['control_authority'] = control_authority
@@ -1688,3 +1690,61 @@ async def select_presentation_target(req: PresentationTargetRequest):
         raise HTTPException(400, msg)
     invalidate_cache('get_ppt_status', 'presentation_status')
     return {'status': 'success', 'message': msg}
+
+
+class SpeakerVideoBindingRequest(BaseModel):
+    source_id: str
+    enabled: bool = True
+
+
+class SpeakerVideoModeRequest(BaseModel):
+    mode: str
+
+
+@router.get('/api/speaker_video/bindings')
+@cached(ttl=0.5)
+async def get_speaker_video_bindings():
+    from app import storage
+    def read():
+        tracker = _managers.get('speaker_tracker')
+        return {"mode": storage.get_auto_video_mode(), "bindings": storage.get_speaker_video_bindings(),
+                "tracker": tracker.snapshot() if tracker else None}
+    return await asyncio.to_thread(read)
+
+
+def _validate_speaker_video_username(username):
+    from app.managers.user_manager import is_safe_username
+    if not is_safe_username(username):
+        raise HTTPException(400, "Invalid username")
+
+
+@router.put('/api/speaker_video/bindings/{username}')
+async def put_speaker_video_binding(username: str, req: SpeakerVideoBindingRequest):
+    from app import storage
+    _validate_speaker_video_username(username)
+    try:
+        result = await asyncio.to_thread(storage.upsert_speaker_video_binding, username, req.source_id, req.enabled)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    invalidate_cache('get_speaker_video_bindings')
+    return result
+
+
+@router.delete('/api/speaker_video/bindings/{username}')
+async def delete_speaker_video_binding(username: str):
+    from app import storage
+    _validate_speaker_video_username(username)
+    deleted = await asyncio.to_thread(storage.delete_speaker_video_binding, username)
+    invalidate_cache('get_speaker_video_bindings')
+    return {"deleted": deleted}
+
+
+@router.put('/api/speaker_video/mode')
+async def put_speaker_video_mode(req: SpeakerVideoModeRequest):
+    from app import storage
+    try:
+        mode = await asyncio.to_thread(storage.set_auto_video_mode, req.mode)
+    except ValueError:
+        raise HTTPException(400, "Invalid auto_video_mode") from None
+    invalidate_cache('get_speaker_video_bindings')
+    return {"mode": mode}

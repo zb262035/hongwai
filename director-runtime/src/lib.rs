@@ -8,4 +8,8 @@ pub mod d3d11_presenter;
 pub mod output_window;
 pub mod transport;
 #[cfg(windows)]
+pub mod session_pool;
+#[cfg(windows)]
+pub mod domain_api;
+#[cfg(windows)]
 pub use d3d11_presenter::*;

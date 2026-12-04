@@ -5,7 +5,7 @@ from dataclasses import FrozenInstanceError, replace
 import json
 import threading
 import unittest
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.control import (
     EvidenceSource, IdentityEvidence, SpeakerDecision, SpeakerStatus, SpeakerTracker,
@@ -30,7 +30,13 @@ class SpeakerTrackerTests(unittest.TestCase):
         self.evidence = IdentityEvidence("audio", 10.0, 10.25, "alice", 0.8, 0.3)
 
     def hit(self, **changes):
-        return self.tracker.ingest(replace(self.evidence, **changes))
+        evidence = replace(self.evidence, **changes)
+        if 'audio_id' not in changes:
+            evidence = replace(evidence, audio_id=uuid4().hex)
+        if evidence.ended_at >= evidence.started_at:
+            end = max(evidence.ended_at, self.tracker._last_capture_ended_at or evidence.ended_at)
+            evidence = replace(evidence, started_at=end - evidence.duration_s, ended_at=end)
+        return self.tracker.ingest(evidence)
 
     def confirm(self, user="alice"):
         self.hit(candidate_user=user)
@@ -321,6 +327,60 @@ class SpeakerTrackerTests(unittest.TestCase):
         self.assertEqual(sum(result.reason == "candidate_accumulating" for result in results), 1)
         self.assertEqual(len({result.evidence_id for result in results}), 200)
         self.assertEqual(self.tracker.snapshot()["current_speaker"], "alice")
+
+
+class FreshEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.tracker = SpeakerTracker(clock=self.clock, max_evidence_age_s=5, dedup_capacity=2)
+
+    def hit(self, audio_id, ended_at=100, **kwargs):
+        return self.tracker.ingest(IdentityEvidence(audio_id, ended_at - .25, ended_at,
+                                                     "alice", .8, .2, **kwargs))
+
+    def test_age_future_and_order(self):
+        self.assertEqual(self.hit('old', 94).reason, 'stale_evidence')
+        self.assertEqual(self.hit('future', 101).reason, 'future_evidence')
+        self.assertTrue(self.hit('one', 99).accepted_for_tracking)
+        before = self.tracker.snapshot()
+        self.assertEqual(self.hit('older', 98).reason, 'out_of_order_evidence')
+        self.assertEqual(self.tracker.snapshot(), before)
+        self.assertTrue(self.hit('two', 100).switched)
+
+    def test_dedup_and_fifo(self):
+        self.hit('a', evidence_id='e')
+        before = self.tracker.snapshot()
+        self.assertEqual(self.hit('a').reason, 'duplicate_evidence')
+        self.assertEqual(self.hit('b', evidence_id='e').reason, 'duplicate_evidence')
+        self.assertEqual(self.tracker.snapshot(), before)
+        self.hit('b', evidence_id='f')
+        self.hit('c', evidence_id='g')
+        self.assertEqual(len(self.tracker._seen_audio_ids), 2)
+        self.assertEqual(len(self.tracker._seen_evidence_ids), 2)
+        self.assertTrue(self.hit('a', evidence_id='e').accepted_for_tracking)
+        self.tracker.reset()
+        self.assertIsNone(self.tracker._last_capture_ended_at)
+        self.assertTrue(self.hit('a', 99, evidence_id='e').accepted_for_tracking)
+
+    def test_candidate_gap_ingest_and_snapshot(self):
+        for snapshot in (False, True):
+            self.tracker.reset()
+            self.hit('a', self.clock())
+            self.clock.advance(6.001)
+            if snapshot:
+                self.assertEqual(self.tracker.snapshot()['status'], 'unknown')
+            result = self.hit('b', self.clock())
+            self.assertEqual(result.consecutive_hits, 1)
+            self.assertFalse(result.switched)
+
+    def test_new_parameter_validation(self):
+        for field in ('max_evidence_age_s', 'candidate_gap_s'):
+            for value in (0, -1, float('nan'), float('inf')):
+                with self.assertRaises(ValueError):
+                    SpeakerTracker(**{field: value})
+        for value in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                SpeakerTracker(dedup_capacity=value)
 
 
 if __name__ == "__main__":

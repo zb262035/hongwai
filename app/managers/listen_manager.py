@@ -16,6 +16,8 @@ import queue
 import re
 import threading
 import time
+from uuid import uuid4
+from app.control import IdentityEvidence, EvidenceSource
 from concurrent.futures import ThreadPoolExecutor
 
 from app.config import (
@@ -82,6 +84,8 @@ class ListenManager:
                  presentation_manager=None, html_ppt_manager=None):
         _init_imports()
         self._user_manager = user_manager
+        self._speaker_tracker = None
+        self._on_speaker_decision = None
         self._vp_manager = voiceprint_manager
         self._serial_manager = serial_manager
         self._ir_manager = ir_code_manager
@@ -153,6 +157,20 @@ class ListenManager:
         self._ppt_watch_enabled = threading.Event()  # lifespan 就绪后才放行看门狗
         # PPT 联动看门狗: 检测到 PowerPoint/WPS 打开文稿即自动开启服务器监听
         threading.Thread(target=self._ppt_watch_loop, name="ppt-watch", daemon=True).start()
+
+    def set_speaker_tracker(self, tracker):
+        self._speaker_tracker = tracker
+
+    @property
+    def speaker_tracker(self):
+        return self._speaker_tracker
+
+    @staticmethod
+    def _capture_metadata(audio_np, ended_at=None):
+        ended_at = time.monotonic() if ended_at is None else ended_at
+        return {"audio_id": uuid4().hex,
+                "started_at": max(0.0, ended_at - len(audio_np) / TARGET_SAMPLE_RATE),
+                "ended_at": ended_at}
 
     def _auto_start_presentation(self):
         """联动开启演示模式 (服务器监听开启时调用, PPT 已打开才有意义)。
@@ -486,10 +504,11 @@ class ListenManager:
             logger.error(f"VP error: {e}")
             return None, (time.perf_counter() - t0) * 1000
 
-    def process_audio_array(self, audio_np, speech_segments=None):
+    def process_audio_array(self, audio_np, speech_segments=None, capture_meta=None):
         """Process numpy audio array directly (for server-side capture).
         Skips base64/WAV encoding/decoding and VAD (already done by caller).
         speech_segments: 调用方已算好的 Silero 段边界, 免去分句时的二次全段推理。"""
+        capture_meta = capture_meta if capture_meta is not None else self._capture_metadata(audio_np)
         if not self._server_listening:
             return {"status": "ignored", "reason": "Server listening stopped"}
 
@@ -505,11 +524,19 @@ class ListenManager:
         if len(parts) > 1:
             self.log(f"[分句] 长段按内部停顿切成 {len(parts)} 句")
         result = {"status": "processed", "text": ""}
-        for part in parts:
-            result = self._dispatch_array_single(part)
+        offset = 0
+        for idx, part in enumerate(parts):
+            meta = capture_meta
+            if len(parts) > 1:
+                span = capture_meta["ended_at"] - capture_meta["started_at"]
+                meta = {"audio_id": f"{capture_meta['audio_id']}:{idx}",
+                        "started_at": capture_meta["started_at"] + span * offset / len(audio_np),
+                        "ended_at": capture_meta["started_at"] + span * (offset + len(part)) / len(audio_np)}
+            result = self._dispatch_array_single(part, capture_meta=meta)
+            offset += len(part)
         return result
 
-    def _dispatch_array_single(self, audio_np):
+    def _dispatch_array_single(self, audio_np, capture_meta=None):
         """分发单个子句: 归一化 → 并行 ASR+声纹 → 识别与执行。"""
         t0 = time.perf_counter()
 
@@ -538,7 +565,7 @@ class ListenManager:
         self.log(f"[{text}(asr{asr_ms:.0f}ms+vpr{vpr_ms:.0f}ms)]")
         prep_ms = (time.perf_counter() - t0) * 1000
         return self._identify_and_execute(text, embedding, prep_ms=prep_ms,
-                                          utterance_s=len(audio_np) / TARGET_SAMPLE_RATE)
+                                          utterance_s=len(audio_np) / TARGET_SAMPLE_RATE, capture_meta=capture_meta)
 
     def _split_utterance(self, audio_np, speech_segments=None):
         """按内部真实停顿把长音频切成子句; 返回非空列表(至少原样一段)。
@@ -586,6 +613,7 @@ class ListenManager:
 
     def process_audio_bytes(self, audio_bytes):
         """Process raw audio bytes with Silero VAD pre-filtering (browser/WS channel)."""
+        capture_ended_at = time.monotonic()
         if not self.browser_listening:
             return {"status": "ignored", "reason": "Not listening"}
 
@@ -601,6 +629,8 @@ class ListenManager:
         if waveform is None:
             self.log("Audio preprocessing failed")
             return {"status": "processed", "text": ""}
+
+        capture_meta = self._capture_metadata(waveform, capture_ended_at)
 
         # --- Silero VAD pre-filter ---
         vad_start = time.perf_counter()
@@ -642,7 +672,8 @@ class ListenManager:
         self.log(f"[{text}(asr{asr_time:.0f}ms+vpr{voiceprint_time:.0f}ms)]")
 
         return self._identify_and_execute(
-            text, embedding, utterance_s=waveform.shape[-1] / TARGET_SAMPLE_RATE)
+            text, embedding, utterance_s=waveform.shape[-1] / TARGET_SAMPLE_RATE,
+            capture_meta=capture_meta)
 
     def _fire_ir_for_prompt(self, identified_user, matched_prompt):
         """Shared automatic IR path: debounce, authorize, commit, send once, report."""
@@ -868,12 +899,42 @@ class ListenManager:
                 return prompt
         return None
 
-    def _identify_and_execute(self, text, embedding, prep_ms=None, utterance_s=None):
+    def _identify_and_execute(self, text, embedding, prep_ms=None, utterance_s=None, capture_meta=None):
         """Shared recognition tail: speaker ID → prompt match → IR/PPT execution.
         Used by both process_audio (browser path) and process_audio_array
         (server-capture path). utterance_s: 语句时长, 声纹分域打分用。"""
         from uuid import uuid4
         utterance_id = uuid4().hex
+        if capture_meta is None:
+            ended_at = time.monotonic()
+            capture_meta = {"audio_id": uuid4().hex, "started_at": max(0.0, ended_at - (utterance_s or 0.0)),
+                            "ended_at": ended_at}
+        identified_user, speaker_score, raw_scores = None, 0.0, {}
+        t0 = time.perf_counter()
+        if embedding is not None and self._vp_manager is not None:
+            identified_user, speaker_score, raw_scores = self._vp_manager.identify_speaker(
+                embedding, threshold=self.similarity_threshold, return_scores=True,
+                utterance_s=utterance_s)
+            tracker = getattr(self, '_speaker_tracker', None)
+            if tracker is not None:
+                try:
+                    ranked = sorted(raw_scores.items(), key=lambda item: item[1], reverse=True)
+                    candidate = identified_user
+                    score = speaker_score if identified_user else (ranked[0][1] if ranked else 0.0)
+                    runner = max((v for u, v in ranked if u != identified_user), default=0.0) if identified_user else (ranked[1][1] if len(ranked) > 1 else 0.0)
+                    if not identified_user and ranked and score < self.similarity_threshold:
+                        candidate = ranked[0][0]
+                    evidence = IdentityEvidence(**capture_meta, candidate_user=candidate,
+                        top1_score=score, top2_score=runner, margin=score - runner,
+                        model_name=getattr(self._vp_manager, 'current_model', ''),
+                        source=EvidenceSource.VOICEPRINT)
+                    decision = tracker.ingest(evidence)
+                    callback = getattr(self, '_on_speaker_decision', None)
+                    if callback is not None:
+                        callback(evidence, decision)
+                except Exception:
+                    logger.warning("Speaker evidence consumer failed")
+        t_id = (time.perf_counter() - t0) * 1000
         if not text or not text.strip():
             self.log("No valid speech content")
             return {"status": "processed", "text": ""}
@@ -885,12 +946,6 @@ class ListenManager:
             self.log("Voiceprint extraction failed")
             self.add_transcript(text, None)
             return {"status": "processed", "text": text, "matched_prompt": None}
-
-        t0 = time.perf_counter()
-        identified_user, speaker_score, raw_scores = self._vp_manager.identify_speaker(
-            embedding, threshold=self.similarity_threshold, return_scores=True,
-            utterance_s=utterance_s)
-        t_id = (time.perf_counter() - t0) * 1000
 
         if not identified_user and speaker_score < self.similarity_threshold:
             # A3: 边际救回 —— 仅限"绝对阈值判定失败"的情形。
@@ -1587,6 +1642,11 @@ class ListenManager:
     def _dispatch_server_segment(self, total):
         """段级守门 + 分发, 两种断句后端 (FSMN/Silero) 共用:
         过短段、纯噪音段丢弃, 其余交给识别管线 (含内部分句)。"""
+        capture_meta = None
+        if isinstance(total, tuple):
+            total, capture_meta = total
+        if capture_meta is None:
+            capture_meta = self._capture_metadata(total)
         duration = len(total) / TARGET_SAMPLE_RATE
         if len(total) < 3200:  # 200ms minimum speech
             return
@@ -1611,11 +1671,13 @@ class ListenManager:
                 return
 
         self.log(f"Server audio: {duration:.1f}s")
-        self.process_audio_array(total, speech_segments=segs)
+        self.process_audio_array(total, speech_segments=segs, capture_meta=capture_meta)
 
     def _enqueue_work(self, kind, payload):
         """识别/执行任务入队 (采集线程调用, 永不阻塞采集)。
         队满丢最旧 —— 与音频缓冲溢出同策略, 过载时保实时性。"""
+        if kind == 'segment' and not isinstance(payload, tuple):
+            payload = (payload, self._capture_metadata(payload))
         try:
             self._segment_queue.put_nowait((kind, payload))
         except queue.Full:

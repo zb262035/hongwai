@@ -5,6 +5,7 @@ governs hold windows and confirmed-speaker freshness. Rejected sources never
 refresh identity or interrupt a candidate streak. No evidence is logged.
 """
 
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from enum import Enum
 import math
@@ -75,6 +76,8 @@ class SpeakerTracker:
                  switch_threshold: float = 0.55, switch_min_margin: float = 0.12,
                  confirm_hits: int = 2, confirm_duration_s: float = 0.0,
                  hold_s: float = 3.0, stale_timeout_s: float = 15.0,
+                 max_evidence_age_s: Optional[float] = None,
+                 candidate_gap_s: Optional[float] = 6.0, dedup_capacity: int = 256,
                  clock: Callable[[], float] = time.monotonic):
         params = (accept_threshold, min_margin, switch_threshold, switch_min_margin,
                   confirm_duration_s, hold_s, stale_timeout_s)
@@ -84,6 +87,14 @@ class SpeakerTracker:
             raise ValueError("confirm_hits must be a positive integer")
         if confirm_duration_s < 0 or hold_s < 0 or stale_timeout_s <= 0:
             raise ValueError("invalid tracking duration")
+        for value in (max_evidence_age_s, candidate_gap_s):
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise ValueError("evidence age and candidate gap must be positive and finite")
+        if not isinstance(dedup_capacity, int) or isinstance(dedup_capacity, bool) or dedup_capacity < 1:
+            raise ValueError("dedup_capacity must be a positive integer")
+        self._max_evidence_age_s = max_evidence_age_s
+        self._candidate_gap_s = candidate_gap_s
+        self._dedup_capacity = dedup_capacity
         self._lock = threading.RLock()
         self._clock = clock
         self._accept_threshold = accept_threshold
@@ -98,11 +109,15 @@ class SpeakerTracker:
 
     def _clear_candidate(self) -> None:
         self._candidate: Optional[str] = None
+        self._candidate_last_at = None
         self._hits = 0
         self._duration = 0.0
 
     def reset(self) -> None:
         with self._lock:
+            self._seen_audio_ids = OrderedDict()
+            self._seen_evidence_ids = OrderedDict()
+            self._last_capture_ended_at = None
             self._current: Optional[str] = None
             self._confirmed_at = 0.0
             self._last_confirmed_refresh = 0.0
@@ -110,7 +125,12 @@ class SpeakerTracker:
 
     def _decay(self, now: float) -> None:
         if self._current is not None and now - self._last_confirmed_refresh > self._stale_timeout_s:
-            self.reset()
+            self._current = None
+            self._clear_candidate()
+        if (self._candidate is not None and self._candidate_gap_s is not None
+                and self._candidate_last_at is not None
+                and now - self._candidate_last_at > self._candidate_gap_s):
+            self._clear_candidate()
 
     def _status(self) -> SpeakerStatus:
         if self._current is not None:
@@ -139,6 +159,24 @@ class SpeakerTracker:
                 return decision("invalid_evidence")
             if evidence.source != EvidenceSource.VOICEPRINT:
                 return decision("non_voiceprint_source_rejected")
+            if ((evidence.audio_id and evidence.audio_id in self._seen_audio_ids)
+                    or (evidence.evidence_id and evidence.evidence_id in self._seen_evidence_ids)):
+                return decision("duplicate_evidence")
+            for seen, key in ((self._seen_audio_ids, evidence.audio_id),
+                              (self._seen_evidence_ids, evidence.evidence_id)):
+                if key:
+                    seen[key] = None
+                    if len(seen) > self._dedup_capacity:
+                        seen.popitem(last=False)
+            if self._max_evidence_age_s is not None:
+                if now - evidence.ended_at > self._max_evidence_age_s:
+                    return decision("stale_evidence")
+                if evidence.ended_at > now + 0.05:
+                    return decision("future_evidence")
+            if (self._last_capture_ended_at is not None
+                    and evidence.ended_at < self._last_capture_ended_at):
+                return decision("out_of_order_evidence")
+            self._last_capture_ended_at = evidence.ended_at
             candidate = (evidence.candidate_user or "").strip() or None
             if candidate is None:
                 self._clear_candidate()
@@ -161,6 +199,7 @@ class SpeakerTracker:
             if candidate != self._candidate:
                 self._clear_candidate()
                 self._candidate = candidate
+            self._candidate_last_at = now
             self._hits += 1
             self._duration += evidence.duration_s
             if self._hits >= self._confirm_hits and self._duration >= self._confirm_duration_s:

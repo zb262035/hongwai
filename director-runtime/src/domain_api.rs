@@ -173,7 +173,7 @@ impl DirectorApp {
         let (status,reason,observed)=if let Some(id)=selected {
             self.output_manager.select_tv2_source(Some(id.clone()));
             (ActionStatus::Completed,"completed".into(),cv(&json!({"source_id":id}))?)
-        } else {self.presentation_hook.execute_auto(&p.action_kind,&p.desired_state)};
+        } else if p.source==ActionSource::Manual {self.presentation_hook.execute_manual(&p.action_kind,&p.desired_state)} else {self.presentation_hook.execute_auto(&p.action_kind,&p.desired_state)};
         let outcome=match status {ActionStatus::Completed=>"completed",ActionStatus::Failed=>"failed",_=>"unknown"};
         let r=self.authority.finish_internal(&r.action_id,outcome,&reason,observed,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
         Ok(receipt(&r))
@@ -182,7 +182,7 @@ impl DirectorApp {
         let allowed=self.allowed_roles(&req.method,&req.path);
         if !req.role.map_or(false,|r|allowed.contains(&r)) {return HttpResponse::empty(403);}
         if req.method=="GET" && req.path.starts_with("/api/preview/") {return self.preview(&req.path);}
-        let _guard=self.operations.lock().unwrap_or_else(|e|e.into_inner());
+        let _guard=if req.path.starts_with("/api/presentation/") || req.path=="/api/observations/presentation" || req.path=="/api/proposals" {None} else {Some(self.operations.lock().unwrap_or_else(|e|e.into_inner()))};
         let result=self.route(&req);
         match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r}
     }
@@ -190,6 +190,14 @@ impl DirectorApp {
         let v:Value=if req.body.is_empty() {json!({})} else {serde_json::from_slice(&req.body).map_err(|_|bad("invalid_json"))?};
         let path=req.path.as_str();
         match (req.method.as_str(),path) {
+            ("GET","/api/presentation/target")=>Ok(self.presentation_hook.observation()),
+            ("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>{
+                let action=match path {"/api/presentation/target"=>"select_backend","/api/presentation/bind_deck"=>"bind_deck",_=>path.rsplit('/').next().unwrap()};
+                if action=="goto" && (v["page"].as_u64().filter(|n|*n>0).is_none() || v.get("click").map_or(false,|n|n.as_u64().is_none())) {return Err(bad("invalid_position"));}
+                static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+                let id=v["request_id"].as_str().map(str::to_owned).unwrap_or_else(||format!("presentation-manual-{}",NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+                self.execute(ActionProposal::manual(id,ControlTarget::Presentation,action,cv(&v)?))
+            }
             ("GET","/api/control/status")=>Ok(snapshot(self.authority.snapshot())),
             ("POST","/api/control/arm")=>Ok(snapshot(self.authority.arm())),
             ("POST","/api/control/disarm")=>Ok(snapshot(self.authority.disarm())),
@@ -326,6 +334,7 @@ impl RequestHandler for DirectorApp {
     fn allowed_roles(&self,method:&str,path:&str) -> &'static [Role] {
         use Role::*;
         match (method,path) {
+            ("GET","/api/presentation/target")|("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>&[Operator],
             ("POST","/api/control/recognition_session/rotate")=>&[Supervisor],
             ("POST","/api/control/disarm")=>&[Operator,Supervisor],
             ("GET","/api/control/fence")|("POST","/api/proposals")=>&[Recognition],

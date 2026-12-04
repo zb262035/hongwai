@@ -20,3 +20,6 @@ pub mod rustdesk_backend;
 pub mod deck_server;
 #[cfg(windows)]
 pub mod presentation;
+
+#[cfg(windows)]
+pub mod com_worker;

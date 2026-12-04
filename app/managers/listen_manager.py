@@ -308,12 +308,19 @@ class ListenManager:
     def _transcribe(self, audio_bytes, waveform=None):
         return self._asr.transcribe(audio_bytes, waveform=waveform)
 
-    def _ppt_goto(self, page, click=0):
+    def _ppt_goto(self, page, click=0, *, source="auto", utterance_id=None,
+                  evidence_id=None, boot_epoch=None, expected_generation=None,
+                  issued_monotonic=None):
         """Manual and voice control share the same explicitly selected backend."""
         router = getattr(self, '_presentation_router', None)
         if router is None:
             return False, "演示路由未就绪"
-        return router.execute('goto', page, click)
+        if getattr(router, 'authority', None) is None:
+            return router.execute('goto', page, click)
+        return router.execute('goto', page, click, source=source, utterance_id=utterance_id,
+                              evidence_id=evidence_id, boot_epoch=boot_epoch,
+                              expected_generation=expected_generation,
+                              issued_monotonic=issued_monotonic)
 
     def _persist_setting(self, key, value):
         try:
@@ -772,6 +779,8 @@ class ListenManager:
         """Shared recognition tail: speaker ID → prompt match → IR/PPT execution.
         Used by both process_audio (browser path) and process_audio_array
         (server-capture path). utterance_s: 语句时长, 声纹分域打分用。"""
+        from uuid import uuid4
+        utterance_id = uuid4().hex
         if not text or not text.strip():
             self.log("No valid speech content")
             return {"status": "processed", "text": ""}
@@ -861,7 +870,8 @@ class ListenManager:
                                         status=result["status"], actions=result["actions"])
                     return result
                 success, msg = self._ppt_goto(
-                    matched_seg["page"], matched_seg.get("click", 0))
+                    matched_seg["page"], matched_seg.get("click", 0),
+                    source="auto", utterance_id=utterance_id)
                 if success:
                     self._presentation_manager.commit_hit(matched_seg["position"], matched_seg)
                 self.log(f"[演示] 段落跳转: 第{matched_seg['page']}页"
@@ -887,7 +897,7 @@ class ListenManager:
             skip_ppt = bool(matched_prompt) and ppt_prompt != matched_prompt
             if ppt_page and not skip_ppt:
                 self.log(f"PPT matched: '{ppt_prompt}' -> page {ppt_page} click {ppt_click}")
-                success, msg = self._ppt_goto(ppt_page, ppt_click)
+                success, msg = self._ppt_goto(ppt_page, ppt_click, source="auto", utterance_id=utterance_id)
                 result["actions"].append({"type": "PPT", "success": success, "page": ppt_page})
                 self.add_emit_log(identified_user, f"[PPT] {ppt_prompt}", success, ir_bytes=ppt_page)
                 if success:
@@ -1326,7 +1336,16 @@ class ListenManager:
                                         live_text, username=None, commit=False)
                                     if seg:
                                         live_anchored = True  # 先置位防同句重复入队
-                                        self._enqueue_work('anchor', (seg, None))
+                                        from uuid import uuid4
+                                        from app.control import ControlTarget
+                                        meta = {'utterance_id': uuid4().hex}
+                                        router = getattr(self, '_presentation_router', None)
+                                        authority = getattr(router, 'authority', None)
+                                        if authority is not None:
+                                            epoch, generation, issued = authority.capture_auto_fence(ControlTarget.PRESENTATION)
+                                            meta.update(boot_epoch=epoch, expected_generation=generation,
+                                                        issued_monotonic=issued)
+                                        self._enqueue_work('anchor', (seg, meta))
                                 except Exception as e:
                                     logger.warning(f"live anchor error: {e}")
                     except Exception as e:
@@ -1538,11 +1557,14 @@ class ListenManager:
 
     def _handle_live_anchor(self, payload):
         """流式锚点先行跳页 (dispatcher 线程执行, COM/桥调用不阻塞采集)。"""
-        seg, _ = payload
+        seg, meta = payload
         if not self._presentation_manager.can_commit_hit(seg["position"]):
             return
         try:
-            ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0))
+            fields = ('boot_epoch', 'expected_generation', 'issued_monotonic',
+                      'utterance_id', 'evidence_id')
+            kwargs = {key: meta[key] for key in fields if key in meta} if isinstance(meta, dict) else {}
+            ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0), source="auto", **kwargs)
             if ok:
                 self._presentation_manager.commit_hit(seg["position"], seg)
             self.log(f"[演示] 流式先行跳转: 第{seg['page']}页"

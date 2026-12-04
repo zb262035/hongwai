@@ -122,6 +122,10 @@ class ControlAuthority:
         with self._lock:
             return self._armed
 
+    def capture_auto_fence(self, target: ControlTarget) -> tuple[str, int, float]:
+        with self._lock:
+            return self._boot_epoch, self._targets[target].generation, self._clock()
+
     def disarm(self, reason: str = "") -> dict[str, Any]:
         with self._lock:
             self._armed = False

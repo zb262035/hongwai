@@ -14,6 +14,7 @@ import json
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from typing import List, Optional
+from app.control import ControlTarget
 
 from app.config import (
     MAX_PROCESS_AUDIO_BASE64_CHARS,
@@ -156,7 +157,7 @@ _log_queue = _queue_mod.Queue(maxsize=LOG_QUEUE_MAXSIZE)
 
 def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
                  voiceprint_mgr, listen_mgr, ppt_mgr, presentation_mgr=None,
-                 html_ppt_mgr=None, presentation_router=None):
+                 html_ppt_mgr=None, presentation_router=None, control_authority=None):
     logger.debug(f"set_managers called: voiceprint_mgr id={id(voiceprint_mgr)}")
     _managers['serial'] = serial_mgr
     _managers['user'] = user_mgr
@@ -165,6 +166,8 @@ def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
     _managers['voiceprint'] = voiceprint_mgr
     _managers['listen'] = listen_mgr
     _managers['ppt'] = ppt_mgr
+    if control_authority is not None:
+        _managers['control_authority'] = control_authority
     if presentation_router is not None:
         _managers['presentation_router'] = presentation_router
     if presentation_mgr is not None:
@@ -174,6 +177,54 @@ def set_managers(serial_mgr, user_mgr, prompt_mgr, ir_code_mgr,
 
 
 # --- GET endpoints ---
+
+def _control_authority():
+    authority = _managers.get('control_authority')
+    if authority is None:
+        raise HTTPException(503, 'Control authority not initialized')
+    return authority
+
+
+class ControlReasonRequest(BaseModel):
+    reason: str = ''
+
+
+class ControlTargetRequest(ControlReasonRequest):
+    target: ControlTarget
+    actor: str = 'operator'
+
+
+@router.get('/api/control/status')
+async def control_status():
+    return _control_authority().snapshot()
+
+
+@router.post('/api/control/arm')
+async def control_arm(req: Optional[ControlReasonRequest] = None):
+    result = _control_authority().arm(req.reason if req else '')
+    invalidate_cache('get_ppt_status', 'presentation_status')
+    return result
+
+
+@router.post('/api/control/disarm')
+async def control_disarm(req: Optional[ControlReasonRequest] = None):
+    result = _control_authority().disarm(req.reason if req else '')
+    invalidate_cache('get_ppt_status', 'presentation_status')
+    return result
+
+
+@router.post('/api/control/lock')
+async def control_lock(req: ControlTargetRequest):
+    result = _control_authority().manual_lock(req.target, actor=req.actor, reason=req.reason)
+    invalidate_cache('get_ppt_status', 'presentation_status')
+    return result.to_dict()
+
+
+@router.post('/api/control/resume')
+async def control_resume(req: ControlTargetRequest):
+    result = _control_authority().resume_auto(req.target, actor=req.actor, reason=req.reason)
+    invalidate_cache('get_ppt_status', 'presentation_status')
+    return result.to_dict()
 
 @router.get('/api/com_ports')
 @cached(ttl=30)
@@ -1271,8 +1322,9 @@ async def confirm_near_miss():
     seg = await asyncio.to_thread(_managers['presentation'].confirm_near_miss, commit=False)
     if not seg:
         raise HTTPException(404, "没有待确认的边际命中（或已超时）")
+    kwargs = {'source': 'manual'} if 'control_authority' in _managers else {}
     success, msg = await asyncio.to_thread(
-        _managers['listen']._ppt_goto, seg['page'], seg.get('click', 0))
+        _managers['listen']._ppt_goto, seg['page'], seg.get('click', 0), **kwargs)
     if success:
         await asyncio.to_thread(_managers['presentation'].commit_hit, seg['position'], seg)
     invalidate_cache('presentation_status')

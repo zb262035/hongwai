@@ -57,6 +57,7 @@ from app.managers.ppt_manager import PPTManager
 from app.managers.presentation_manager import PresentationManager
 from app.managers.html_ppt_manager import HtmlPptManager
 from app.managers.presentation_router import PresentationRouter
+from app.control import ControlAuthority
 from app.api.routes import router, set_managers, ws_manager, _ensure_log_broadcaster
 
 
@@ -123,7 +124,8 @@ voiceprint_manager = VoiceprintManager(user_manager)
 ppt_manager = PPTManager()
 presentation_manager = PresentationManager()
 html_ppt_manager = HtmlPptManager()
-presentation_router = PresentationRouter(ppt_manager, html_ppt_manager)
+control_authority = ControlAuthority(armed=False)
+presentation_router = PresentationRouter(ppt_manager, html_ppt_manager, authority=control_authority)
 presentation_manager.set_managers(ppt_manager, html_ppt_manager)
 presentation_manager._presentation_router = presentation_router
 listen_manager = ListenManager(user_manager, voiceprint_manager,
@@ -241,7 +243,7 @@ async def lifespan(app):
     # Register managers first to ensure correct instances
     set_managers(serial_manager, user_manager, prompt_manager, ir_code_manager,
                  voiceprint_manager, listen_manager, ppt_manager, presentation_manager,
-                 html_ppt_manager, presentation_router)
+                 html_ppt_manager, presentation_router, control_authority=control_authority)
 
     # 启动即开日志广播器: 不必等首个 /ws/logs 客户端, 也避免懒启动时的积压回放
     await _ensure_log_broadcaster()

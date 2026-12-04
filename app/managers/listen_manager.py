@@ -968,6 +968,13 @@ class ListenManager:
                     source="auto", utterance_id=utterance_id)
                 if success:
                     self._presentation_manager.commit_hit(matched_seg["position"], matched_seg)
+                else:
+                    router = getattr(self, '_presentation_router', None)
+                    if getattr(router, 'is_remote', False):
+                        try:
+                            self._presentation_manager.sync_from_observation(router.get_status())
+                        except Exception:
+                            pass
                 self.log(f"[演示] 段落跳转: 第{matched_seg['page']}页"
                          f"第{matched_seg.get('click', 0)}步 ({'OK' if success else msg})")
                 self.add_emit_log(identified_user,
@@ -1662,6 +1669,13 @@ class ListenManager:
             ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0), source="auto", **kwargs)
             if ok:
                 self._presentation_manager.commit_hit(seg["position"], seg)
+            else:
+                router = getattr(self, '_presentation_router', None)
+                if getattr(router, 'is_remote', False):
+                    try:
+                        self._presentation_manager.sync_from_observation(router.get_status())
+                    except Exception:
+                        pass
             self.log(f"[演示] 流式先行跳转: 第{seg['page']}页"
                      f"第{seg.get('click', 0)}步 ({'OK' if ok else msg})")
             self.add_emit_log(seg.get('username', ''),

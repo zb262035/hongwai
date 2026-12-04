@@ -102,7 +102,11 @@ impl PresentationHook for DirectorPresentationRouter {
     fn execute_auto(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {self.run(a,d)}
     fn execute_manual(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {
         let v:Value=serde_json::from_str(&d.to_canonical_json()).unwrap();
-        match a {"select_backend"=>match v["backend"].as_str() {Some("html")=>self.select_backend(PresentationBackend::Html),Some("native")=>self.select_backend(PresentationBackend::Native),_=>return (ActionStatus::Failed,"invalid_backend".into(),ControlValue::Null)},"bind_deck"=>match v["deck_id"].as_str() {Some(id) if !id.is_empty()=>self.bind_deck(id),_=>return (ActionStatus::Failed,"invalid_deck_id".into(),ControlValue::Null)},_=>return self.run(a,d)}
+        match a {"select_backend"=>match v["backend"].as_str() {Some("html")=>self.select_backend(PresentationBackend::Html),Some("native")=>self.select_backend(PresentationBackend::Native),_=>return (ActionStatus::Failed,"invalid_backend".into(),ControlValue::Null)},"bind_deck"=>match v["deck_id"].as_str() {Some(id) if !id.is_empty()=>match *self.backend.lock().unwrap() {
+            PresentationBackend::Html=>self.html.bind_deck(id),
+            PresentationBackend::Native=>return self.native.as_ref().map_or((ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null),|n|n.execute("bind_deck",d)),
+            PresentationBackend::None=>return (ActionStatus::Failed,"presentation_unselected".into(),ControlValue::Null),
+        },_=>return (ActionStatus::Failed,"invalid_deck_id".into(),ControlValue::Null)},_=>return self.run(a,d)}
         (ActionStatus::Completed,String::new(),cv(self.observation()))
     }
 }
@@ -134,6 +138,17 @@ mod tests {
             self.0.fetch_add(1,Ordering::SeqCst);
             (ActionStatus::Completed,String::new(),ControlValue::Null)
         }
+    }
+    #[test]
+    fn manual_bind_uses_selected_backend() {
+        let native=Arc::new(NativeSpy::default());
+        let router=DirectorPresentationRouter::new(Arc::new(DirectorHtmlBridge::default()),Some(native.clone()));
+        let desired=cv(json!({"deck_id":"demo"}));
+        assert_eq!(router.execute_manual("bind_deck",&desired).1,"presentation_unselected");
+        router.select_backend(PresentationBackend::Native);
+        assert_eq!(router.execute_manual("bind_deck",&desired).0,ActionStatus::Completed);
+        assert_eq!(native.0.load(Ordering::SeqCst),1);
+        assert_eq!(router.html.observation()["bound_deck_id"],Value::Null);
     }
     async fn request(addr:SocketAddr,method:&str,path:&str,headers:&str,body:Value)->(u16,String,Value) {
         timeout(Duration::from_secs(3),async {

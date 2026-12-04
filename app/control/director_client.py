@@ -143,6 +143,7 @@ class RemotePresentationProxy:
 
     def __init__(self, client: RemoteDirectorClient):
         self.client = client
+        self._last_receipt = None
 
     @property
     def selected_backend(self):
@@ -180,10 +181,11 @@ class RemotePresentationProxy:
                 "fence_id": fence_id, "expected_generation": expected_generation})
             proposal = {"request_id": uuid4().hex, "target": "presentation", "source": "auto",
                         "action_kind": action,
-                        "desired_state": {"page": page, "click": click} if action == "goto" else action,
+                        "desired_state": {"page": page, "click": click} if action == "goto" else {},
                         "utterance_id": utterance_id, "evidence_id": evidence_id,
                         "ttl_ms": ttl_ms, "capture_age_ms": capture_age_ms, **fields}
             receipt = self.client.submit_proposal(proposal)
+            self._last_receipt = deepcopy(receipt)
             status = receipt.get("status")
             reason = receipt.get("reason") or status or "director_invalid_receipt"
             return status == "completed", reason

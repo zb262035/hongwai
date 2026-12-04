@@ -130,6 +130,55 @@ class PresentationManager:
         self._rehearsal_user = None
         # --- 轮询线程 (惰性启动一次, 常驻) ---
         self._poll_thread = None
+        self._reset_observation_tracking()
+
+    def _reset_observation_tracking(self):
+        self._last_obs_seq = None
+        self._last_connection_epoch = None
+        self._last_obs_backend = None
+        self._last_obs_deck_id = None
+        self._director_unreachable = False
+
+    def sync_from_observation(self, obs: dict) -> bool:
+        with self._lock:
+            self._director_unreachable = bool(obs.get("director_unreachable"))
+            if self._director_unreachable or not obs.get("connected"):
+                return False
+            epoch, seq = obs.get("connection_epoch"), obs.get("obs_seq")
+            if (epoch == self._last_connection_epoch and seq is not None
+                    and self._last_obs_seq is not None and seq < self._last_obs_seq):
+                return False
+            page = obs.get("page")
+            if type(page) is not int or page < 1:
+                return False
+            changed = (epoch != self._last_connection_epoch
+                       or obs.get("backend") != self._last_obs_backend
+                       or obs.get("deck_id") != self._last_obs_deck_id
+                       or (seq is not None and (self._last_obs_seq is None or seq > self._last_obs_seq)))
+            if not changed:
+                return False
+            self._last_obs_seq, self._last_connection_epoch = seq, epoch
+            self._last_obs_backend = obs.get("backend")
+            self._last_obs_deck_id = obs.get("deck_id")
+            if self._active and not self._dry_run:
+                self._deck_page = page
+                self._skip_segments_behind(page)
+            return True
+
+    def _remote_observation(self):
+        router = getattr(self, '_presentation_router', None)
+        if not getattr(router, 'is_remote', False):
+            return False
+        obs = router.get_status()
+        self.sync_from_observation(obs)
+        if obs.get("connected") and type(obs.get("page")) is int and obs["page"] >= 1:
+            state = (obs["page"], obs.get("step") or 0)
+            with self._lock:
+                if self._rehearsing:
+                    if self._rehearsal_last_state is not None and state != self._rehearsal_last_state:
+                        self._rehearsal_events.append({"t": time.time(), "page": state[0], "click": state[1]})
+                    self._rehearsal_last_state = state
+        return True
 
     def set_managers(self, ppt_manager=None, html_ppt_manager=None):
         """注入执行层引用 (轮询实际页/步用); main.py 装配时调用一次。"""
@@ -263,6 +312,7 @@ class PresentationManager:
             self._active_user = username or None
             self._progress = max(-1, min(int(position) - 1, len(merged) - 1))
             self._pres_speaker = None
+            self._reset_observation_tracking()
             self._deck_page = None      # 全局页码进度归零 (下方从实际页重新锚定)
             self._voice_paused = False
             self._near_miss = None
@@ -279,7 +329,7 @@ class PresentationManager:
         # 同时把当前页前方的段立即标记跳过: 开演示时 PPT 已翻到中途,
         # 前面页的关键词从第一秒起就不再生效
         try:
-            actual = self._actual_state()
+            actual = None if self._remote_observation() else self._actual_state()
             if actual:
                 with self._lock:
                     self._deck_page = int(actual[0])
@@ -299,6 +349,7 @@ class PresentationManager:
 
     def stop(self):
         with self._lock:
+            self._reset_observation_tracking()
             self._active = False
             self._active_user = None
             self._progress = -1
@@ -503,7 +554,7 @@ class PresentationManager:
         merged = self._get_merged_cached()
         actual = None
         try:
-            actual = self._actual_state()
+            actual = None if self._remote_observation() else self._actual_state()
         except Exception:
             pass
         with self._lock:
@@ -602,6 +653,8 @@ class PresentationManager:
         COM 探测每 2 tick(1s) 一次 (实例线程缓存后单次仅毫秒级):
         翻页笔/鼠标在放映中翻页后, 进度最迟 ~1s 同步到新页。"""
         if not (self._active or self._rehearsing):
+            return
+        if self._remote_observation():
             return
         self._poll_tick = getattr(self, "_poll_tick", 0) + 1
         state = self._actual_state(probe_com=(self._poll_tick % 2 == 1))

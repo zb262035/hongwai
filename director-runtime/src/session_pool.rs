@@ -14,7 +14,7 @@ pub trait ReceiverBackend:Send+Sync {
 struct Active {id:u64,epoch:u64,remote_display:usize}
 #[derive(Default)]
 struct Sessions {active:HashMap<String,Active>,retiring:HashMap<String,Active>,epochs:HashMap<String,u64>}
-pub struct SessionPoolInner {pub registry:Arc<SourceRegistry>,pub frames:Arc<FrameDistributor>,sessions:Mutex<Sessions>}
+pub struct SessionPoolInner {pub registry:Arc<SourceRegistry>,pub frames:Arc<FrameDistributor>,sessions:Mutex<Sessions>,stale_epoch_dropped:AtomicU64,wrong_display_dropped:AtomicU64}
 #[derive(Clone)]
 pub struct FrameSink {pub source_id:String,pub session_id:u64,pub session_epoch:u64,inner:Arc<SessionPoolInner>}
 impl FrameSink {
@@ -23,7 +23,9 @@ impl FrameSink {
         // disconnect cannot return having fenced a callback that later publishes.
         let sessions=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
         match sessions.active.get(&self.source_id) {
-            Some(s) if s.id==self.session_id && s.epoch==self.session_epoch && s.remote_display==input.remote_display=>{},_=>return false,
+            Some(s) if s.id==self.session_id && s.epoch==self.session_epoch=>{
+                if s.remote_display!=input.remote_display {self.inner.wrong_display_dropped.fetch_add(1,Ordering::Relaxed);return false}
+            },_=>{self.inner.stale_epoch_dropped.fetch_add(1,Ordering::Relaxed);return false},
         }
         if self.inner.registry.snapshot(&self.source_id,now).is_none() {return false}
         match self.inner.frames.publish(&self.source_id,input,now) {
@@ -31,14 +33,17 @@ impl FrameSink {
         }
     }
 }
+#[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+pub struct SessionPoolMetrics {pub stale_epoch_dropped:u64,pub wrong_display_dropped:u64}
 pub struct SessionPool {
     pub inner:Arc<SessionPoolInner>,backend:Arc<dyn ReceiverBackend>,vault:Option<Arc<CredentialVault>>,
     operations:Mutex<HashMap<String,Arc<Mutex<()>>>>,
 }
 impl SessionPool {
     pub fn new(registry:Arc<SourceRegistry>,frames:Arc<FrameDistributor>,backend:Arc<dyn ReceiverBackend>,vault:Option<Arc<CredentialVault>>)->Self {
-        Self {inner:Arc::new(SessionPoolInner {registry,frames,sessions:Mutex::new(Sessions::default())}),backend,vault,operations:Mutex::new(HashMap::new())}
+        Self {inner:Arc::new(SessionPoolInner {registry,frames,sessions:Mutex::new(Sessions::default()),stale_epoch_dropped:AtomicU64::new(0),wrong_display_dropped:AtomicU64::new(0)}),backend,vault,operations:Mutex::new(HashMap::new())}
     }
+    pub fn metrics(&self)->SessionPoolMetrics {SessionPoolMetrics {stale_epoch_dropped:self.inner.stale_epoch_dropped.load(Ordering::Relaxed),wrong_display_dropped:self.inner.wrong_display_dropped.load(Ordering::Relaxed)}}
     fn operation(&self,id:&str)->Arc<Mutex<()>> {self.operations.lock().unwrap_or_else(|e|e.into_inner()).entry(id.into()).or_default().clone()}
     pub fn connect(&self,source_id:&str)->Result<(u64,u64),String> {
         let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
@@ -114,6 +119,29 @@ mod tests {
         let fresh=pool.connect("s").unwrap();assert!(fresh.1>ids[0].1);assert!(!old.push_frame(input(),Instant::now()));
         assert_eq!(frames.source_stats("s",Instant::now(),std::time::Duration::from_secs(2)).unwrap().published_frames,1);
         let sink=backend.sink(fresh.0).unwrap();let mut wrong=input();wrong.remote_display=99;assert!(!sink.push_frame(wrong,Instant::now()));
+        assert_eq!(pool.metrics(),SessionPoolMetrics {stale_epoch_dropped:1,wrong_display_dropped:1});
         drop(pool);assert!(!sink.push_frame(input(),Instant::now()));
     }
+    #[test]
+    fn reconnect_storm_and_disconnect_release_every_session() {
+        let registry=Arc::new(SourceRegistry::default());
+        registry.register(SourceConfig {source_id:"s".into(),alias:"s".into(),endpoint:SourceEndpoint {host:"sender".into(),remote_display:2,..Default::default()}}).unwrap();
+        let backend=Arc::new(MockReceiverBackend::default());
+        let pool=Arc::new(SessionPool::new(registry,Arc::new(FrameDistributor::new()),backend.clone(),None));
+        let threads:Vec<_>=(0..8).map(|_| {let pool=pool.clone();std::thread::spawn(move || {
+            for _ in 0..100 {pool.connect("s").unwrap();pool.disconnect("s","storm").unwrap();}
+        })}).collect();
+        for thread in threads {thread.join().unwrap();}
+        assert_eq!(backend.start_count(),backend.stop_count());
+        assert!(backend.sinks.lock().unwrap().is_empty());
+        assert!(pool.inner.sessions.lock().unwrap().active.is_empty());
+        let (id,_)=pool.connect("s").unwrap();let sink=backend.sink(id).unwrap();
+        pool.disconnect("s","done").unwrap();
+        assert!(!sink.push_frame(input(),Instant::now()));
+        assert_eq!(pool.metrics().stale_epoch_dropped,1);
+        assert!(backend.sinks.lock().unwrap().is_empty());
+        pool.disconnect("s","again").unwrap();
+        assert_eq!(backend.start_count(),backend.stop_count());
+    }
+
 }

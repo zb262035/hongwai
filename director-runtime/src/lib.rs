@@ -13,3 +13,6 @@ pub mod session_pool;
 pub mod domain_api;
 #[cfg(windows)]
 pub use d3d11_presenter::*;
+
+#[cfg(windows)]
+pub mod rustdesk_backend;

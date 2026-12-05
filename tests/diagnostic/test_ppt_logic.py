@@ -98,19 +98,22 @@ print("[4] near_miss 自动确认 OK")
 
 # ── 5. match_ppt_prompt: 常规绑定 ────────────────────────────
 ppt = PPTManager()
-ppt._bindings_cache["全栈"] = ([{"prompt": "下一页", "page": 3, "click": 0},
-                               {"prompt": "看架构图", "page": 5, "click": 2}],
-                               __import__("time").time())
-pr, pg, ck = ppt.match_ppt_prompt("全栈", "请看下一页")
-assert (pr, pg, ck) == ("下一页", 3, 0)
-pr, pg, ck = ppt.match_ppt_prompt("全栈", "看下架构的图")  # 模糊 0.89 ≥ 0.8
-assert pr == "看架构图" and pg == 5 and ck == 2
-pr, pg, ck = ppt.match_ppt_prompt("全栈", "看下架构的图形设计")  # 模糊 < 0.8
-assert pr is None, "低于阈值不应命中"
-pr, _, _ = ppt.match_ppt_prompt("全栈", "别下一页")  # 紧邻否定词被守卫拦截
-assert pr is None
-pr, _, _ = ppt.match_ppt_prompt("全栈", "完全无关的一句话内容")
-assert pr is None
+from unittest.mock import patch
+from app.managers.ppt_manager import invalidate_ppt_binding_cache
+invalidate_ppt_binding_cache()
+with patch('app.managers.ppt_manager.storage.get_ppt_bindings', return_value=[{"prompt": "下一页", "page": 3, "click": 0},
+                               {"prompt": "看架构图", "page": 5, "click": 2}]):
+    pr, pg, ck = ppt.match_ppt_prompt("全栈", "请看下一页")
+    assert (pr, pg, ck) == ("下一页", 3, 0)
+    pr, pg, ck = ppt.match_ppt_prompt("全栈", "看下架构的图")  # 模糊 0.89 ≥ 0.8
+    assert pr == "看架构图" and pg == 5 and ck == 2
+    pr, pg, ck = ppt.match_ppt_prompt("全栈", "看下架构的图形设计")  # 模糊 < 0.8
+    assert pr is None, "低于阈值不应命中"
+    pr, _, _ = ppt.match_ppt_prompt("全栈", "别下一页")  # 紧邻否定词被守卫拦截
+    assert pr is None
+    pr, _, _ = ppt.match_ppt_prompt("全栈", "完全无关的一句话内容")
+    assert pr is None
+invalidate_ppt_binding_cache()
 print("[5] match_ppt_prompt: 精确/包含/否定/无关 OK")
 
 print("\nALL OK")

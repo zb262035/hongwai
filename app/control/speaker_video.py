@@ -7,7 +7,7 @@ import time
 from uuid import uuid4
 
 from app import storage
-from app.control.director_client import _fence_fields
+from app.control.director_client import _snapshot_fields
 from app.control.speaker_tracker import IdentityEvidence, SpeakerDecision, SpeakerStatus
 
 
@@ -24,11 +24,11 @@ class SpeakerVideoController:
         self._applied_source_id = None
         self._last_mode = None
 
-    def handle_decision(self, evidence: IdentityEvidence, decision: SpeakerDecision) -> dict:
+    def handle_decision(self, evidence: IdentityEvidence, decision: SpeakerDecision, *, frozen_fence=None) -> dict:
         with self._state_lock:
-            return self._handle_decision(evidence, decision)
+            return self._handle_decision(evidence, decision, frozen_fence)
 
-    def _handle_decision(self, evidence, decision):
+    def _handle_decision(self, evidence, decision, frozen_fence):
         mode = storage.get_auto_video_mode()
         self._last_mode = mode
         if mode != "live":
@@ -36,6 +36,16 @@ class SpeakerVideoController:
             self._applied_source_id = None
         if mode == 'off':
             return {'mode': 'off', 'action': 'ignored', 'reason': 'mode_off'}
+        if mode == 'live':
+            if (not isinstance(frozen_fence, dict)
+                    or any(not isinstance(frozen_fence.get(k), str) or not frozen_fence[k]
+                           for k in ('boot_epoch', 'recognition_session_id', 'fence_id'))
+                    or not isinstance(frozen_fence.get('target_generations'), dict)
+                    or type(frozen_fence['target_generations'].get('program')) is not int
+                    or frozen_fence['target_generations']['program'] < 0):
+                return {'mode': 'live', 'action': 'rejected', 'reason': 'missing_frozen_fence'}
+            if max(0, int(round((self.clock() - evidence.ended_at) * 1000))) > self.ttl_ms:
+                return {'mode': 'live', 'action': 'rejected', 'reason': 'stale_capture_age'}
         if not decision.current_speaker:
             return {'mode': mode, 'action': 'noop', 'reason': decision.reason}
         binding = storage.get_speaker_video_binding(decision.current_speaker)
@@ -65,7 +75,7 @@ class SpeakerVideoController:
         if client is None:
             return {'mode': mode, 'action': 'rejected', 'reason': 'director_unavailable'}
         try:
-            fields = _fence_fields(client, 'program', self.ttl_ms)
+            fields = _snapshot_fields(frozen_fence, 'program')
             proposal = {'request_id': uuid4().hex, 'target': 'program', 'source': 'auto',
                         'action_kind': 'select_source', 'desired_state': {'source_id': binding['source_id']},
                         'utterance_id': evidence.audio_id, 'evidence_id': decision.evidence_id,

@@ -56,6 +56,17 @@ class WorkerTests(unittest.TestCase):
         self.rpc("shutdown")
         self.assertEqual(self.child.wait(timeout=5), 0)
 
+    def test_unverified_step_is_unknown_over_rpc(self):
+        # Run the real framing loop with an injected backend outcome.
+        code = "from scripts import ppt_com_worker as w; w.MockDeck.execute=lambda *a:(False,'step_unverified'); w.main()"
+        result = subprocess.run([PYTHON, '-c', code, '--mock'], cwd=ROOT,
+            input=b'{"id":"u","op":"goto","params":{"page":2,"click":1}}\n',
+            capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        response = json.loads(result.stdout)
+        self.assertEqual((response['ok'], response['status'], response['reason']),
+                         (False, 'unknown', 'step_unverified'))
+
     def test_eof_clean_exit(self):
         self.rpc("ping")
         self.child.stdin.close()

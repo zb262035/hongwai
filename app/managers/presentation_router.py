@@ -126,7 +126,8 @@ class PresentationRouter:
                            else manager.goto_state(page, click))
             else:
                 ok, msg = (manager.next_step() if action == 'next' else manager.prev_step())
-            finish = authority.mark_completed if ok else authority.mark_failed
+            finish = (authority.mark_unknown if not ok and msg == 'step_unverified'
+                      else authority.mark_completed if ok else authority.mark_failed)
             self._last_receipt = finish(receipt.action_id, reason=msg)
             return ok, msg
         except Exception:

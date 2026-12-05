@@ -91,6 +91,49 @@ def canonical_deck_id(pres) -> tuple[Optional[str], bool]:
     return f"unsaved:{name}", False
 
 
+_binding_cache = {}
+_binding_cache_lock = threading.Lock()
+
+
+def invalidate_ppt_binding_cache(username=None):
+    with _binding_cache_lock:
+        if username is None:
+            _binding_cache.clear()
+        else:
+            _binding_cache.pop(username, None)
+
+
+def _get_cached_ppt_bindings(username):
+    with _binding_cache_lock:
+        cached = _binding_cache.get(username)
+        if cached is None or time.monotonic() - cached[1] >= PPT_CACHE_TTL:
+            cached = (storage.get_ppt_bindings(username), time.monotonic())
+            _binding_cache[username] = cached
+        return cached[0]
+
+
+def match_ppt_prompt_from_storage(username: str, text: str):
+    """Returns (prompt, page, click) or (None, None, None)."""
+    bindings = _get_cached_ppt_bindings(username)
+    if not bindings:
+        return None, None, None
+
+    text_n = _t_normalize(text)
+    for b in bindings:
+        prompt_n = _t_normalize(b['prompt'])
+        if text_n == prompt_n:
+            return b['prompt'], b['page'], b.get('click', 0)
+        if prompt_n in text_n:
+            idx = text_n.index(prompt_n)
+            if idx > 0 and _t_negation(text_n[:idx]):
+                continue
+            return b['prompt'], b['page'], b.get('click', 0)
+        ratio = difflib.SequenceMatcher(None, text_n, prompt_n).ratio()
+        if ratio >= PPT_FUZZY_MATCH_THRESHOLD:
+            return b['prompt'], b['page'], b.get('click', 0)
+    return None, None, None
+
+
 class PPTManager:
     def __init__(self, *, require_saved_or_bound=True, window_placement_hook=None):
         self._bound_deck_id = None
@@ -98,9 +141,6 @@ class PPTManager:
         # MoveWindow-compatible hook: (hwnd, x, y, width, height, repaint).
         self._window_placement_hook = window_placement_hook
         self._command_deck_id = None
-        self._bindings_cache = {}    # username -> (bindings, timestamp)
-        self._cache_ttl = PPT_CACHE_TTL
-        self._cache_lock = threading.Lock()
         self._com_cache = {}         # thread_id -> ppt COM 实例 (线程池常驻, 复用免重复 GetActiveObject)
         self._com_cache_lock = threading.Lock()
         self._last_cmd = {"page": 0, "ts": 0.0}  # 最近一次成功换页指令:
@@ -120,23 +160,10 @@ class PPTManager:
             self._last_cmd = {"page": int(page), "ts": time.time()}
 
     def _get_cached_bindings(self, username):
-        now = time.time()
-        with self._cache_lock:
-            if username in self._bindings_cache:
-                bindings, ts = self._bindings_cache[username]
-                if now - ts < self._cache_ttl:
-                    return bindings
-        bindings = storage.get_ppt_bindings(username)
-        with self._cache_lock:
-            self._bindings_cache[username] = (bindings, time.time())
-        return bindings
+        return _get_cached_ppt_bindings(username)
 
     def invalidate_cache(self, username=None):
-        with self._cache_lock:
-            if username:
-                self._bindings_cache.pop(username, None)
-            else:
-                self._bindings_cache.clear()
+        invalidate_ppt_binding_cache(username)
 
     def get_user_bindings(self, username):
         return storage.get_ppt_bindings(username)
@@ -157,25 +184,7 @@ class PPTManager:
         return result
 
     def match_ppt_prompt(self, username, text):
-        """Returns (prompt, page, click) or (None, None, None)."""
-        bindings = self._get_cached_bindings(username)
-        if not bindings:
-            return None, None, None
-
-        text_n = _t_normalize(text)
-        for b in bindings:
-            prompt_n = _t_normalize(b['prompt'])
-            if text_n == prompt_n:
-                return b['prompt'], b['page'], b.get('click', 0)
-            if prompt_n in text_n:
-                idx = text_n.index(prompt_n)
-                if idx > 0 and _t_negation(text_n[:idx]):
-                    continue
-                return b['prompt'], b['page'], b.get('click', 0)
-            ratio = difflib.SequenceMatcher(None, text_n, prompt_n).ratio()
-            if ratio >= PPT_FUZZY_MATCH_THRESHOLD:
-                return b['prompt'], b['page'], b.get('click', 0)
-        return None, None, None
+        return match_ppt_prompt_from_storage(username, text)
 
     def _get_ppt_instance(self, allow_launch=False):
         """Get a PowerPoint/WPS Presentation COM instance.
@@ -511,7 +520,7 @@ class PPTManager:
                             if int(view.GetClickIndex()) != 0:
                                 return False, "step_reset_failed"
                         except Exception:
-                            pass
+                            return False, "step_unverified"
                 if click and target["has_slideshow"]:
                     try:
                         click = min(click, int(view.GetClickCount()))
@@ -534,7 +543,7 @@ class PPTManager:
                         if int(view.GetClickIndex()) != click:
                             return False, "step_position_failed"
                     except Exception:
-                        pass
+                        return False, "step_unverified"
                 self._note_cmd_page(page)
                 return True, f"Jump sent to slide {page}, step {click}"
             except Exception as exc:

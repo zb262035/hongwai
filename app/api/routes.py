@@ -1195,6 +1195,10 @@ async def add_ppt_binding(req: PPTBindingRequest):
     from app import storage
     success, msg = storage.add_ppt_binding(req.username, req.prompt, req.page_number, req.click)
     if success:
+        from app.managers.ppt_manager import invalidate_ppt_binding_cache
+        invalidate_ppt_binding_cache(req.username)
+        if _managers.get("ppt") is not None:
+            _managers["ppt"].invalidate_cache(req.username)
         invalidate_cache('get_users', 'get_binding_relations')
         _managers['listen'].invalidate_prompt_cache(req.username)
         return {"status": "success", "message": msg}
@@ -1209,6 +1213,10 @@ async def delete_ppt_binding(req: PPTDeleteRequest):
     success, msg = storage.delete_ppt_binding(req.username, req.prompt)
     invalidate_cache('get_users', 'get_binding_relations')
     if success:
+        from app.managers.ppt_manager import invalidate_ppt_binding_cache
+        invalidate_ppt_binding_cache(req.username)
+        if _managers.get("ppt") is not None:
+            _managers["ppt"].invalidate_cache(req.username)
         return {"status": "success", "message": msg}
     raise HTTPException(404, msg)
 

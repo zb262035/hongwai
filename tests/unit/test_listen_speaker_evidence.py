@@ -34,6 +34,98 @@ class ListenSpeakerEvidenceTests(unittest.TestCase):
         with patch('app.managers.listen_manager.time.monotonic', return_value=self.now):
             return self.listener._identify_and_execute(text, object(), utterance_s=.25, capture_meta=meta)
 
+    def test_enqueue_uses_only_fresh_cache_without_network(self):
+        import threading
+        from types import SimpleNamespace
+        m = self.listener
+        client = Mock()
+        client.fetch_fence.side_effect = RuntimeError('unreachable')
+        m._presentation_router = SimpleNamespace(client=client)
+        m._cached_fence = None
+        m._cached_fence_lock = threading.Lock()
+        audio = np.ones(16000, dtype=np.float32)
+        m._enqueue_work('segment', audio)
+        self.assertIsNone(m._segment_queue.get_nowait()[1][1]['fence'])
+        client.fetch_fence.assert_not_called()
+        client.fetch_fence.side_effect = None
+        client.fetch_fence.return_value = {'fence_id':'f', 'target_generations':{'program':3}}
+        with patch('app.managers.listen_manager.time.monotonic', return_value=100):
+            m.refresh_fence_cache()
+            client.fetch_fence.reset_mock()
+            m._enqueue_work('segment', audio)
+            fence = m._segment_queue.get_nowait()[1][1]['fence']
+            self.assertEqual(fence['fence_id'], 'f')
+            fence['target_generations']['program'] = 99
+            self.assertEqual(m._capture_control_fence()['target_generations']['program'], 3)
+            client.fetch_fence.assert_not_called()
+        with patch('app.managers.listen_manager.time.monotonic', return_value=106):
+            self.assertIsNone(m._capture_control_fence())
+        client.fetch_fence.assert_not_called()
+
+    def test_slow_refresher_does_not_block_capture_or_publish_after_stop(self):
+        import threading
+        from types import SimpleNamespace
+        m = self.listener
+        entered, release, stop = threading.Event(), threading.Event(), threading.Event()
+        def slow_fetch(**kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test timed out')
+            return {'fence_id':'late'}
+        client = Mock()
+        client.fetch_fence.side_effect = slow_fetch
+        m._presentation_router = SimpleNamespace(client=client)
+        m._cached_fence = None
+        m._cached_fence_lock = threading.Lock()
+        worker = threading.Thread(target=m._fence_refresher_loop, args=(stop,))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            # The actual fetch remains blocked until after enqueue has returned.
+            m._enqueue_work('segment', np.ones(16000, dtype=np.float32))
+            self.assertIsNone(m._segment_queue.get_nowait()[1][1]['fence'])
+            self.assertEqual(client.fetch_fence.call_count, 1)
+            stop.set()
+        finally:
+            stop.set()
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(m._cached_fence)
+
+    def test_speaker_callback_receives_capture_fence(self):
+        callback = Mock()
+        self.listener._on_speaker_decision = callback
+        fence = {'fence_id':'captured'}
+        self.identify(meta=dict(audio_id='clip', started_at=99., ended_at=100., fence=fence))
+        self.assertEqual(callback.call_args.kwargs, {'frozen_fence':fence})
+
+    def test_stack_normal_binding_submits_goto_with_frozen_capture(self):
+        from app.control.director_client import RemotePresentationProxy
+        from app.managers.ppt_manager import invalidate_ppt_binding_cache
+        m = self.listener
+        client = Mock()
+        client.submit_proposal.return_value = {'status':'completed', 'reason':''}
+        m._presentation_router = RemotePresentationProxy(client)
+        m.add_emit_log = Mock()
+        fence = {'boot_epoch':'b', 'recognition_session_id':'s', 'fence_id':'f',
+                 'target_generations':{'presentation':7}}
+        meta = dict(audio_id='clip', started_at=99., ended_at=100., fence=fence)
+        invalidate_ppt_binding_cache()
+        try:
+            with patch('app.managers.ppt_manager.storage.get_ppt_bindings', return_value=[{'prompt':'opening', 'page':3, 'click':2}]):
+                result = self.identify('opening', meta)
+            self.assertEqual(result['status'], 'executed')
+            proposal = client.submit_proposal.call_args.args[0]
+            self.assertEqual(proposal['source'], 'auto')
+            self.assertEqual(proposal['action_kind'], 'goto')
+            self.assertEqual(proposal['desired_state'], {'page':3, 'click':2})
+            self.assertEqual(proposal['fence_id'], 'f')
+            self.assertEqual(proposal['expected_generation'], 7)
+            client.fetch_fence.assert_not_called()
+        finally:
+            invalidate_ppt_binding_cache()
+
     def test_blank_text_confirms_raw_evidence(self):
         for text in ('', '  '):
             self.assertEqual(self.identify(text), {'status': 'processed', 'text': ''})

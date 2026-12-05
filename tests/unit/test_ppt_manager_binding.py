@@ -68,9 +68,25 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(self.m.goto_state(3, 0)[0])
         view.GotoSlide.assert_called_with(3)
         view.GetClickIndex.side_effect = RuntimeError('unreadable')
-        self.assertTrue(self.m.goto_state(3, 0)[0])
+        self.assertEqual(self.m.goto_state(3, 0), (False, 'step_unverified'))
+        view.GotoClick.side_effect = None
+        self.assertEqual(self.m.goto_state(3, 2), (False, 'step_unverified'))
+        view.GotoClick.side_effect = RuntimeError('unsupported')
         view.GotoSlide.side_effect = RuntimeError('refused')
         self.assertEqual(self.m.goto_state(3, 0), (False, 'step_reset_failed'))
+
+    def test_router_records_unverified_step_as_unknown(self):
+        from app.control import ControlAuthority, ActionStatus
+        from app.managers.presentation_router import PresentationRouter
+        authority = ControlAuthority(armed=True)
+        self.m.bind_deck(canonical_deck_id(self.a)[0])
+        self.aw.View.GetClickIndex.side_effect = RuntimeError('unreadable')
+        router = PresentationRouter(self.m, None, authority)
+        router.select('native')
+        for click in (0, 2):
+            self.assertEqual(router.execute('goto', 3, click), (False, 'step_unverified'))
+            self.assertEqual(router._last_receipt.status, ActionStatus.UNKNOWN)
+            self.assertEqual(router._last_receipt.reason, 'step_unverified')
 
     def actions(self, m):
         return [lambda: m.jump_to_page(3), m.next_step, m.prev_step,

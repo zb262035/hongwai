@@ -102,6 +102,9 @@ class DualServicePresentationSync(unittest.TestCase):
         listener = ListenManager.__new__(ListenManager)
         listener._presentation_manager = manager
         listener._presentation_router = self.proxy
+        listener._cached_fence = None
+        listener._cached_fence_lock = threading.Lock()
+        listener.refresh_fence_cache()
         listener.log = Mock()
         listener.add_emit_log = Mock()
         return listener

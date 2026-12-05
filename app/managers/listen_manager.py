@@ -86,6 +86,10 @@ class ListenManager:
         self._user_manager = user_manager
         self._speaker_tracker = None
         self._on_speaker_decision = None
+        self._cached_fence = None
+        self._cached_fence_lock = threading.Lock()
+        self._fence_refresher_stop = threading.Event()
+        self._fence_refresher_thread = None
         self._vp_manager = voiceprint_manager
         self._serial_manager = serial_manager
         self._ir_manager = ir_code_manager
@@ -173,6 +177,45 @@ class ListenManager:
                 "started_at": max(0.0, ended_at - len(audio_np) / TARGET_SAMPLE_RATE),
                 "ended_at": ended_at}
 
+    def refresh_fence_cache(self, ttl_ms=5000, *, _stop=None):
+        from copy import deepcopy
+        router = getattr(self, '_presentation_router', None)
+        remote = getattr(self, '_remote_ir_authorizer', None)
+        client = getattr(router, 'client', None) or getattr(remote, 'client', None)
+        fetched_at = time.monotonic()
+        try:
+            fence = deepcopy(client.fetch_fence(ttl_ms=ttl_ms)) if client else None
+            if fence is not None:
+                fence['expires_at_monotonic'] = fetched_at + ttl_ms / 1000.0
+            with self._cached_fence_lock:
+                if _stop is None or not _stop.is_set():
+                    self._cached_fence = fence
+            return deepcopy(fence)
+        except Exception:
+            with self._cached_fence_lock:
+                if _stop is None or not _stop.is_set():
+                    self._cached_fence = None
+            return None
+
+    def _fence_refresher_loop(self, stop):
+        while not stop.is_set():
+            self.refresh_fence_cache(_stop=stop)
+            stop.wait(1.0)
+
+    def _start_fence_refresher(self):
+        router = getattr(self, '_presentation_router', None)
+        remote = getattr(self, '_remote_ir_authorizer', None)
+        if not (getattr(router, 'client', None) or getattr(remote, 'client', None)):
+            return
+        if (self._fence_refresher_thread and self._fence_refresher_thread.is_alive()
+                and not self._fence_refresher_stop.is_set()):
+            return
+        self._fence_refresher_stop = threading.Event()
+        self._fence_refresher_thread = threading.Thread(
+            target=self._fence_refresher_loop, args=(self._fence_refresher_stop,),
+            name='fence-refresher', daemon=True)
+        self._fence_refresher_thread.start()
+
     def _capture_control_fence(self, ttl_ms=5000):
         captured_at = time.monotonic()
         router = getattr(self, '_presentation_router', None)
@@ -180,7 +223,12 @@ class ListenManager:
         client = getattr(router, 'client', None) or getattr(remote, 'client', None)
         try:
             if client is not None:
-                return {**client.fetch_fence(ttl_ms=ttl_ms), 'captured_at': captured_at}
+                from copy import deepcopy
+                with self._cached_fence_lock:
+                    cached = self._cached_fence
+                    if cached and captured_at < cached['expires_at_monotonic']:
+                        return {**deepcopy(cached), 'captured_at': captured_at}
+                return None
             authority = getattr(router, 'authority', None) or getattr(self, '_control_authority', None)
             if authority is not None:
                 if not authority.strict_fencing:
@@ -1005,7 +1053,13 @@ class ListenManager:
                     decision = tracker.ingest(evidence)
                     callback = getattr(self, '_on_speaker_decision', None)
                     if callback is not None:
-                        callback(evidence, decision)
+                        import inspect
+                        try:
+                            inspect.signature(callback).bind(evidence, decision, frozen_fence=None)
+                        except TypeError:
+                            callback(evidence, decision)
+                        else:
+                            callback(evidence, decision, frozen_fence=capture_meta.get('fence'))
                 except Exception:
                     logger.warning("Speaker evidence consumer failed")
         t_id = (time.perf_counter() - t0) * 1000
@@ -1122,8 +1176,10 @@ class ListenManager:
 
         # Check PPT binding (skip if a different prompt already matched IR —
         # same-prompt dual binding IR+PPT is a legitimate user design).
-        elif self._ppt_manager:
-            ppt_prompt, ppt_page, ppt_click = self._ppt_manager.match_ppt_prompt(identified_user, text)
+        elif self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False):
+            from app.managers.ppt_manager import match_ppt_prompt_from_storage
+            matcher = self._ppt_manager.match_ppt_prompt if self._ppt_manager else match_ppt_prompt_from_storage
+            ppt_prompt, ppt_page, ppt_click = matcher(identified_user, text)
             skip_ppt = bool(matched_prompt) and ppt_prompt != matched_prompt
             if ppt_page and not skip_ppt:
                 self.log(f"PPT matched: '{ppt_prompt}' -> page {ppt_page} click {ppt_click}")
@@ -1336,6 +1392,7 @@ class ListenManager:
         if ok and msg != "Already server-listening":
             # 联动: 录音开起来即自动开演示模式 (PPT 已打开时; 闩内一次性,
             # 可在「PPT绑定」页手动关闭不被反抢)
+            self._start_fence_refresher()
             self._auto_start_presentation()
         return ok, msg
 
@@ -1397,6 +1454,9 @@ class ListenManager:
 
     def stop_server_listen(self):
         """Stop server-side audio capture."""
+        self._fence_refresher_stop.set()
+        with self._cached_fence_lock:
+            self._cached_fence = None
         with self._server_lock:
             self._server_listening = False
             with self._pres_auto_lock:

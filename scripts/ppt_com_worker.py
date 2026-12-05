@@ -159,7 +159,7 @@ def main():
                     op = None
                     raise ValueError("invalid_request")
                 ok, reason = backend.execute(op, params)
-                status = "completed" if ok else "failed"
+                status = "completed" if ok else "unknown" if reason == "step_unverified" else "failed"
             except (ValueError, KeyError, TypeError) as exc:
                 reason = str(exc)[:256]
             except Exception as exc:

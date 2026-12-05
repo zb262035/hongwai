@@ -48,7 +48,7 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         parser = ShellParser()
         parser.feed(html)
-        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205a'])
+        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205b'])
         self.assertEqual(parser.inline, [])
         for forbidden in ['localStorage', 'sessionStorage', 'innerHTML', 'console.log', 'console.debug']:
             self.assertNotIn(forbidden, js)
@@ -61,6 +61,30 @@ class DirectorConsoleUI(unittest.TestCase):
         self.assertIn('state.busy', js)
         self.assertIn("cache: 'no-store'", js)
         self.assertIn("}, 1000)", js)
+
+    def test_dom_ids_and_js_boot_without_error(self):
+        html = (ROOT / 'templates/director.html').read_text(encoding='utf-8-sig')
+        js = JS.read_text(encoding='utf-8-sig')
+        ids = set(re.findall(r'id="([^"]+)"', html))
+        # el() creates tags in this script; $() is the ID lookup helper.
+        refs = set(re.findall(r"(?:\$|action|form|getElementById)\('([^']+)'", js))
+        refs.update(('arm', 'disarm', 'prev', 'next', 'tv1-status', 'tv2-status'))
+        self.assertFalse(refs - ids, refs - ids)
+        node = shutil.which('node')
+        self.assertIsNotNone(node, 'Node required for DOM initialization smoke')
+        stub = r"""
+const fs = require('fs'), vm = require('vm');
+const ids = new Set(JSON.parse(process.argv[1]));
+function element() { return {value:'', hidden:false, addEventListener(){}, append(){}, replaceChildren(){}, setAttribute(){}, removeAttribute(){}, contains(){return false;}}; }
+const elements = new Map([...ids].map(id => [id, element()]));
+global.document = {getElementById:id => elements.get(id) || null, createElement:element, addEventListener(){}, hidden:true};
+global.window = {addEventListener(){}};
+global.setInterval = () => 0;
+global.fetch = async () => ({status:401, ok:false});
+vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
+"""
+        result = subprocess.run([node, '--unhandled-rejections=strict', '-e', stub, json.dumps(sorted(ids)), str(JS)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_javascript_syntax(self):
         node = shutil.which('node')
@@ -135,7 +159,7 @@ class DirectorConsoleUI(unittest.TestCase):
                         if proc.poll() is not None or time.monotonic() > deadline:
                             self.fail('Director failed to start')
                         time.sleep(.1)
-                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205a', 'application/javascript')]:
+                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205b', 'application/javascript')]:
                     status, headers, body = request('GET', path)
                     self.assertEqual(status, 200)
                     self.assertEqual(headers['cache-control'], 'no-store')

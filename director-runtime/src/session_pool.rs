@@ -12,6 +12,7 @@ pub fn classify_receiver_status(kind: &str, text: &str) -> ReceiverStatusEvent {
     match kind {
         "connected" => ReceiverStatusEvent::Connected,
         "input-password" => ReceiverStatusEvent::Fatal("password_required"),
+        "re-input-password" => ReceiverStatusEvent::Fatal("auth_failed"),
         "restarting" | "restarting-show" => ReceiverStatusEvent::Fatal("peer_restarting"),
         "error" => {
             let lower = text.to_lowercase();
@@ -219,6 +220,7 @@ mod tests {
             assert_eq!(classify_receiver_status("error",text),ReceiverStatusEvent::Fatal(code));
         }
         assert_eq!(classify_receiver_status("input-password","secret"),ReceiverStatusEvent::Fatal("password_required"));
+        assert_eq!(classify_receiver_status("re-input-password","Do you want to enter again?"),ReceiverStatusEvent::Fatal("auth_failed"));
         for kind in ["success","message",""] {assert_eq!(classify_receiver_status(kind,"password secret"),ReceiverStatusEvent::Ignored);}
         for kind in ["restarting","restarting-show"] {assert_eq!(classify_receiver_status(kind,"secret"),ReceiverStatusEvent::Fatal("peer_restarting"));}
     }

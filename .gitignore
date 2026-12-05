@@ -24,3 +24,4 @@ Thumbs.db
 
 # Separate Git checkout for the pinned RustDesk P0 experiment.
 /rustdesk-p0/
+dist/

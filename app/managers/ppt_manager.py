@@ -494,6 +494,24 @@ class PPTManager:
                     return False, "no_presentation_window"
                 if not target["has_slideshow"] or int(view.Slide.SlideIndex) != page:
                     view.GotoSlide(page)
+                if click == 0 and target["has_slideshow"]:
+                    try:
+                        current = int(view.GetClickIndex())
+                    except Exception:
+                        current = None
+                    if current != 0:
+                        try:
+                            view.GotoClick(0)
+                        except Exception:
+                            try:
+                                view.GotoSlide(page)
+                            except Exception:
+                                return False, "step_reset_failed"
+                        try:
+                            if int(view.GetClickIndex()) != 0:
+                                return False, "step_reset_failed"
+                        except Exception:
+                            pass
                 if click and target["has_slideshow"]:
                     try:
                         click = min(click, int(view.GetClickCount()))
@@ -511,6 +529,12 @@ class PPTManager:
                             return False, "goto_click_unavailable"
                         for _ in range(click - current):
                             view.Next()
+                if click > 0 and target["has_slideshow"]:
+                    try:
+                        if int(view.GetClickIndex()) != click:
+                            return False, "step_position_failed"
+                    except Exception:
+                        pass
                 self._note_cmd_page(page)
                 return True, f"Jump sent to slide {page}, step {click}"
             except Exception as exc:

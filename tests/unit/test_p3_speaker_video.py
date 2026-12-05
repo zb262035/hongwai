@@ -35,6 +35,14 @@ class DatabaseCase(unittest.TestCase):
 
 
 class PersistenceTests(DatabaseCase):
+    def test_rename_preserves_active_video_binding(self):
+        storage.upsert_speaker_video_binding('alice', 'camera-a')
+        self.assertTrue(storage.rename_user('alice', 'renamed')[0])
+        self.assertIsNone(storage.get_speaker_video_binding('alice'))
+        binding = storage.get_speaker_video_binding('renamed')
+        self.assertEqual(binding['source_id'], 'camera-a')
+        self.assertTrue(binding['enabled'])
+
     def test_crud_and_cascade(self):
         self.assertEqual(storage.get_speaker_video_bindings(), [])
         self.assertIsNone(storage.get_speaker_video_binding('alice'))
@@ -131,6 +139,25 @@ class PolicyTests(DatabaseCase):
         storage.upsert_speaker_video_binding('alice', 'a')
         storage.upsert_speaker_video_binding('bob', 'b')
 
+    def test_fresh_maintained_after_shadow_and_binding_change(self):
+        storage.set_auto_video_mode('shadow')
+        self.controller.handle_decision(self.evidence, self.decision)
+        self.assertEqual(self.director.calls, [])
+        storage.set_auto_video_mode('live')
+        self.director.status = 'completed'
+        for index, source in enumerate(('a', 'a', 'new-camera')):
+            storage.upsert_speaker_video_binding('alice', source)
+            evidence = replace(self.evidence, audio_id=f'fresh-{index}')
+            decision = self.tracker.ingest(evidence)
+            self.assertTrue(decision.accepted_for_tracking)
+            self.assertFalse(decision.switched)
+            result = self.controller.handle_decision(evidence, decision)
+            self.assertEqual(result['action'], 'noop' if index == 1 else 'completed')
+            duplicate = self.tracker.ingest(evidence)
+            self.assertFalse(duplicate.accepted_for_tracking)
+            self.assertEqual(self.controller.handle_decision(evidence, duplicate)['action'], 'noop')
+        self.assertEqual(len(self.director.calls), 2)
+
     def test_off(self):
         self.assertEqual(self.controller.handle_decision(self.evidence, self.decision),
                          {'mode': 'off', 'action': 'ignored', 'reason': 'mode_off'})
@@ -179,14 +206,14 @@ class PolicyTests(DatabaseCase):
                 self.director.status = 'completed'
                 maintained = self.tracker.ingest(replace(self.evidence, audio_id=f'maintained-{reason}'))
                 self.assertFalse(maintained.switched)
-                self.assertEqual(self.controller.handle_decision(self.evidence, maintained)['action'], 'noop')
-                self.assertEqual(len(self.director.calls), count + 1)
+                self.assertEqual(self.controller.handle_decision(replace(self.evidence, audio_id=f'maintained-{reason}'), maintained)['action'], 'completed')
+                self.assertEqual(len(self.director.calls), count + 2)
         fresh = replace(self.evidence, audio_id='fresh-bob', candidate_user='bob')
         decision = self.tracker.ingest(fresh)
         self.assertTrue(decision.switched)
         self.assertEqual(self.controller.handle_decision(fresh, decision)['action'], 'completed')
         self.assertEqual(self.director.calls[-1]['desired_state'], {'source_id': 'b'})
-        self.assertEqual(self.director.fences, 3)
+        self.assertEqual(self.director.fences, 5)
         self.assertFalse(self.log.exists())
 
     def test_failure_statuses_and_transport_fail_closed(self):
@@ -202,6 +229,31 @@ class PolicyTests(DatabaseCase):
 
 
 class EvaluatorTests(unittest.TestCase):
+    def test_real_zero_target_is_insufficient(self):
+        records = generate_synthetic(500)
+        for row in records:
+            row.update(corpus_kind='real', ground_truth_speaker=None, candidate_user=None)
+        report = evaluate_dataset(records, {'alice': 'a', 'bob': 'b'})
+        self.assertFalse(report['field_gate_satisfied'])
+        for reason in ('target_clips_below_100', 'turns_below_10', 'switches_below_10'):
+            self.assertIn(reason, report['insufficient_evidence_reasons'])
+
+    def test_real_balanced_and_high_miss(self):
+        records = generate_synthetic(500)
+        for row in records: row['corpus_kind'] = 'real'
+        bindings = {'alice': 'a', 'bob': 'b'}
+        report = evaluate_dataset(records, bindings)
+        self.assertTrue(report['field_gate_satisfied'], report)
+        self.assertEqual(report['insufficient_evidence_reasons'], [])
+        # Only the first turn can confirm; all other turns miss despite fast first latency.
+        for row in records[17:]: row['candidate_user'] = None
+        report = evaluate_dataset(records, bindings)
+        self.assertGreater(report['miss_rate'], .05)
+        self.assertLessEqual(report['switch_latency_p95_ms'], 2000)
+        self.assertFalse(report['thresholds_passed'])
+        self.assertFalse(report['field_gate_satisfied'])
+        self.assertIn('miss_rate_exceeded', report['insufficient_evidence_reasons'])
+
     def test_500_synthetic_clips(self):
         report = evaluate_dataset(generate_synthetic(500), {'alice': 'a', 'bob': 'b'})
         self.assertEqual(report['total_clips'], 500)

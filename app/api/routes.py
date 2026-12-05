@@ -495,14 +495,16 @@ async def get_binding_relations():
 
 @router.get('/api/all_ppt_bindings')
 async def get_all_ppt_bindings():
-    return {"bindings": _managers['ppt'].get_all_bindings()}
+    from app import storage
+    return {"bindings": storage.get_all_ppt_bindings()}
 
 @router.get('/api/ppt_bindings/{username}')
 async def get_ppt_bindings(username: str):
     from app.managers.user_manager import is_safe_username
     if not is_safe_username(username):
         raise HTTPException(400, "Invalid username")
-    return {"bindings": _managers['ppt'].get_user_bindings(username)}
+    from app import storage
+    return {"bindings": storage.get_ppt_bindings(username)}
 
 @router.get('/api/ppt_status')
 @cached(ttl=1)  # COM 探测(GetActiveObject)每秒轮询, 1s 缓存减半开销; 手动跳页最多延迟 1s 可见
@@ -1190,7 +1192,8 @@ async def add_ppt_binding(req: PPTBindingRequest):
     from app.managers.user_manager import is_safe_username
     if not is_safe_username(req.username):
         raise HTTPException(400, "Invalid username format")
-    success, msg = _managers['ppt'].add_binding(req.username, req.prompt, req.page_number, req.click)
+    from app import storage
+    success, msg = storage.add_ppt_binding(req.username, req.prompt, req.page_number, req.click)
     if success:
         invalidate_cache('get_users', 'get_binding_relations')
         _managers['listen'].invalidate_prompt_cache(req.username)
@@ -1202,7 +1205,9 @@ async def delete_ppt_binding(req: PPTDeleteRequest):
     from app.managers.user_manager import is_safe_username
     if not is_safe_username(req.username):
         raise HTTPException(400, "Invalid username format")
-    success, msg = _managers['ppt'].delete_binding(req.username, req.prompt)
+    from app import storage
+    success, msg = storage.delete_ppt_binding(req.username, req.prompt)
+    invalidate_cache('get_users', 'get_binding_relations')
     if success:
         return {"status": "success", "message": msg}
     raise HTTPException(404, msg)

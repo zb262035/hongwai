@@ -101,6 +101,13 @@ class RemoteDirectorClient:
             raise ValueError("Invalid fence TTL")
         return self._request("GET", "/api/control/fence?" + parse.urlencode({"ttl_ms": ttl_ms}))
 
+    def capture_fence_snapshot(self, ttl_ms=5000):
+        captured_at = time.monotonic()
+        try:
+            return {**self.fetch_fence(ttl_ms=ttl_ms), "captured_at": captured_at}
+        except Exception:
+            return None
+
     def fetch_presentation_observation(self):
         return self._request("GET", "/api/observations/presentation")
 
@@ -119,10 +126,12 @@ class RemoteDirectorClient:
         return self._request("GET", self._action_path(action_id))
 
 
-def _fence_fields(client, target, ttl_ms, supplied=None):
+def _fence_fields(client, target, ttl_ms, supplied=None, require_frozen_fence=False):
     fields = dict(supplied or {})
     if any(fields.get(k) is None for k in
            ("boot_epoch", "recognition_session_id", "fence_id", "expected_generation")):
+        if require_frozen_fence:
+            raise DirectorUnavailable("missing_frozen_fence")
         fence = client.fetch_fence(ttl_ms=ttl_ms)
         values = {k: fence[k] for k in ("boot_epoch", "recognition_session_id", "fence_id")}
         values["expected_generation"] = fence["target_generations"][target]
@@ -134,6 +143,18 @@ def _fence_fields(client, target, ttl_ms, supplied=None):
             raise DirectorUnavailable("director_invalid_fence")
     if type(fields["expected_generation"]) is not int or fields["expected_generation"] < 0:
         raise DirectorUnavailable("director_invalid_fence")
+    return fields
+
+
+def _capture_age(ended_at, age):
+    return max(0, int(round((time.monotonic() - ended_at) * 1000))) if ended_at is not None else age
+
+
+def _snapshot_fields(fence, target):
+    if not isinstance(fence, dict):
+        return {}
+    fields = {k: fence[k] for k in ("boot_epoch", "recognition_session_id", "fence_id") if k in fence}
+    fields['expected_generation'] = fence.get('target_generations', {}).get(target, fence.get('expected_generation'))
     return fields
 
 
@@ -166,19 +187,21 @@ class RemotePresentationProxy:
     def execute(self, action, page=None, click=0, required_backend=None, *, source="auto",
                 utterance_id=None, evidence_id=None, boot_epoch=None,
                 recognition_session_id=None, fence_id=None, expected_generation=None,
-                capture_age_ms=0, ttl_ms=3000):
+                capture_age_ms=0, ttl_ms=3000, fence=None, capture_ended_at=None,
+                require_frozen_fence=False):
         if str(getattr(source, "value", source)).lower() != "auto":
             return False, "stack 模式下手动操作请通过 Director 执行"
         if action not in ("goto", "next", "prev"):
             return False, "invalid_action"
         try:
+            supplied = _snapshot_fields(fence, "presentation")
+            supplied.update({k: v for k, v in dict(boot_epoch=boot_epoch, recognition_session_id=recognition_session_id, fence_id=fence_id, expected_generation=expected_generation).items() if v is not None})
+            fields = _fence_fields(self.client, "presentation", ttl_ms, supplied, require_frozen_fence)
+            capture_age_ms = _capture_age(capture_ended_at, capture_age_ms)
             if required_backend is not None:
                 status = self.get_status()
                 if status["backend"] != required_backend or not status["running"]:
                     return False, "presentation_backend_mismatch"
-            fields = _fence_fields(self.client, "presentation", ttl_ms, {
-                "boot_epoch": boot_epoch, "recognition_session_id": recognition_session_id,
-                "fence_id": fence_id, "expected_generation": expected_generation})
             proposal = {"request_id": uuid4().hex, "target": "presentation", "source": "auto",
                         "action_kind": action,
                         "desired_state": {"page": page, "click": click} if action == "goto" else {},
@@ -189,6 +212,8 @@ class RemotePresentationProxy:
             status = receipt.get("status")
             reason = receipt.get("reason") or status or "director_invalid_receipt"
             return status == "completed", reason
+        except DirectorUnavailable as exc:
+            return False, "missing_frozen_fence" if str(exc) == "missing_frozen_fence" else "director_unreachable"
         except Exception:
             return False, "director_unreachable"
 
@@ -198,10 +223,15 @@ class RemoteIRAuthorizer:
         self.client = client
 
     def request_grant(self, ir_code: str, prompt: str, *, ttl_ms: int = 3000,
-                      capture_age_ms: int = 0) -> tuple[bool, dict]:
+                      capture_age_ms: int = 0, fence=None, boot_epoch=None, recognition_session_id=None,
+                      fence_id=None, expected_generation=None, capture_ended_at=None,
+                      require_frozen_fence=False) -> tuple[bool, dict]:
         started = time.monotonic()
         try:
-            fields = _fence_fields(self.client, "ir", ttl_ms)
+            supplied = _snapshot_fields(fence, "ir")
+            supplied.update({k: v for k, v in dict(boot_epoch=boot_epoch, recognition_session_id=recognition_session_id, fence_id=fence_id, expected_generation=expected_generation).items() if v is not None})
+            fields = _fence_fields(self.client, "ir", ttl_ms, supplied, require_frozen_fence)
+            capture_age_ms = _capture_age(capture_ended_at, capture_age_ms)
             identifier = uuid4().hex
             receipt = self.client.submit_proposal({
                 "request_id": identifier, "utterance_id": identifier,
@@ -217,6 +247,8 @@ class RemoteIRAuthorizer:
             # Conservative local bound: network time also consumes the send window.
             receipt["_send_deadline_monotonic"] = started + min(window, ttl_ms) / 1000
             return True, receipt
+        except DirectorUnavailable as exc:
+            return False, {"reason": "missing_frozen_fence" if str(exc) == "missing_frozen_fence" else "director_unreachable"}
         except Exception:
             return False, {"reason": "director_unreachable"}
 

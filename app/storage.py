@@ -345,7 +345,7 @@ def rename_user(old_username: str, new_username: str) -> tuple[bool, str]:
     if not conn.execute("SELECT 1 FROM users WHERE username = ?", (old_username,)).fetchone():
         return False, "User not found"
 
-    tables = ("users", "prompts", "ir_codes", "ppt_bindings", "presentation_segments")
+    tables = ("users", "prompts", "ir_codes", "ppt_bindings", "presentation_segments", "speaker_video_bindings")
     try:
         conn.execute("BEGIN IMMEDIATE")
         # 子表 FK 指向 users.username 且即时强制, 先改父行必违反约束;

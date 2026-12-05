@@ -21,6 +21,7 @@ def deck(name, full_name=None, hwnd=None):
     view = NS(Slide=NS(SlideIndex=2), Next=Mock(), Previous=Mock(),
               GotoSlide=Mock(), GotoClick=Mock(), GetClickIndex=Mock(return_value=1),
               GetClickCount=Mock(return_value=5))
+    view.GotoClick.side_effect = lambda click: setattr(view.GetClickIndex, "return_value", click)
     pres = NS(Name=name, FullName=full_name or name, Slides=NS(Count=10),
               Windows=Collection(NS(View=view)))
     window = NS(Presentation=pres, View=view, HWND=hwnd or 0)
@@ -44,6 +45,32 @@ class BindingTests(unittest.TestCase):
         self.a, self.aw = deck('A.pptx', 'C:/decks/A.pptx', 101)
         self.b, self.bw = deck('B.pptx', 'C:/decks/B.pptx', 202)
         self.m = self.manager([self.a, self.b], [self.bw, self.aw])
+
+    def test_same_slide_step_zero_reset_and_refusal(self):
+        self.m.bind_deck(canonical_deck_id(self.a)[0])
+        view = self.aw.View
+        view.Slide.SlideIndex = 3
+        view.GetClickIndex.return_value = 2
+        self.assertTrue(self.m.goto_state(3, 0)[0])
+        view.GotoClick.assert_called_once_with(0)
+        self.assertEqual(view.GetClickIndex(), 0)
+        view.GetClickIndex.return_value = 2
+        view.GotoClick.side_effect = None
+        self.assertEqual(self.m.goto_state(3, 0), (False, 'step_reset_failed'))
+
+    def test_step_zero_fallback_and_unreadable_index(self):
+        self.m.bind_deck(canonical_deck_id(self.a)[0])
+        view = self.aw.View
+        view.Slide.SlideIndex = 3
+        view.GetClickIndex.return_value = 2
+        view.GotoClick.side_effect = RuntimeError('unsupported')
+        view.GotoSlide.side_effect = lambda page: setattr(view.GetClickIndex, 'return_value', 0)
+        self.assertTrue(self.m.goto_state(3, 0)[0])
+        view.GotoSlide.assert_called_with(3)
+        view.GetClickIndex.side_effect = RuntimeError('unreadable')
+        self.assertTrue(self.m.goto_state(3, 0)[0])
+        view.GotoSlide.side_effect = RuntimeError('refused')
+        self.assertEqual(self.m.goto_state(3, 0), (False, 'step_reset_failed'))
 
     def actions(self, m):
         return [lambda: m.jump_to_page(3), m.next_step, m.prev_step,

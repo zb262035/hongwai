@@ -173,6 +173,57 @@ class ListenManager:
                 "started_at": max(0.0, ended_at - len(audio_np) / TARGET_SAMPLE_RATE),
                 "ended_at": ended_at}
 
+    def _capture_control_fence(self, ttl_ms=5000):
+        captured_at = time.monotonic()
+        router = getattr(self, '_presentation_router', None)
+        remote = getattr(self, '_remote_ir_authorizer', None)
+        client = getattr(router, 'client', None) or getattr(remote, 'client', None)
+        try:
+            if client is not None:
+                return {**client.fetch_fence(ttl_ms=ttl_ms), 'captured_at': captured_at}
+            authority = getattr(router, 'authority', None) or getattr(self, '_control_authority', None)
+            if authority is not None:
+                if not authority.strict_fencing:
+                    from app.control import ControlTarget
+                    generations = {}
+                    for target in ControlTarget:
+                        epoch, generation, issued = authority.capture_auto_fence(target)
+                        generations[target.value] = generation
+                    return dict(boot_epoch=epoch, target_generations=generations,
+                                issued_monotonic=issued, captured_at=captured_at, ttl_ms=ttl_ms)
+                fence = authority.issue_fence(ttl_ms)
+                return dict(boot_epoch=fence.boot_epoch, recognition_session_id=fence.recognition_session_id,
+                            fence_id=fence.fence_id, target_generations=dict(fence.target_generations),
+                            ttl_ms=ttl_ms, captured_at=captured_at, issued_monotonic=captured_at)
+        except Exception:
+            pass
+        return None
+
+    def _freeze_capture(self, meta=None):
+        meta = dict(meta or {})
+        meta.setdefault('capture_ended_at', meta.get('ended_at', time.monotonic()))
+        if 'fence' not in meta:
+            if any(k in meta for k in ('boot_epoch', 'fence_id', 'expected_generation')):
+                meta['fence'] = {k: meta[k] for k in ('boot_epoch', 'recognition_session_id',
+                    'fence_id', 'expected_generation', 'issued_monotonic') if k in meta}
+            else:
+                meta['fence'] = self._capture_control_fence()
+        return meta
+
+    def _capture_action_fields(self, meta, target):
+        from app.control.director_client import _snapshot_fields
+        meta = meta or {}
+        fence = meta.get('fence')
+        fields = _snapshot_fields(fence, target)
+        fields.update({k: meta[k] for k in ('boot_epoch', 'recognition_session_id', 'fence_id',
+                       'expected_generation', 'issued_monotonic') if k in meta})
+        ended_at = meta.get('capture_ended_at', meta.get('ended_at'))
+        fields['capture_age_ms'] = (max(0, int(round((time.monotonic() - ended_at) * 1000)))
+                                    if ended_at is not None else 0)
+        if fence and 'issued_monotonic' in fence:
+            fields['issued_monotonic'] = fence['issued_monotonic']
+        return fields
+
     def _auto_start_presentation(self):
         """联动开启演示模式 (服务器监听开启时调用, PPT 已打开才有意义)。
         一次性闩: 真正尝试开启后置闩——用户在「PPT绑定」页手动关闭后不被反抢;
@@ -330,23 +381,34 @@ class ListenManager:
     def _ppt_goto(self, page, click=0, *, source="auto", utterance_id=None,
                   evidence_id=None, boot_epoch=None, expected_generation=None,
                   issued_monotonic=None, recognition_session_id=None, fence_id=None,
-                  capture_age_ms=0, ttl_ms=3000):
+                  capture_age_ms=0, ttl_ms=3000, capture_meta=None):
         """Manual and voice control share the same explicitly selected backend."""
         router = getattr(self, '_presentation_router', None)
         if router is None:
             return False, "演示路由未就绪"
+        if capture_meta is not None:
+            fields = self._capture_action_fields(capture_meta, 'presentation')
+            boot_epoch = fields.get('boot_epoch')
+            expected_generation = fields.get('expected_generation')
+            recognition_session_id = fields.get('recognition_session_id')
+            fence_id = fields.get('fence_id')
+            issued_monotonic = fields.get('issued_monotonic')
+            capture_age_ms = fields['capture_age_ms']
+            if not boot_epoch and getattr(router, 'authority', None) is not None:
+                return False, 'missing_frozen_fence'
         if getattr(router, 'is_remote', False):
             return router.execute('goto', page, click, source=source, utterance_id=utterance_id,
                                   evidence_id=evidence_id, boot_epoch=boot_epoch,
                                   recognition_session_id=recognition_session_id, fence_id=fence_id,
                                   expected_generation=expected_generation,
-                                  capture_age_ms=capture_age_ms, ttl_ms=ttl_ms)
+                                  capture_age_ms=capture_age_ms, ttl_ms=ttl_ms, require_frozen_fence=True)
         if getattr(router, 'authority', None) is None:
             return router.execute('goto', page, click)
         return router.execute('goto', page, click, source=source, utterance_id=utterance_id,
                               evidence_id=evidence_id, boot_epoch=boot_epoch,
                               expected_generation=expected_generation,
-                              issued_monotonic=issued_monotonic)
+                              issued_monotonic=issued_monotonic, recognition_session_id=recognition_session_id,
+                              fence_id=fence_id, capture_age_ms=capture_age_ms, ttl_ms=ttl_ms)
 
     def _persist_setting(self, key, value):
         try:
@@ -509,7 +571,7 @@ class ListenManager:
         """Process numpy audio array directly (for server-side capture).
         Skips base64/WAV encoding/decoding and VAD (already done by caller).
         speech_segments: 调用方已算好的 Silero 段边界, 免去分句时的二次全段推理。"""
-        capture_meta = capture_meta if capture_meta is not None else self._capture_metadata(audio_np)
+        capture_meta = self._freeze_capture(capture_meta if capture_meta is not None else self._capture_metadata(audio_np))
         if not self._server_listening:
             return {"status": "ignored", "reason": "Server listening stopped"}
 
@@ -530,7 +592,7 @@ class ListenManager:
             meta = capture_meta
             if len(parts) > 1:
                 span = capture_meta["ended_at"] - capture_meta["started_at"]
-                meta = {"audio_id": f"{capture_meta['audio_id']}:{idx}",
+                meta = {**capture_meta, "audio_id": f"{capture_meta['audio_id']}:{idx}",
                         "started_at": capture_meta["started_at"] + span * offset / len(audio_np),
                         "ended_at": capture_meta["started_at"] + span * (offset + len(part)) / len(audio_np)}
             result = self._dispatch_array_single(part, capture_meta=meta)
@@ -615,6 +677,7 @@ class ListenManager:
     def process_audio_bytes(self, audio_bytes):
         """Process raw audio bytes with Silero VAD pre-filtering (browser/WS channel)."""
         capture_ended_at = time.monotonic()
+        frozen = self._freeze_capture({"capture_ended_at": capture_ended_at})
         if not self.browser_listening:
             return {"status": "ignored", "reason": "Not listening"}
 
@@ -631,7 +694,7 @@ class ListenManager:
             self.log("Audio preprocessing failed")
             return {"status": "processed", "text": ""}
 
-        capture_meta = self._capture_metadata(waveform, capture_ended_at)
+        capture_meta = {**self._capture_metadata(waveform, capture_ended_at), **frozen}
 
         # --- Silero VAD pre-filter ---
         vad_start = time.perf_counter()
@@ -676,7 +739,7 @@ class ListenManager:
             text, embedding, utterance_s=waveform.shape[-1] / TARGET_SAMPLE_RATE,
             capture_meta=capture_meta)
 
-    def _fire_ir_for_prompt(self, identified_user, matched_prompt):
+    def _fire_ir_for_prompt(self, identified_user, matched_prompt, capture_meta=None):
         """Shared automatic IR path: debounce, authorize, commit, send once, report."""
         if not self._ir_manager:
             return None
@@ -705,7 +768,10 @@ class ListenManager:
                 if remote_ir is not None:
                     try:
                         started = time.monotonic()
-                        ok_grant, grant = remote_ir.request_grant(ir_code, matched_prompt)
+                        fields = self._capture_action_fields(capture_meta, 'ir')
+                        fields.pop('issued_monotonic', None)
+                        ok_grant, grant = remote_ir.request_grant(ir_code, matched_prompt,
+                            **fields, require_frozen_fence=True)
                         if not ok_grant or grant.get('status') != 'executing' or not grant.get('action_id'):
                             gate_error = grant.get('reason') or 'ir_authorization_failed'
                         else:
@@ -721,13 +787,19 @@ class ListenManager:
                         gate_error = 'ir_authorization_failed'
                 elif authority is not None:
                     try:
-                        if authority.strict_fencing:
+                        if capture_meta is not None:
+                            fencing = self._capture_action_fields(capture_meta, 'ir')
+                            if not fencing.get('boot_epoch'):
+                                raise ValueError('missing_frozen_fence')
+                            if authority.strict_fencing:
+                                fencing.pop('issued_monotonic', None)
+                            else:
+                                fencing = {k: v for k, v in fencing.items() if k in
+                                           ('boot_epoch', 'expected_generation', 'issued_monotonic')}
+                        elif authority.strict_fencing:
                             fence = authority.issue_fence(3000)
-                            fencing = dict(boot_epoch=fence.boot_epoch,
-                                           recognition_session_id=fence.recognition_session_id,
-                                           fence_id=fence.fence_id,
-                                           expected_generation=fence.target_generations['ir'],
-                                           capture_age_ms=0)
+                            fencing = dict(boot_epoch=fence.boot_epoch, recognition_session_id=fence.recognition_session_id,
+                                           fence_id=fence.fence_id, expected_generation=fence.target_generations['ir'], capture_age_ms=0)
                         else:
                             epoch, generation, issued = authority.capture_auto_fence(ControlTarget.IR)
                             fencing = dict(boot_epoch=epoch, expected_generation=generation,
@@ -822,7 +894,7 @@ class ListenManager:
             return False
         return True
 
-    def _execute_kws_hit(self, prompt_text, source='KWS', audio=None):
+    def _execute_kws_hit(self, prompt_text, source='KWS', audio=None, capture_meta=None):
         """Use only fresh audio identity for early IR actions.
 
         An exclusive prompt does not prove speaker identity. Unknown identity
@@ -839,7 +911,8 @@ class ListenManager:
         # 用该用户的绑定做一次模糊校验 (旁路文本可能与口令有轻微出入)
         matched = self._match_user_prompts(user, prompt_text) or prompt_text
         self.log(f"[{source}] 命中「{prompt_text}」→ {user} (匹配: {matched})")
-        action = self._fire_ir_for_prompt(user, matched)
+        action = (self._fire_ir_for_prompt(user, matched, capture_meta=capture_meta)
+                  if capture_meta is not None else self._fire_ir_for_prompt(user, matched))
         if action is not None:
             if action.get("success"):
                 self.log(f"[{source}] 红外已发射: {user}「{matched}」")
@@ -925,7 +998,7 @@ class ListenManager:
                     runner = max((v for u, v in ranked if u != identified_user), default=0.0) if identified_user else (ranked[1][1] if len(ranked) > 1 else 0.0)
                     if not identified_user and ranked and score < self.similarity_threshold:
                         candidate = ranked[0][0]
-                    evidence = IdentityEvidence(**capture_meta, candidate_user=candidate,
+                    evidence = IdentityEvidence(**{k: capture_meta[k] for k in ("audio_id", "started_at", "ended_at")}, candidate_user=candidate,
                         top1_score=score, top2_score=runner, margin=score - runner,
                         model_name=getattr(self._vp_manager, 'current_model', ''),
                         source=EvidenceSource.VOICEPRINT)
@@ -991,7 +1064,7 @@ class ListenManager:
         if matched_prompt:
             self.log(f"Prompt matched: '{matched_prompt}'")
             result["matched_prompt"] = matched_prompt
-            action = self._fire_ir_for_prompt(identified_user, matched_prompt)
+            action = self._fire_ir_for_prompt(identified_user, matched_prompt, capture_meta=capture_meta)
             if action is not None:
                 result["actions"].append(action)
                 if action.get("success"):
@@ -1021,7 +1094,7 @@ class ListenManager:
                     return result
                 success, msg = self._ppt_goto(
                     matched_seg["page"], matched_seg.get("click", 0),
-                    source="auto", utterance_id=utterance_id)
+                    source="auto", utterance_id=utterance_id, capture_meta=capture_meta)
                 if success:
                     self._presentation_manager.commit_hit(matched_seg["position"], matched_seg)
                 else:
@@ -1054,7 +1127,7 @@ class ListenManager:
             skip_ppt = bool(matched_prompt) and ppt_prompt != matched_prompt
             if ppt_page and not skip_ppt:
                 self.log(f"PPT matched: '{ppt_prompt}' -> page {ppt_page} click {ppt_click}")
-                success, msg = self._ppt_goto(ppt_page, ppt_click, source="auto", utterance_id=utterance_id)
+                success, msg = self._ppt_goto(ppt_page, ppt_click, source="auto", utterance_id=utterance_id, capture_meta=capture_meta)
                 result["actions"].append({"type": "PPT", "success": success, "page": ppt_page})
                 self.add_emit_log(identified_user, f"[PPT] {ppt_prompt}", success, ir_bytes=ppt_page)
                 if success:
@@ -1677,8 +1750,13 @@ class ListenManager:
     def _enqueue_work(self, kind, payload):
         """识别/执行任务入队 (采集线程调用, 永不阻塞采集)。
         队满丢最旧 —— 与音频缓冲溢出同策略, 过载时保实时性。"""
-        if kind == 'segment' and not isinstance(payload, tuple):
-            payload = (payload, self._capture_metadata(payload))
+        if kind == 'segment':
+            audio, meta = payload if isinstance(payload, tuple) else (payload, self._capture_metadata(payload))
+            payload = (audio, self._freeze_capture(meta))
+        elif kind == 'kws':
+            payload = (*payload[:3], self._freeze_capture(payload[3] if len(payload) > 3 else None))
+        elif kind == 'anchor':
+            payload = (payload[0], self._freeze_capture(payload[1]))
         try:
             self._segment_queue.put_nowait((kind, payload))
         except queue.Full:
@@ -1710,8 +1788,8 @@ class ListenManager:
                 if kind == 'segment':
                     self._dispatch_server_segment(payload)
                 elif kind == 'kws':
-                    prompt_text, source, audio = payload
-                    self._execute_kws_hit(prompt_text, source=source, audio=audio)
+                    prompt_text, source, audio, meta = payload
+                    self._execute_kws_hit(prompt_text, source=source, audio=audio, capture_meta=meta)
                 elif kind == 'anchor':
                     self._handle_live_anchor(payload)
                 else:
@@ -1729,7 +1807,7 @@ class ListenManager:
                       'utterance_id', 'evidence_id', 'recognition_session_id', 'fence_id',
                       'capture_age_ms', 'ttl_ms')
             kwargs = {key: meta[key] for key in fields if key in meta} if isinstance(meta, dict) else {}
-            ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0), source="auto", **kwargs)
+            ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0), source="auto", capture_meta=meta if isinstance(meta, dict) and ("fence" in meta or "capture_ended_at" in meta) else None, **kwargs)
             if ok:
                 self._presentation_manager.commit_hit(seg["position"], seg)
             else:

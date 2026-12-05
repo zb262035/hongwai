@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from app import storage
 from app.control.director_client import _fence_fields
-from app.control.speaker_tracker import IdentityEvidence, SpeakerDecision
+from app.control.speaker_tracker import IdentityEvidence, SpeakerDecision, SpeakerStatus
 
 
 class SpeakerVideoController:
@@ -19,16 +19,34 @@ class SpeakerVideoController:
         self.ttl_ms = ttl_ms
         self.clock = clock
         self._log_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._applied_speaker = None
+        self._applied_source_id = None
+        self._last_mode = None
 
     def handle_decision(self, evidence: IdentityEvidence, decision: SpeakerDecision) -> dict:
+        with self._state_lock:
+            return self._handle_decision(evidence, decision)
+
+    def _handle_decision(self, evidence, decision):
         mode = storage.get_auto_video_mode()
+        self._last_mode = mode
+        if mode != "live":
+            self._applied_speaker = None
+            self._applied_source_id = None
         if mode == 'off':
             return {'mode': 'off', 'action': 'ignored', 'reason': 'mode_off'}
-        if not decision.switched or not decision.current_speaker:
+        if not decision.current_speaker:
             return {'mode': mode, 'action': 'noop', 'reason': decision.reason}
         binding = storage.get_speaker_video_binding(decision.current_speaker)
         if not binding or not binding['enabled']:
             return {'mode': mode, 'action': 'noop', 'reason': 'unbound_or_disabled'}
+        fresh_recovery = (mode == 'live' and decision.accepted_for_tracking
+                          and decision.status == SpeakerStatus.CONFIRMED
+                          and (decision.current_speaker != self._applied_speaker
+                               or binding['source_id'] != self._applied_source_id))
+        if not decision.switched and not fresh_recovery:
+            return {'mode': mode, 'action': 'noop', 'reason': decision.reason}
         latency_ms = max(0.0, (self.clock() - evidence.ended_at) * 1000.0)
         capture_age_ms = max(0, int(round(latency_ms)))
         if mode == 'shadow':
@@ -57,6 +75,12 @@ class SpeakerVideoController:
             status = receipt.get('status', 'unknown')
             if status not in ('completed', 'rejected', 'failed', 'unknown', 'director_unreachable'):
                 status = 'unknown'
+            if status == 'completed':
+                self._applied_speaker = decision.current_speaker
+                self._applied_source_id = binding['source_id']
+            else:
+                self._applied_speaker = None
+                self._applied_source_id = None
             # Return only status: never echo arbitrary remote payloads or exceptions.
             return {'mode': mode, 'action': status, 'status': status}
         except Exception:

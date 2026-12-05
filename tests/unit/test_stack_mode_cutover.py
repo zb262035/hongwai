@@ -256,6 +256,28 @@ class StackRouteTests(unittest.TestCase):
         self.addCleanup(self.client.close)
         self.headers = {"Authorization": "Bearer <operator_token_placeholder_for_tests_only>"}
 
+    def test_stack_ppt_binding_sqlite_crud_without_com(self):
+        import tempfile
+        from app import storage
+        storage.close_all_connections()
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            with patch.object(storage, 'DB_PATH', str(Path(directory) / 'test.db')):
+                storage.init_db()
+                storage.add_user('r2_user')
+                routes._managers['ppt'] = None
+                try:
+                    for method, path, body in (
+                        ('POST', '/api/add_ppt_binding', dict(username='r2_user', prompt='hello', page_number=3, click=2)),
+                        ('GET', '/api/ppt_bindings/r2_user', None),
+                        ('GET', '/api/all_ppt_bindings', None),
+                        ('POST', '/api/delete_ppt_binding', dict(username='r2_user', prompt='hello'))):
+                        response = self.client.request(method, path, json=body, headers=self.headers)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        if method == 'GET': self.assertEqual(response.json()['bindings'][0]['click'], 2)
+                finally:
+                    storage.close_all_connections()
+        self.assertEqual(self.locals['ppt'].mock_calls, [])
+
     def test_every_guarded_route_returns_503_with_zero_local_calls(self):
         cases = [
             ("GET", "/api/control/status", None),
@@ -301,6 +323,39 @@ class StackRouteTests(unittest.TestCase):
         self.assertIs(routes._managers["runtime_mode"], RuntimeMode.STACK)
         routes.set_managers(None, None, None, None, None, None, None)
         routes._require_standalone()  # default legacy registration stays compatible
+
+
+class FrozenFenceContractTests(unittest.TestCase):
+    def test_missing_or_partial_never_fetches_for_both_targets(self):
+        client = Mock()
+        proxy, ir = RemotePresentationProxy(client), RemoteIRAuthorizer(client)
+        for fields in ({}, dict(boot_epoch='old'), dict(fence=FENCE, expected_generation=None)):
+            if 'fence' in fields:
+                fields = dict(fence={k: v for k, v in FENCE.items() if k != 'recognition_session_id'})
+            self.assertEqual(proxy.execute('goto', 2, require_frozen_fence=True, **fields),
+                             (False, 'missing_frozen_fence'))
+            self.assertEqual(ir.request_grant('AA', 'go', require_frozen_fence=True, **fields),
+                             (False, {'reason': 'missing_frozen_fence'}))
+        client.fetch_fence.assert_not_called()
+        client.submit_proposal.assert_not_called()
+
+    def test_snapshot_and_real_age_without_execution_fetch(self):
+        director = MockDirector()
+        client = director.client()
+        with patch('app.control.director_client.time.monotonic', return_value=10):
+            fence = client.capture_fence_snapshot()
+        self.assertEqual(fence['captured_at'], 10)
+        director.calls.clear()
+        with patch('app.control.director_client.time.monotonic', return_value=11.25):
+            self.assertTrue(RemotePresentationProxy(client).execute('goto', 2, fence=fence,
+                capture_ended_at=10, require_frozen_fence=True)[0])
+            director.receipt.update(status='executing', action_id='ir-1')
+            self.assertTrue(RemoteIRAuthorizer(client).request_grant('AA', 'go', fence=fence,
+                capture_ended_at=10, require_frozen_fence=True)[0])
+        self.assertEqual(len(director.calls), 2)
+        self.assertTrue(all(p['capture_age_ms'] == 1250 for p in director.proposals()))
+        director.unreachable = True
+        self.assertIsNone(client.capture_fence_snapshot())
 
 
 class RemotePresentationTests(unittest.TestCase):
@@ -361,10 +416,11 @@ class RemotePresentationTests(unittest.TestCase):
                 presentation._merged = [{"anchor": "alpha", "page": 2, "click": 0, "username": "role"}]
                 listen = SimpleNamespace(_presentation_manager=presentation,
                                          _presentation_router=self.proxy, log=Mock(), add_emit_log=Mock())
+                listen._capture_action_fields = lambda meta, target: listen_method("_capture_action_fields")(listen, meta, target)
                 listen._ppt_goto = lambda *a, **kw: listen_method("_ppt_goto")(listen, *a, **kw)
                 segment = presentation.handle_live_text("alpha", commit=False)
                 self.assertIsNotNone(segment)
-                listen_method("_handle_live_anchor")(listen, (segment, {"utterance_id": "u-1"}))
+                listen_method("_handle_live_anchor")(listen, (segment, {"utterance_id": "u-1", "fence": deepcopy(FENCE), "capture_ended_at": time.monotonic()}))
                 self.assertEqual(presentation._progress, 0 if status == "completed" else -1)
         self.assertEqual(self.director.proposals()[-1]["source"], "auto")
 
@@ -393,7 +449,9 @@ class RemoteIRTests(unittest.TestCase):
         self.listen._ir_manager.get_codes.return_value = {"lights": "AA BB"}
 
     def send(self, **scope):
-        return listen_method("_fire_ir_for_prompt", **scope)(self.listen, "speaker", "lights")
+        self.listen._capture_action_fields = lambda meta, target: listen_method("_capture_action_fields")(self.listen, meta, target)
+        return listen_method("_fire_ir_for_prompt", **scope)(self.listen, "speaker", "lights",
+            capture_meta={"fence": deepcopy(FENCE), "capture_ended_at": time.monotonic()})
 
     def test_unreachable_or_disarmed_does_not_send_or_consume_debounce(self):
         self.director.unreachable = True

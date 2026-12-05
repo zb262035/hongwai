@@ -74,16 +74,23 @@ def evaluate_dataset(records, bindings, tracker_kwargs=None) -> dict:
         missed += 1
     identity_error = wrong / switches if switches else 0.0
     p95 = _percentile(latencies, .95) if latencies or not turns else float('inf')
-    passed = identity_error <= .005 and non_target_switches == 0 and p95 <= 2000.0
+    miss_rate = missed / turns if turns else 0.0
+    passed = (identity_error <= .005 and non_target_switches == 0 and p95 <= 2000.0
+              and miss_rate <= .05 and (turns == 0 or switches > 0))
     corpus = next(iter(kinds)) if len(kinds) == 1 else ('mixed' if kinds else 'synthetic')
-    return {'total_clips': len(records), 'target_clips': target,
+    reasons = [reason for condition, reason in (
+        (corpus == 'real', 'corpus_not_real'), (len(records) >= 500, 'total_clips_below_500'),
+        (target >= 100, 'target_clips_below_100'), (len(records) - target >= 50, 'non_target_clips_below_50'),
+        (turns >= 10, 'turns_below_10'), (switches >= 10, 'switches_below_10'),
+        (miss_rate <= .05, 'miss_rate_exceeded')) if not condition]
+    return {'insufficient_evidence_reasons': reasons, 'total_clips': len(records), 'target_clips': target,
             'non_target_clips': len(records) - target, 'switches_total': switches,
             'identity_error_rate': identity_error, 'false_switch_rate': wrong / len(records) if records else 0.0,
             'non_target_switches': non_target_switches, 'miss_rate': missed / turns if turns else 0.0,
             'switch_latency_p50_ms': _percentile(latencies, .5) if latencies or not turns else float('inf'),
             'switch_latency_p95_ms': p95, 'thresholds_passed': passed,
             'corpus_kind': corpus,
-            'field_gate_satisfied': bool(passed and corpus == 'real' and len(records) >= 500)}
+            'field_gate_satisfied': bool(passed and not reasons)}
 
 
 def generate_synthetic(count):

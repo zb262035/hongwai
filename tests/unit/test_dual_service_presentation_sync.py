@@ -109,7 +109,7 @@ class DualServicePresentationSync(unittest.TestCase):
     def hit(self, manager, listener, index):
         segment = manager.handle_live_text(SEGMENTS[index]['anchor'], commit=False)
         self.assertIsNotNone(segment)
-        listener._handle_live_anchor((segment, {}))
+        listener._handle_live_anchor((segment, listener._freeze_capture()))
 
     def test_native_completed_manual_jump_and_recognition_restart(self):
         self.select('native')

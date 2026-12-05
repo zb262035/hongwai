@@ -83,6 +83,10 @@ class ListenSpeakerEvidenceTests(unittest.TestCase):
         meta = {'audio_id': 'base', 'started_at': 99., 'ended_at': 100.}
         m.process_audio_array(audio, capture_meta=meta)
         parts = [c.kwargs['capture_meta'] for c in m._dispatch_array_single.call_args_list]
+        for part in parts:
+            self.assertIn("fence", part)
+            self.assertEqual(part.pop("capture_ended_at"), 100.)
+            part.pop("fence")
         self.assertEqual(parts, [dict(audio_id='base:0', started_at=99., ended_at=99.25),
                                  dict(audio_id='base:1', started_at=99.25, ended_at=100.)])
 

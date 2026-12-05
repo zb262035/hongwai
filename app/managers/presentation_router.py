@@ -49,7 +49,8 @@ class PresentationRouter:
 
     def execute(self, action, page=None, click=0, required_backend=None, *,
                 source=ActionSource.MANUAL, utterance_id=None, evidence_id=None,
-                boot_epoch=None, expected_generation=None, issued_monotonic=None, ttl_ms=3000):
+                boot_epoch=None, expected_generation=None, issued_monotonic=None, ttl_ms=3000, recognition_session_id=None,
+                fence_id=None, capture_age_ms=0):
         with self._lock:
             backend = self._backend
             if backend is None:
@@ -61,7 +62,8 @@ class PresentationRouter:
                     return False, "未知演示动作"
                 return self._execute_controlled(
                     backend, action, page, click, ActionSource(source), utterance_id,
-                    evidence_id, boot_epoch, expected_generation, issued_monotonic, ttl_ms)
+                    evidence_id, boot_epoch, expected_generation, issued_monotonic, ttl_ms,
+                    recognition_session_id, fence_id, capture_age_ms)
             if backend == "html":
                 if not self.html.connected:
                     return False, "HTML 演示桥已断开，控制已冻结；不会回退原生 PPT"
@@ -79,14 +81,16 @@ class PresentationRouter:
             return False, "未知演示动作"
 
     def _execute_controlled(self, backend, action, page, click, source, utterance_id,
-                            evidence_id, boot_epoch, expected_generation, issued_monotonic, ttl_ms):
+                            evidence_id, boot_epoch, expected_generation, issued_monotonic, ttl_ms,
+                            recognition_session_id=None, fence_id=None, capture_age_ms=0):
         authority = self.authority
         receipt = authority.submit(ActionProposal(
             target=ControlTarget.PRESENTATION, action_kind=action,
             desired_state={"page": page, "click": click} if action == 'goto' else action,
             source=source, utterance_id=utterance_id, evidence_id=evidence_id,
             boot_epoch=boot_epoch, expected_generation=expected_generation,
-            issued_monotonic=issued_monotonic, ttl_ms=ttl_ms))
+            issued_monotonic=issued_monotonic, ttl_ms=ttl_ms,
+            recognition_session_id=recognition_session_id, fence_id=fence_id, capture_age_ms=capture_age_ms))
         self._last_receipt = receipt
         if receipt.status != ActionStatus.REJECTED:
             receipt = authority.mark_executing(receipt.action_id)

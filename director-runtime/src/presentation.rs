@@ -3,7 +3,7 @@ use crate::transport::{BridgeConnection, BridgeOutbound, BridgeHandler, HandlerF
 use crate::domain_api::PresentationHook;
 use hongwai_director::{ActionStatus, ControlValue};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration,Instant}};
+use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex}, time::{Duration,Instant}};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -98,53 +98,60 @@ pub trait NativePresentationBackend:Send+Sync {
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum PresentationBackend {None,Html,Native}
 #[derive(Default)]
-struct RouterObsState { public_obs_seq:u64, public_connection_epoch:u64, last:Option<Value>, epoch_map:HashMap<(u8,u64),(u64,u64)> }
+struct RouterObsState { public_obs_seq:u64, public_connection_epoch:u64, last:Option<Value>, backend_high_water:HashMap<u8,(u64,u64,Option<u64>)>, history:HashMap<(u8,u64,u64),(u64,u64)>, history_order:VecDeque<(u8,u64,u64)>, epoch_fallback:HashMap<(u8,u64),u64> }
 pub struct DirectorPresentationRouter {
     observation_state:Mutex<RouterObsState>,
     pub html:Arc<DirectorHtmlBridge>, native:Option<Arc<dyn NativePresentationBackend>>,
-    backend:Mutex<PresentationBackend>, pub ack_timeout:Duration,
+    backend:Mutex<(PresentationBackend,u64)>, pub ack_timeout:Duration,
 }
 impl DirectorPresentationRouter {
-    pub fn new(html:Arc<DirectorHtmlBridge>,native:Option<Arc<dyn NativePresentationBackend>>)->Self {Self {observation_state:Mutex::new(RouterObsState::default()),html,native,backend:Mutex::new(PresentationBackend::None),ack_timeout:Duration::from_secs(2)}}
-    pub fn select_backend(&self,backend:PresentationBackend) {let mut b=self.backend.lock().unwrap();if *b!=backend {let mut s=self.html.state.lock().unwrap();wake(&mut s,"bridge_reconnected");s.obs_seq+=1;*b=backend;} drop(b); let _=self.observation();}
+    pub fn new(html:Arc<DirectorHtmlBridge>,native:Option<Arc<dyn NativePresentationBackend>>)->Self {Self {observation_state:Mutex::new(RouterObsState::default()),html,native,backend:Mutex::new((PresentationBackend::None,0)),ack_timeout:Duration::from_secs(2)}}
+    pub fn select_backend(&self,backend:PresentationBackend) {let mut b=self.backend.lock().unwrap();if b.0!=backend {let mut s=self.html.state.lock().unwrap();wake(&mut s,"bridge_reconnected");s.obs_seq+=1;b.0=backend;b.1+=1;} drop(b); let _=self.observation();}
     pub fn bind_deck(&self,id:&str) {self.html.bind_deck(id);}
-    fn normalize(&self,raw:Value)->Value {self.normalize_snapshot(raw,false)}
-    fn normalize_snapshot(&self,mut raw:Value,_outcome:bool)->Value {
+    #[cfg(test)]
+    fn normalize(&self,raw:Value)->Value {self.normalize_snapshot(raw,false,None)}
+    fn normalize_snapshot(&self,mut raw:Value,_outcome:bool,captured_selection_gen:Option<u64>)->Value {
         if !raw.is_object() {raw=json!({});}
         let tuple=json!([raw["backend"],raw["connection_epoch"],raw["obs_seq"],raw["deck_id"],raw["bound_deck_id"],raw["page"],raw["step"],raw["total_pages"],raw["connected"],raw["state_seq"]]);
         let selected=self.backend.lock().unwrap();
         let tag=match raw["backend"].as_str() {Some("html")=>1,Some("native")=>2,_=>0};
-        let selected_tag=match *selected {PresentationBackend::Html=>1,PresentationBackend::Native=>2,PresentationBackend::None=>0};
-        let key=(tag,tuple[1].as_u64().unwrap_or(0));
+        let selected_tag=match selected.0 {PresentationBackend::Html=>1,PresentationBackend::Native=>2,PresentationBackend::None=>0};
+        let raw_epoch=tuple[1].as_u64().unwrap_or(0);
+        let raw_seq=tuple[2].as_u64().unwrap_or(0);
+        let state_seq=tuple[9].as_u64();
+        let key=(tag,raw_epoch,raw_seq);
         let mut state=self.observation_state.lock().unwrap();
-        let stale=state.last.as_ref().map_or(false,|old|old[0]==tuple[0] && (
-            tuple[1].as_u64().unwrap_or(0)<old[1].as_u64().unwrap_or(0) ||
-            (tuple[1]==old[1] && (tuple[2].as_u64().unwrap_or(0)<old[2].as_u64().unwrap_or(0) ||
-                tuple[9].as_u64().zip(old[9].as_u64()).map_or(false,|(a,b)|a<b)))));
-        if stale || tag!=selected_tag {
-            let (epoch,seq)=state.epoch_map.get(&key).copied().unwrap_or((0,0));
+        let stale=state.backend_high_water.get(&tag).map_or(false,|(epoch,seq,step)|
+            raw_epoch<*epoch || (raw_epoch==*epoch && (raw_seq<*seq || state_seq.zip(*step).map_or(false,|(a,b)|a<b))));
+        if stale || tag!=selected_tag || captured_selection_gen.map_or(false,|g|g!=selected.1) {
+            let (epoch,seq)=state.history.get(&key).copied().unwrap_or_else(||
+                (state.epoch_fallback.get(&(tag,raw_epoch)).copied().unwrap_or(0),0));
             raw["connection_epoch"]=json!(epoch);raw["obs_seq"]=json!(seq);return raw;
         }
         if state.last.as_ref()!=Some(&tuple) {
             if state.last.as_ref().map_or(true,|old|[0,1,3,4].iter().any(|i|old[*i]!=tuple[*i])) {state.public_connection_epoch+=1;}
             state.public_obs_seq+=1; state.last=Some(tuple);
         }
+        state.backend_high_water.insert(tag,(raw_epoch,raw_seq,state_seq));
         let mapped=(state.public_connection_epoch,state.public_obs_seq);
-        state.epoch_map.insert(key,mapped);
-        if state.epoch_map.len()>64 {if let Some(oldest)=state.epoch_map.iter().min_by_key(|(_,v)|v.1).map(|(k,_)|*k) {state.epoch_map.remove(&oldest);}}
+        state.epoch_fallback.entry((tag,raw_epoch)).or_insert(mapped.0);
+        if let std::collections::hash_map::Entry::Vacant(entry)=state.history.entry(key) {
+            entry.insert(mapped);state.history_order.push_back(key);
+        }
+        if state.history_order.len()>256 {if let Some(oldest)=state.history_order.pop_front() {state.history.remove(&oldest);}}
         raw["obs_seq"]=json!(state.public_obs_seq);raw["connection_epoch"]=json!(state.public_connection_epoch);raw
     }
     fn normalize_outcome(&self,result:(ActionStatus,String,ControlValue))->(ActionStatus,String,ControlValue) {
         let (status,reason,observed)=result;
         if observed==ControlValue::Null {return (status,reason,cv(self.observation()));}
         let raw=serde_json::from_str(&observed.to_canonical_json()).expect("observation");
-        (status,reason,cv(self.normalize_snapshot(raw,true)))
+        (status,reason,cv(self.normalize_snapshot(raw,true,None)))
     }
     fn run(&self,action:&str,desired:&ControlValue)->(ActionStatus,String,ControlValue) {
         self.run_until(action,desired,Instant::now()+self.ack_timeout)
     }
     fn run_until(&self,action:&str,desired:&ControlValue,deadline:Instant)->(ActionStatus,String,ControlValue) {
-        let backend=*self.backend.lock().unwrap();
+        let backend=self.backend.lock().unwrap().0;
         let result=match backend {
             PresentationBackend::Html=>{let v:Value=serde_json::from_str(&desired.to_canonical_json()).unwrap();tokio::runtime::Handle::current().block_on(self.html.execute_until(action,v["page"].as_u64(),v["click"].as_u64().or_else(||v["step"].as_u64()),deadline.min(Instant::now()+self.ack_timeout).into()))}
             PresentationBackend::Native=>self.native.as_ref().map_or((ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null),|n|n.execute_until(action,desired,deadline)),
@@ -158,13 +165,13 @@ impl PresentationHook for DirectorPresentationRouter {
         if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),ControlValue::Null);} self.run_until(a,d,deadline)
     }
     fn execute_manual_until(&self,a:&str,d:&ControlValue,deadline:Instant)->(ActionStatus,String,ControlValue) {
-        if a=="select_backend" || (a=="bind_deck" && *self.backend.lock().unwrap()!=PresentationBackend::Native) {self.execute_manual(a,d)} else {self.run_until(a,d,deadline)}
+        if a=="select_backend" || (a=="bind_deck" && self.backend.lock().unwrap().0!=PresentationBackend::Native) {self.execute_manual(a,d)} else {self.run_until(a,d,deadline)}
     }
-    fn observation(&self)->Value {let backend=*self.backend.lock().unwrap(); let raw=match backend {PresentationBackend::Html=>self.html.observation(),PresentationBackend::Native=>self.native.as_ref().map_or(json!({"backend":"native","deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false}),|n|{n.refresh_observation();n.observation()}),PresentationBackend::None=>json!({"backend":null,"deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false})};self.normalize(raw)}
+    fn observation(&self)->Value {let (backend,captured_selection_gen)=*self.backend.lock().unwrap(); let raw=match backend {PresentationBackend::Html=>self.html.observation(),PresentationBackend::Native=>self.native.as_ref().map_or(json!({"backend":"native","deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false}),|n|{n.refresh_observation();n.observation()}),PresentationBackend::None=>json!({"backend":null,"deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false})};self.normalize_snapshot(raw,false,Some(captured_selection_gen))}
     fn execute_auto(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),cv(self.observation()));} self.run(a,d)}
     fn execute_manual(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {
         let v:Value=serde_json::from_str(&d.to_canonical_json()).unwrap();
-        let selected=*self.backend.lock().unwrap();
+        let selected=self.backend.lock().unwrap().0;
         match a {"select_backend"=>match v["backend"].as_str() {Some("html")=>self.select_backend(PresentationBackend::Html),Some("native")=>self.select_backend(PresentationBackend::Native),_=>return (ActionStatus::Failed,"invalid_backend".into(),cv(self.observation()))},"bind_deck"=>match v["deck_id"].as_str() {Some(id) if !id.is_empty()=>match selected {
             PresentationBackend::Html=>self.html.bind_deck(id),
             PresentationBackend::Native=>return self.run("bind_deck",d),
@@ -195,6 +202,47 @@ mod tests {
         assert_eq!(result.1,"ack_timeout");let out=out.unwrap();assert_eq!(out.deadline,Some(deadline));
         let command:Value=serde_json::from_str(&out.message.into_text().unwrap()).unwrap();assert!(command["expires_in_ms"].as_u64().unwrap()<=30);
         assert!(bridge.state.lock().unwrap().pending.is_empty());
+    }
+    #[test]
+    fn same_epoch_historical_ack_keeps_exact_mapping() {
+        let router=DirectorPresentationRouter::new(Arc::new(DirectorHtmlBridge::default()),None);
+        router.select_backend(PresentationBackend::Html);
+        let old=json!({"backend":"html","connection_epoch":1,"obs_seq":3,"page":2});
+        let mapped=router.normalize(old.clone());
+        let live=router.normalize(json!({"backend":"html","connection_epoch":1,"obs_seq":5,"page":9}));
+        assert_eq!(live["connection_epoch"],mapped["connection_epoch"]);
+        assert_eq!(live["obs_seq"].as_u64().unwrap(),mapped["obs_seq"].as_u64().unwrap()+1);
+        let receipt=router.normalize_snapshot(old,true,None);
+        assert_eq!(receipt["obs_seq"],mapped["obs_seq"]);
+        assert!(receipt["obs_seq"].as_u64().unwrap()<live["obs_seq"].as_u64().unwrap());
+        assert_eq!(receipt["connection_epoch"],mapped["connection_epoch"]);
+        let state=router.observation_state.lock().unwrap();
+        assert_eq!(state.last.as_ref().unwrap()[5],9);
+        assert_eq!(state.public_obs_seq,live["obs_seq"].as_u64().unwrap());
+    }
+    #[test]
+    fn selection_generation_rejects_html_native_html_paused_query() {
+        let html=Arc::new(DirectorHtmlBridge::default());
+        let router=DirectorPresentationRouter::new(html.clone(),None);
+        router.select_backend(PresentationBackend::Html);
+        {let mut s=html.state.lock().unwrap();s.connection_epoch=1;s.obs_seq=3;s.page=Some(2);}
+        let gen=router.backend.lock().unwrap().1;
+        let old=html.observation();let mapped=router.observation();
+        {let mut s=html.state.lock().unwrap();s.obs_seq=5;s.page=Some(9);}
+        router.observation();
+        router.select_backend(PresentationBackend::Native);
+        router.select_backend(PresentationBackend::Html);
+        let live=router.observation();
+        assert_eq!(router.backend.lock().unwrap().1,gen+2);
+        let stale=router.normalize_snapshot(old,false,Some(gen));
+        assert_eq!(stale["obs_seq"],mapped["obs_seq"]);
+        assert_eq!(stale["connection_epoch"],mapped["connection_epoch"]);
+        assert_eq!(router.observation(),live);
+        let state=router.observation_state.lock().unwrap();
+        assert_eq!(state.last.as_ref().unwrap()[5],9);
+        assert_eq!(state.public_obs_seq,live["obs_seq"].as_u64().unwrap());
+        assert_eq!(state.public_connection_epoch,live["connection_epoch"].as_u64().unwrap());
+        assert_eq!(state.backend_high_water[&1].1,html.observation()["obs_seq"].as_u64().unwrap());
     }
     #[test]
     fn reconnect_ack_and_out_of_order_queries_preserve_live_head() {

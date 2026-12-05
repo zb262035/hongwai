@@ -46,6 +46,19 @@ class BindingTests(unittest.TestCase):
         self.b, self.bw = deck('B.pptx', 'C:/decks/B.pptx', 202)
         self.m = self.manager([self.a, self.b], [self.bw, self.aw])
 
+    def test_edit_mode_rejects_animation_and_router_records_failed(self):
+        from app.control import ControlAuthority, ActionStatus
+        from app.managers.presentation_router import PresentationRouter
+        m = self.manager([self.a], [])
+        self.assertEqual(m.goto_state(3, 2), (False, 'slideshow_not_running'))
+        self.aw.View.GotoSlide.assert_not_called()
+        router = PresentationRouter(m, None, ControlAuthority(armed=True))
+        router.select('native')
+        self.assertEqual(router.execute('goto', 3, 2), (False, 'slideshow_not_running'))
+        self.assertEqual(router._last_receipt.status, ActionStatus.FAILED)
+        self.assertTrue(m.goto_state(3, 0)[0])
+        self.aw.View.GotoSlide.assert_called_once_with(3)
+
     def test_same_slide_step_zero_reset_and_refusal(self):
         self.m.bind_deck(canonical_deck_id(self.a)[0])
         view = self.aw.View

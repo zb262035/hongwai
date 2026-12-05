@@ -494,6 +494,8 @@ class PPTManager:
             target, error = self._resolve_bound_target(ppt)
             if error:
                 return False, error
+            if click > 0 and not target["has_slideshow"]:
+                return False, "slideshow_not_running"
             try:
                 total = int(target["presentation"].Slides.Count)
                 if not 1 <= page <= total:

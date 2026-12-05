@@ -147,6 +147,68 @@ class ListenSpeakerEvidenceTests(unittest.TestCase):
             if m._fence_refresher_thread:
                 m._fence_refresher_thread.join(2)
 
+    def test_concurrent_browser_stop_and_server_start_are_atomic(self):
+        import threading
+        from types import SimpleNamespace
+        m = self.listener
+        m._state_lock = threading.Lock()
+        m._browser_listening = True
+        m._server_listening = False
+        m._server_lock = threading.Lock()
+        m._cached_fence_lock = threading.Lock()
+        m._cached_fence = {'fence_id': 'intact'}
+        m._presentation_router = SimpleNamespace(client=Mock())
+        m._auto_start_presentation = Mock()
+        # The worker stays alive without replacing the sentinel cache.
+        m._fence_refresher_loop = lambda stop: stop.wait(5)
+        m._sync_fence_refresher()
+        original = m._fence_thread
+        barrier = threading.Barrier(2)
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+        def start_capture():
+            m._server_listening = True
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError('start release timed out')
+            return True, 'Server listening started'
+        def start():
+            try:
+                barrier.wait(2)
+                m.start_server_listen()
+            except BaseException as exc:
+                errors.append(exc)
+        def stop():
+            try:
+                barrier.wait(2)
+                if not entered.wait(2):
+                    raise RuntimeError('start entry timed out')
+                # Start owns the lifecycle lock while stop attempts to enter it.
+                release.set()
+                m.stop_listen()
+            except BaseException as exc:
+                errors.append(exc)
+        workers = [threading.Thread(target=start), threading.Thread(target=stop)]
+        try:
+            with patch.object(m, '_do_start_server_listen', side_effect=start_capture):
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(3)
+            self.assertFalse(errors, errors)
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertTrue(m.server_listening)
+            self.assertIs(m._fence_thread, original)
+            self.assertTrue(m._fence_thread.is_alive())
+            self.assertFalse(m._fence_stop_event.is_set())
+            self.assertEqual(m._cached_fence, {'fence_id': 'intact'})
+        finally:
+            release.set()
+            with m._lifecycle_lock():
+                m.browser_listening = m._server_listening = False
+                m._sync_fence_refresher_locked()
+            original.join(2)
+
     def test_speaker_callback_receives_capture_fence(self):
         callback = Mock()
         self.listener._on_speaker_decision = callback

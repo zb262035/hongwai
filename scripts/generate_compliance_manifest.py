@@ -27,6 +27,23 @@ def digest(relative):
     return hashlib.sha256(safe_path(relative).read_bytes()).hexdigest()
 
 
+def source_tree_digest(repo_rel, *, exclude=()) -> tuple[int, str]:
+    repo = safe_path(repo_rel)
+    listing = subprocess.check_output(
+        ['git', '--no-optional-locks', '-C', str(repo), 'ls-files', '-z'])
+    hasher = hashlib.sha256()
+    count = 0
+    for relative in sorted(set(listing.decode('utf-8').split('\0')) - {''} - set(exclude)):
+        path = safe_path((Path(repo_rel) / relative).as_posix())
+        if not path.is_file():
+            if path.is_dir():  # Submodule gitlinks have no file contents here.
+                continue
+            raise ValueError('Missing tracked source file')
+        hasher.update(relative.encode('utf-8') + b'\0' + path.read_bytes() + b'\0')
+        count += 1
+    return count, hasher.hexdigest()
+
+
 def locked_packages():
     # Cargo lock v3 package headers use quoted scalar names/versions. Do not
     # export source URLs: git remotes/URLs may contain embedded credentials.
@@ -51,6 +68,8 @@ def generate_manifest():
         if 'dependencies' in section and any(line.strip() and not line.lstrip().startswith('#') for line in body.splitlines()):
             raise ValueError('director is no longer pure std')
     rust = 'rustdesk-p0'
+    workspace_count, workspace_hash = source_tree_digest('.', exclude=('docs/p4/compliance-manifest.json',))
+    rust_count, rust_hash = source_tree_digest(rust)
     changed = git(rust, 'diff', '--name-only', BASE, '--').splitlines()
     obligations = ('AGPL-3.0: dynamic loading of librustdesk.dll does NOT avoid AGPL-3.0 obligations; '
                    'full rustdesk-p0 + libs/hbb_common + director + director-runtime source, patches, '
@@ -62,9 +81,11 @@ def generate_manifest():
         'workspace': {'path': 'C:/hongwai-next', 'branch': git('.', 'rev-parse', '--abbrev-ref', 'HEAD'),
                       'plan_commit': git('.', 'log', '-1', '--format=%H', '--', 'docs/MASTER_PLAN_V2.md'),
                       'protocol_commit': git('.', 'log', '-1', '--format=%H', '--', 'docs/contracts/PROTOCOL_V1.md'),
-                      'metadata_scope': 'Pinned plan/protocol commit identity plus current working-tree hashes (non-self-referential so committed manifest remains verifiable after commit)',
+                      'source_file_count': workspace_count, 'source_tree_sha256': workspace_hash,
+                      'metadata_scope': 'Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit',
                       'sha256': {p: digest(p) for p in ('docs/MASTER_PLAN_V2.md', 'docs/contracts/PROTOCOL_V1.md', 'docs/contracts/control_authority_vectors.json')}},
-        'rustdesk_p0': {'branch': git(rust, 'rev-parse', '--abbrev-ref', 'HEAD'),
+        'rustdesk_p0': {'source_file_count': rust_count, 'source_tree_sha256': rust_hash,
+                       'dirty': bool(git(rust, 'status', '--porcelain')), 'branch': git(rust, 'rev-parse', '--abbrev-ref', 'HEAD'),
                        'head_commit': git(rust, 'rev-parse', 'HEAD'), 'license': 'AGPL-3.0',
                        'license_sha256': {p: digest(rust + '/' + p) for p in ('LICENCE', 'LICENSE') if safe_path(rust + '/' + p).is_file()},
                        'hbb_common_commit': git(rust + '/libs/hbb_common', 'rev-parse', 'HEAD'),
@@ -93,9 +114,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', default='docs/p4/compliance-manifest.json')
     parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--require-clean', action='store_true')
     args = parser.parse_args(argv)
     try:
         output = safe_path(args.output)
+        if args.require_clean and git('.', 'status', '--porcelain', '--', '.', ':!docs/p4/compliance-manifest.json'):
+            raise ValueError('Uncommitted source changes')
         manifest = generate_manifest()
         if args.verify:
             if json.loads(output.read_text(encoding='utf-8')) != manifest:

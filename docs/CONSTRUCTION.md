@@ -111,3 +111,8 @@ GUI启动补查：--no-server 测试进程已创建本地窗口，但Computer Us
 验证分层：软件回归、共享协议向量、本机窗口生命周期、双进程自动故障注入分别提供软件层证据；本条记录不将历史验证或本机能力扩大为物理现场通过，也不声称本次重跑了全仓库 Rust/Python/双进程套件。F3 本次命令与结果以交付报告为准：清单 `--verify` 和专用单测。
 
 **待现场执行**：Windows/macOS 无线 1→2→4 路 1080p30、三台物理电视加操作屏绑定/热插拔、真实 PowerPoint COM 和独立 HTML 窗、真实麦克风 >=500 片段（corpus_kind=real）P3 闸门、真实串口红外急停提交点、8 小时压测及全流程彩排。全部依 `docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md` 留证并签署 Go/No-Go；目前仍 Pending，软件交付完成不代表硬件验收完成或已获发布许可。
+
+
+## 2026-12-05 Review remediation R2-C
+
+Review Round 1 remediation commits R1 `51b8467`, R2 `16e7237`, R3 `9bef321`, R4 `4fafbe8`, R5 `c85eba8` and Round 2 batches R2-A `e57df88`, R2-B `7f30f10`, R2-C (this commit) address the verified review findings. R2-C removes plaintext credential files in favor of bounded in-memory stdin provisioning and interactive TTY delivery, and binds the compliance manifest to all tracked workspace and rustdesk-p0 file contents (excluding the manifest itself). Software regressions do not establish hardware acceptance.

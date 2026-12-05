@@ -1,4 +1,5 @@
 ﻿"""F1: real Director plus real Recognition crash isolation, without hardware."""
+import io
 import json
 import logging
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 from urllib import request, error
 
 from scripts.run_director_stack import (ROOT, StackConfig, DirectorStackSupervisor,
-                                       TokenRedactingFilter, NoRedirect, default_binary)
+                                       TokenRedactingFilter, NoRedirect, default_binary, main, format_operator_tty_banner)
 from app.control.director_client import RemoteDirectorClient
 
 
@@ -71,35 +72,99 @@ class SupervisorUnitTests(unittest.TestCase):
                     self.assertEqual(stack._env(False)[key], str(getattr(stack.config, 'rustdesk_' + name.lower())))
                     self.assertNotIn(key, stack._env(True))
 
-    def test_session_delivery_and_rotation_log(self):
-        path = self.root/'session.json'
-        stack = self.stack(session_token_file=path)
-        stack._write_session_token_file()
-        info = json.loads(path.read_text())
+    def test_memory_banner_and_rotation_log(self):
+        stack = self.stack()
+        initial = set(stack.config.tokens.values())
+        info = json.loads(format_operator_tty_banner(stack.config).split(': ', 1)[1])
         self.assertEqual(set(info), {'director_url', 'recognition_url', 'deck_url',
                                    'operator_token', 'control_token', 'bridge_token'})
         for role in ('operator', 'control', 'bridge'):
             self.assertEqual(info[role+'_token'], stack.config.tokens[role])
+        for role in ('supervisor', 'recognition'):
+            self.assertNotIn(stack.config.tokens[role], format_operator_tty_banner(stack.config))
         rotated = 'rotated-' + 'z'*40
         with patch.object(stack, '_http', return_value={'recognition_token': rotated}):
             stack.rotate_recognition_session()
-        stack.log.info('child credential %s', rotated)
+        stack.log.info('child credentials %s', list(initial | {rotated}))
         stack.stop()
-        self.assertFalse(path.exists())
         contents = (stack.config.log_dir/'supervisor.log').read_text()
-        self.assertNotIn(rotated, contents)
+        for token in initial | {rotated}:
+            self.assertNotIn(token, contents)
         self.assertIn('[REDACTED]', contents)
+        self.assertEqual([p.name for p in self.root.rglob('*') if p.is_file()], ['supervisor.log'])
 
-    def test_input_tokens_and_config_validation(self):
-        path = self.root/'input.json'
+    def test_stdin_cli_and_fresh_internal_tokens(self):
         supplied = {r: r + 'x'*40 for r in ('operator', 'control', 'bridge')}
-        path.write_text(json.dumps(supplied))
-        config = StackConfig(input_token_file=path)
+        configs = []
+        real_config = StackConfig
+        def capture(**kwargs):
+            config = real_config(**kwargs)
+            configs.append(config)
+            return config
+        for payload in (supplied, supplied, {}):
+            with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))), \
+                 patch('sys.stdout', io.StringIO()) as output, \
+                 patch('scripts.run_director_stack.StackConfig', side_effect=capture):
+                self.assertEqual(main(['--tokens-from-stdin', '--check-only']), 0)
+                for token in configs[-1].tokens.values():
+                    self.assertNotIn(token, output.getvalue())
         for role, token in supplied.items():
-            self.assertEqual(config.tokens[role], token)
+            self.assertEqual(configs[0].tokens[role], token)
+        for role in ('supervisor', 'recognition'):
+            self.assertNotEqual(configs[0].tokens[role], configs[1].tokens[role])
+
+    def test_stdin_byte_bound_and_tty_only_delivery(self):
+        payload = json.dumps({'operator': 'x'*32}).encode()
+        stream = Mock()
+        stream.buffer.read.return_value = payload + b' '*(4096-len(payload))
+        with patch('sys.stdin', stream), patch('sys.stdout', io.StringIO()):
+            self.assertEqual(main(['--tokens-from-stdin', '--check-only']), 0)
+        stream.buffer.read.assert_called_once_with(4097)
+        # A multibyte value is bounded by bytes, not Unicode character count.
+        oversized = json.dumps({'operator': '\u754c'*1400}, ensure_ascii=False).encode()
+        with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(oversized))), \
+             patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
+            main(['--tokens-from-stdin'])
+        for tty in (False, True):
+            output = io.StringIO()
+            output.isatty = lambda: tty
+            supervisor = Mock(running=False)
+            with patch('sys.stdout', output), \
+                 patch('scripts.run_director_stack.DirectorStackSupervisor', return_value=supervisor), \
+                 patch('scripts.run_director_stack.format_operator_tty_banner', return_value='memory banner') as banner:
+                self.assertEqual(main([]), 1)
+                self.assertEqual(banner.call_count, int(tty))
+                self.assertEqual(output.getvalue(), 'memory banner' if tty else '')
+                supervisor.stop.assert_called_once()
+
+    def test_stdin_rejects_invalid_inputs_before_start(self):
+        payloads = [b' ' * 4097, b'{', b'[]', b'null', b'\xff']
+        for role, value in [('unknown', 'x'*40), ('supervisor', 'x'*40),
+                            ('recognition', 'x'*40), ('operator', 123),
+                            ('operator', 'x'*31), ('control', 'x'*32+'\r'),
+                            ('bridge', 'x'*32+'\n')]:
+            payloads.append(json.dumps({role: value}).encode())
+        for payload in payloads:
+            with self.subTest(payload_length=len(payload)), \
+                 patch('sys.stdin', io.TextIOWrapper(io.BytesIO(payload))), \
+                 patch('sys.stderr', io.StringIO()), \
+                 patch('scripts.run_director_stack.DirectorStackSupervisor') as supervisor:
+                with self.assertRaises(SystemExit) as caught:
+                    main(['--tokens-from-stdin'])
+                self.assertEqual(caught.exception.code, 2)
+                supervisor.assert_not_called()
+
+    def test_no_disk_credential_interfaces(self):
+        source = (ROOT/'scripts/run_director_stack.py').read_text(encoding='utf-8')
+        for removed in ('session_token_file', 'input_token_file', '--session-token-file',
+                        '--input-token-file', '_write_session_tokens', '_restrict_acl',
+                        'write_text(', 'write_bytes(', 'json.dump(', 'os.open('):
+            self.assertNotIn(removed, source)
+        for flag in ('--session-token-file', '--input-token-file'):
+            with patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
+                main([flag, 'unused'])
         for kwargs in ({'max_consecutive_restart_failures': 0}, {'liveness_failure_threshold': 0},
-                       {'liveness_interval_s': float('nan')}, {'liveness_interval_s': 0},
-                       {'session_token_file': Path('C:/hongwai/session.json')}):
+                       {'liveness_interval_s': float('nan')}, {'liveness_interval_s': 0}):
             with self.assertRaises(ValueError):
                 StackConfig(**kwargs)
 

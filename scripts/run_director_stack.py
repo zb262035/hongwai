@@ -8,7 +8,6 @@ import math
 import os
 from pathlib import Path
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -86,8 +85,6 @@ class StackConfig:
     startup_timeout_s: float = 60
     rustdesk_dll: Optional[Path] = None
     rustdesk_profile_dir: Optional[Path] = None
-    session_token_file: Optional[Path] = None
-    input_token_file: Optional[Path] = None
     max_consecutive_restart_failures: int = 5
     liveness_interval_s: float = 2.0
     liveness_failure_threshold: int = 3
@@ -110,7 +107,7 @@ class StackConfig:
             raise ValueError('Invalid output window mode')
         if self.com_mode not in ('live', 'mock', 'disabled') or self.receiver_backend not in ('mock', 'rustdesk'):
             raise ValueError('Invalid backend mode')
-        for name in ('rustdesk_dll', 'rustdesk_profile_dir', 'session_token_file', 'input_token_file'):
+        for name in ('rustdesk_dll', 'rustdesk_profile_dir'):
             value = getattr(self, name)
             if name.startswith('rustdesk_') and self.receiver_backend == 'rustdesk':
                 if value is None:
@@ -122,8 +119,6 @@ class StackConfig:
                 if path == ROOT or not path.is_relative_to(ROOT):
                     raise ValueError('Stack paths must stay strictly inside isolated workspace')
                 setattr(self, name, path)
-        if self.session_token_file and self.session_token_file == self.input_token_file:
-            raise ValueError('Input and output credential files must differ')
         for value in (self.max_consecutive_restart_failures, self.liveness_failure_threshold):
             if type(value) is not int or value < 1:
                 raise ValueError('Failure thresholds must be positive integers')
@@ -133,17 +128,37 @@ class StackConfig:
             raise ValueError('Backoff must be between zero and five seconds')
         if not math.isfinite(self.startup_timeout_s) or not 0 < self.startup_timeout_s <= 300:
             raise ValueError('Startup timeout must be between zero and 300 seconds')
-        self.tokens = dict(self.tokens) if self.tokens is not None else {r: secrets.token_hex(32) for r in ROLES}
-        if self.input_token_file:
-            try:
-                supplied = json.loads(self.input_token_file.read_text(encoding='utf-8'))
-                if not isinstance(supplied, dict) or set(supplied) - {'operator', 'control', 'bridge'}:
-                    raise ValueError()
-                self.tokens.update(supplied)
-            except Exception:
-                raise ValueError('Invalid input credential file') from None
-        if set(self.tokens) != set(ROLES) or any(not isinstance(t, str) or len(t) < 32 or '\r' in t or '\n' in t for t in self.tokens.values()):
-            raise ValueError('Five valid role credentials required')
+        supplied = validate_tokens(self.tokens if self.tokens is not None else {})
+        self.tokens = {r: secrets.token_hex(32) for r in ROLES}
+        self.tokens.update(supplied)
+
+
+def validate_tokens(supplied):
+    if (not isinstance(supplied, dict) or set(supplied) - {'operator', 'control', 'bridge'}
+            or any(not isinstance(t, str) or len(t) < 32 or '\r' in t or '\n' in t
+                   for t in supplied.values())):
+        raise ValueError('Invalid provisioned credentials')
+    return dict(supplied)
+
+
+def read_stdin_tokens():
+    # Read one extra byte to reject oversized input without unbounded allocation.
+    try:
+        raw = sys.stdin.buffer.read(4097)
+        if len(raw) > 4096:
+            raise ValueError()
+        return validate_tokens(json.loads(raw.decode('utf-8')))
+    except (ValueError, UnicodeError, OSError):
+        raise ValueError('Invalid stdin credentials') from None
+
+
+def format_operator_tty_banner(config) -> str:
+    return 'Local operator session: ' + json.dumps(dict(
+        director_url=f'http://127.0.0.1:{config.director_port}',
+        recognition_url=f'http://127.0.0.1:{config.recognition_port}',
+        deck_url=f'http://127.0.0.1:{config.deck_port}',
+        **{r + '_token': config.tokens[r] for r in ('operator', 'control', 'bridge')})) + '\n'
+
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -160,7 +175,6 @@ class DirectorStackSupervisor:
         self._stop = threading.Event()
         self._monitor = None
         self._readers = []
-        self._session_file_created = False
         self.log = logging.getLogger('director-stack.' + secrets.token_hex(8))
         self.log.propagate = False
         self.log.setLevel(logging.INFO)
@@ -265,8 +279,6 @@ class DirectorStackSupervisor:
             self.disarm_director()
             self.rotate_recognition_session()
             self._start_recognition()
-            if c.session_token_file:
-                self._write_session_token_file()
             self.running = self.healthy = True
             self._monitor = threading.Thread(target=self._monitor_loop, daemon=True)
             self._monitor.start()
@@ -274,32 +286,6 @@ class DirectorStackSupervisor:
         except Exception:
             self.stop()
             raise
-
-    def operator_bootstrap(self):
-        c = self.config
-        return dict(director_url=f'http://127.0.0.1:{c.director_port}',
-                    recognition_url=f'http://127.0.0.1:{c.recognition_port}',
-                    deck_url=f'http://127.0.0.1:{c.deck_port}',
-                    **{r + '_token': c.tokens[r] for r in ('operator', 'control', 'bridge')})
-
-    def _write_session_token_file(self):
-        path = self.config.session_token_file
-        # Exclusive creation avoids overwriting existing files or following symlinks.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        self._session_file_created = True
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                if os.name == 'nt' and shutil.which('icacls'):
-                    identity = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True)
-                    import csv
-                    sid = next(csv.reader([identity.strip()]))[1]
-                    subprocess.run(['icacls', str(path), '/inheritance:r', '/grant:r', '*' + sid + ':F'],
-                                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                json.dump(self.operator_bootstrap(), stream)
-        except Exception:
-            path.unlink(missing_ok=True)
-            self._session_file_created = False
-            raise RuntimeError('Session credential delivery failed') from None
 
     def _monitor_loop(self):
         consecutive_restart_failures = consecutive_liveness_failures = 0
@@ -362,15 +348,12 @@ class DirectorStackSupervisor:
         for reader in self._readers:
             reader.join(timeout=5)
         self.running = self.healthy = False
-        if self._session_file_created:
-            self.config.session_token_file.unlink(missing_ok=True)
-            self._session_file_created = False
         for handler in self.log.handlers[:]:
             handler.close()
             self.log.removeHandler(handler)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name, default in [('director', 35890), ('deck', 35891), ('recognition', 35889), ('manual', 35888)]:
         parser.add_argument('--' + name + '-port', type=int, default=default)
@@ -378,12 +361,18 @@ def main():
     parser.add_argument('--com-mode', choices=('live', 'mock', 'disabled'), default='live')
     parser.add_argument('--receiver-backend', choices=('mock', 'rustdesk'), default='mock')
     parser.add_argument('--preload-models', action='store_true')
-    for name in ('rustdesk-dll', 'rustdesk-profile-dir', 'session-token-file', 'input-token-file'):
+    for name in ('rustdesk-dll', 'rustdesk-profile-dir'):
         parser.add_argument('--' + name, type=Path)
     for name, default in [('state-dir', ROOT/'data/director'), ('deck-root', ROOT/'data/decks'), ('log-dir', ROOT/'logs/director-stack')]:
         parser.add_argument('--' + name, type=Path, default=default)
     parser.add_argument('--check-only', action='store_true')
-    args = vars(parser.parse_args())
+    parser.add_argument('--tokens-from-stdin', action='store_true')
+    args = vars(parser.parse_args(argv))
+    try:
+        if args.pop('tokens_from_stdin'):
+            args['tokens'] = read_stdin_tokens()
+    except ValueError:
+        parser.error('Invalid stdin credentials')
     check = args.pop('check_only')
     config = StackConfig(**args)
     if check:
@@ -392,10 +381,8 @@ def main():
     supervisor = DirectorStackSupervisor(config)
     try:
         supervisor.start()
-        if sys.stdout.isatty() and not config.session_token_file:
-            info = supervisor.operator_bootstrap()
-            sys.stdout.write('Local operator session: ' + json.dumps({k: info[k] for k in
-                ('director_url', 'operator_token', 'control_token', 'bridge_token')}) + '\n')
+        if sys.stdout.isatty():
+            sys.stdout.write(format_operator_tty_banner(config))
             sys.stdout.flush()
         while supervisor.running:
             time.sleep(.2)

@@ -5,7 +5,9 @@
     "branch": "develop/h0-isolated",
     "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
     "protocol_commit": "586691acadf342269f615038ad719b2d39bcc740",
-    "metadata_scope": "Pinned plan/protocol commit identity plus current working-tree hashes (non-self-referential so committed manifest remains verifiable after commit)",
+    "source_file_count": 192,
+    "source_tree_sha256": "5dcf0b13d66924a794e34820c233037434b30df195fad388410148adc8635537",
+    "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
     "sha256": {
       "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",
       "docs/contracts/PROTOCOL_V1.md": "dc68dead5a9ab0c2ecc80cad1d2d88e31ff5fc083a1c60e37bc3b0806b24a781",
@@ -13,6 +15,9 @@
     }
   },
   "rustdesk_p0": {
+    "source_file_count": 1105,
+    "source_tree_sha256": "378da1f2ed91ee25fc4298bd64b12df518b670119c98d575668117a22ca93466",
+    "dirty": false,
     "branch": "infrared/p0-isolated-ui",
     "head_commit": "ab0ae62c9189431a3b2d5db0b3b6f44e8ed50906",
     "license": "AGPL-3.0",

@@ -6,7 +6,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.generate_compliance_manifest import ROOT, generate_manifest, locked_packages, main
+from scripts.generate_compliance_manifest import ROOT, generate_manifest, locked_packages, main, safe_path, source_tree_digest
+
+
+class MockSource:
+    """Perturb source bytes in memory; never modify the tracked file."""
+    def __init__(self, path):
+        self.path = path
+
+    def is_file(self):
+        return True
+
+    def read_bytes(self):
+        return self.path.read_bytes() + b'\n# simulated source edit\n'
 
 
 class ComplianceManifestTests(unittest.TestCase):
@@ -35,6 +47,39 @@ class ComplianceManifestTests(unittest.TestCase):
         self.assertEqual(saved['rustdesk_p0']['modified_file_count'], len(saved['rustdesk_p0']['modified_files']))
         self.assertTrue(saved['director']['pure_std'])
         self.assertEqual(saved['director']['external_crate_count'], 0)
+
+    def test_full_source_digests(self):
+        for section in ('workspace', 'rustdesk_p0'):
+            self.assertRegex(self.manifest[section]['source_tree_sha256'], r'^[0-9a-f]{64}$')
+            self.assertGreater(self.manifest[section]['source_file_count'], 50)
+        self.assertFalse(self.manifest['rustdesk_p0']['dirty'])
+
+    def test_tracked_source_edits_fail_verification(self):
+        import scripts.generate_compliance_manifest as module
+        for relative in ('scripts/run_director_stack.py', 'director/src/lib.rs',
+                         'static/js/modules/app-core.js', 'rustdesk-p0/src/lib.rs'):
+            with self.subTest(path=relative):
+                original = safe_path(relative)
+                self.assertTrue(original.is_file())
+                proxy = MockSource(original)
+                def substituted(path):
+                    resolved = safe_path(path)
+                    return proxy if resolved == original else resolved
+                with patch.object(module, 'safe_path', side_effect=substituted):
+                    changed = generate_manifest()
+                    section = 'rustdesk_p0' if relative.startswith('rustdesk-p0/') else 'workspace'
+                    self.assertNotEqual(changed[section]['source_tree_sha256'],
+                                        self.manifest[section]['source_tree_sha256'])
+                    self.assertEqual(main(['--verify']), 1)
+
+    def test_require_clean_gate(self):
+        import scripts.generate_compliance_manifest as module
+        real_git = module.git
+        for status, expected in (('', 0), (' M scripts/run_director_stack.py', 1)):
+            def fake_git(repo, *args):
+                return status if args[:2] == ('status', '--porcelain') else real_git(repo, *args)
+            with patch.object(module, 'git', side_effect=fake_git):
+                self.assertEqual(main(['--verify', '--require-clean']), expected)
 
     def test_complete_lock_inventory(self):
         packages = self.manifest['director_runtime']['locked_crates']

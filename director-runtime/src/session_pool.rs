@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::{atomic::{AtomicU64,AtomicUsize,Ordering},Arc,Mutex};
 use std::time::Instant;
 
+pub type SessionPoolError = String;
+
 pub trait ReceiverBackend:Send+Sync {
     fn start_session(&self,session_id:u64,session_epoch:u64,config:&SourceConfig,secret:Option<&str>,sink:FrameSink)->Result<(),String>;
     fn stop_session(&self,session_id:u64)->Result<(),String>;
@@ -61,7 +63,10 @@ impl SessionPool {
         let epoch={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
             let epoch=s.epochs.entry(source_id.into()).or_default();*epoch=epoch.checked_add(1).ok_or("session_epoch_exhausted")?;let epoch=*epoch;
             s.active.insert(source_id.into(),Active {id,epoch,remote_display:config.endpoint.remote_display});epoch};
-        self.inner.registry.mark_connecting(source_id).map_err(|_|"source_not_found")?;
+        if self.inner.registry.mark_connecting(source_id).is_err() {
+            self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).active.remove(source_id);
+            return Err("source_not_found".into());
+        }
         let sink=FrameSink {source_id:source_id.into(),session_id:id,session_epoch:epoch,inner:self.inner.clone()};
         if self.backend.start_session(id,epoch,&config,secret.as_deref(),sink).is_err() {
             let active=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).active.remove(source_id);
@@ -71,8 +76,22 @@ impl SessionPool {
         if self.inner.registry.snapshot(source_id,Instant::now()).map_or(false,|s|s.status==SourceStatus::Connecting) {let _=self.inner.registry.mark_connected(source_id);}
         Ok((id,epoch))
     }
+    pub fn remove_source<F,E>(&self,source_id:&str,_reason:&str,persist:F)->Result<(),SessionPoolError>
+    where F:FnOnce()->Result<(),E> {
+        let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
+        self.disconnect_locked(source_id)?;
+        let config=self.inner.registry.unregister(source_id).map_err(|_|"source_not_found".to_owned())?;
+        if persist().is_err() {
+            self.inner.registry.register(config).map_err(|_|"source_restore_failed".to_owned())?;
+            return Err("source_persist_failed".into());
+        }
+        self.inner.frames.remove_source(source_id);Ok(())
+    }
     pub fn disconnect(&self,source_id:&str,_reason:&str)->Result<(),String> {
         let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
+        self.disconnect_locked(source_id)
+    }
+    fn disconnect_locked(&self,source_id:&str)->Result<(),String> {
         let active={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
             let epoch=s.epochs.entry(source_id.into()).or_default();*epoch=epoch.saturating_add(1);
             s.active.remove(source_id).or_else(||s.retiring.remove(source_id))};
@@ -109,6 +128,24 @@ mod tests {
     use super::*;
     use hongwai_director::{PixelFormat,SourceEndpoint};
     fn input()->FrameInput {FrameInput {remote_display:2,width:1,height:1,stride:4,format:PixelFormat::Bgra8,bytes:vec![0,0,255,255]}}
+    #[test]
+    fn removal_serializes_reconnect_and_rolls_back_persistence_failure() {
+        let registry=Arc::new(SourceRegistry::default());
+        registry.register(SourceConfig {source_id:"s".into(),alias:"s".into(),endpoint:SourceEndpoint {host:"sender".into(),remote_display:2,..Default::default()}}).unwrap();
+        let backend=Arc::new(MockReceiverBackend::default());
+        let pool=Arc::new(SessionPool::new(registry.clone(),Arc::new(FrameDistributor::new()),backend.clone(),None));
+        let (id,_)=pool.connect("s").unwrap();let old=backend.sink(id).unwrap();
+        assert!(pool.remove_source("s","test",||Err::<(),_>(())).is_err());
+        assert!(registry.snapshot("s",Instant::now()).is_some());assert!(!old.push_frame(input(),Instant::now()));
+        pool.connect("s").unwrap();
+        let (entered_tx,entered_rx)=std::sync::mpsc::channel();let (release_tx,release_rx)=std::sync::mpsc::channel();
+        let removal={let pool=pool.clone();std::thread::spawn(move||pool.remove_source("s","test",|| {entered_tx.send(()).unwrap();release_rx.recv().unwrap();Ok::<_,()>(())}))};
+        entered_rx.recv().unwrap();
+        let reconnect={let pool=pool.clone();std::thread::spawn(move||pool.connect("s"))};
+        assert!(!reconnect.is_finished());release_tx.send(()).unwrap();removal.join().unwrap().unwrap();
+        assert_eq!(reconnect.join().unwrap(),Err("source_not_found".into()));
+        assert_eq!(backend.start_count(),backend.stop_count());assert!(pool.inner.sessions.lock().unwrap().active.is_empty());
+    }
     #[test]
     fn concurrent_connect_is_single_and_stale_callbacks_are_fenced() {
         let registry=Arc::new(SourceRegistry::default());let frames=Arc::new(FrameDistributor::new());

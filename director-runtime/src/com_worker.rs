@@ -84,16 +84,23 @@ impl ComWorkerClient {
         }
         std::thread::scope(|scope|scope.spawn(|| {
             tokio::runtime::Builder::new_current_thread().enable_all().build().expect("status runtime")
-                .block_on(self.request_locked(&mut state,"status",json!({})))
+                .block_on(self.request_locked(&mut state,"status",json!({}),tokio::time::Instant::now()+self.config.request_timeout))
         }).join().expect("status thread"));
     }
     pub async fn start(&self) -> Outcome { self.request("ping", json!({})).await }
     pub async fn shutdown(&self) -> Outcome { self.request("shutdown", json!({})).await }
     pub async fn request(&self, op: &str, params: Value) -> Outcome {
-        let mut state = self.state.lock().await;
-        self.request_locked(&mut state,op,params).await
+        self.request_with_timeout(op,params,self.config.request_timeout).await
     }
-    async fn request_locked(&self,state:&mut State,op:&str,params:Value)->Outcome {
+    pub async fn request_with_timeout(&self,op:&str,params:Value,timeout:Duration)->Outcome {
+        let deadline=tokio::time::Instant::now()+timeout;
+        let mut state=match tokio::time::timeout_at(deadline,self.state.lock()).await {
+            Ok(state)=>state,Err(_)=>return (ActionStatus::Failed,"com_worker_queue_timeout".into(),ControlValue::Null),
+        };
+        self.request_locked(&mut state,op,params,deadline).await
+    }
+    async fn request_locked(&self,state:&mut State,op:&str,params:Value,deadline:tokio::time::Instant)->Outcome {
+        if tokio::time::Instant::now()>=deadline {return (ActionStatus::Failed,"com_worker_queue_timeout".into(),ControlValue::Null);}
         if state.worker.is_none() {
             match self.spawn() { Ok(w) => state.worker = Some(w), Err(()) => return (ActionStatus::Failed,"com_worker_spawn_failed".into(),ControlValue::Null) }
         }
@@ -119,7 +126,7 @@ impl ComWorkerClient {
                 }
             }
         };
-        let response = match tokio::time::timeout(self.config.request_timeout, exchange).await {
+        let response = match tokio::time::timeout_at(deadline, exchange).await {
             Ok(Ok(line)) => serde_json::from_slice::<Value>(&line).ok(),
             error => {
                 let reason = match error { Err(_) => "com_worker_timeout", Ok(Err(reason)) => reason, _ => unreachable!() };
@@ -168,6 +175,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use crate::{presentation::{DirectorHtmlBridge,DirectorPresentationRouter,PresentationBackend},domain_api::PresentationHook};
+    #[tokio::test]
+    async fn queued_deadline_never_spawns_or_dispatches() {
+        let client=ComWorkerClient::new(Default::default());
+        let guard=client.state.lock().await;
+        let result=client.request_with_timeout("goto",json!({"page":3}),Duration::from_millis(15)).await;
+        assert_eq!(result.0,ActionStatus::Failed);assert_eq!(result.1,"com_worker_queue_timeout");
+        assert_eq!(guard.next_id,0);assert!(guard.worker.is_none());
+    }
     fn setup() -> (Arc<ComWorkerClient>, DirectorPresentationRouter) {
         let client = Arc::new(ComWorkerClient::new(ComWorkerConfig { mode:"mock".into(), request_timeout:Duration::from_millis(400), ..Default::default() }));
         let router = DirectorPresentationRouter::new(Arc::new(DirectorHtmlBridge::default()),Some(client.clone()));

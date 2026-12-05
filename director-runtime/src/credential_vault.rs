@@ -18,6 +18,7 @@ use windows::Win32::Security::Cryptography::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultError {
+    InsecurePermissions,
     InvalidReference,
     InvalidSecret,
     InvalidFormat,
@@ -46,6 +47,7 @@ pub struct CredentialVault {
 }
 impl CredentialVault {
     pub fn open_or_create(path: PathBuf) -> Result<Self, VaultError> {
+        if path.exists() {verify_user_only_acl(&path)?;}
         let entries = match fs::read(&path) {
             Ok(bytes) => {
                 let file: VaultFile =
@@ -124,6 +126,59 @@ impl CredentialVault {
             .cloned()
             .collect()
     }
+}
+// Resolve system tools explicitly, never through PATH. whoami is the Win32
+// token identity fallback; its SID is language independent.
+fn system_tool(name:&str)->Result<PathBuf,VaultError> {
+    let root=std::env::var_os("SYSTEMROOT").ok_or(VaultError::InsecurePermissions)?;
+    let root=PathBuf::from(root);
+    if !root.is_absolute() {return Err(VaultError::InsecurePermissions);}
+    let tool=root.join("System32").join(name);
+    if !tool.is_file() {return Err(VaultError::InsecurePermissions);}Ok(tool)
+}
+fn current_sid()->Result<String,VaultError> {
+    let output=std::process::Command::new(system_tool("whoami.exe")?).args(["/user","/fo","csv","/nh"]).output().map_err(io)?;
+    if !output.status.success() {return Err(VaultError::InsecurePermissions);}
+    let text=String::from_utf8(output.stdout).map_err(|_|VaultError::InsecurePermissions)?;
+    let sid=text.trim().rsplit(',').next().unwrap_or("").trim_matches('"');
+    if !sid.starts_with("S-1-") || !sid.bytes().all(|b|b.is_ascii_digit() || b==b'S' || b==b'-') {return Err(VaultError::InsecurePermissions);}Ok(sid.into())
+}
+fn enforce_user_only_acl(path:&Path)->Result<(),VaultError> {
+    let grant=format!("*{}:{}",current_sid()?,if path.is_dir() {"(OI)(CI)(F)"} else {"(F)"});
+    let result=std::process::Command::new(system_tool("icacls.exe")?).arg(path).args(["/inheritance:r","/grant:r",&grant]).output().map_err(io)?;
+    if !result.status.success() {return Err(VaultError::InsecurePermissions);}
+    verify_user_only_acl(path)
+}
+// Read the DACL through Win32, not localized icacls display names.
+#[link(name="advapi32")]
+extern "system" {
+    fn GetFileSecurityW(path:*const u16,info:u32,descriptor:*mut u8,len:u32,needed:*mut u32)->i32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor:*const u8,revision:u32,info:u32,text:*mut *mut u16,len:*mut u32)->i32;
+}
+pub fn verify_user_only_acl(path:&Path)->Result<(),VaultError> {
+    use std::os::windows::ffi::OsStrExt;
+    let sid=current_sid()?;
+    let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut needed=0;
+    unsafe {GetFileSecurityW(wide.as_ptr(),4,std::ptr::null_mut(),0,&mut needed);}
+    if needed==0 {return Err(VaultError::InsecurePermissions);}
+    // usize alignment accommodates SECURITY_DESCRIPTOR and ACL fields.
+    let mut descriptor=vec![0usize;(needed as usize+std::mem::size_of::<usize>()-1)/std::mem::size_of::<usize>()];
+    let mut text=std::ptr::null_mut();let mut len=0;
+    unsafe {
+        if GetFileSecurityW(wide.as_ptr(),4,descriptor.as_mut_ptr().cast(),needed,&mut needed)==0
+            || ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor.as_ptr().cast(),1,4,&mut text,&mut len)==0 {return Err(VaultError::InsecurePermissions);}
+        let sddl=String::from_utf16_lossy(std::slice::from_raw_parts(text,len.saturating_sub(1) as usize));
+        let _=LocalFree(HLOCAL(text.cast()));
+        let mut count=0;
+        for ace in sddl.split('(').skip(1) {
+            let ace=ace.split(')').next().unwrap_or("");let fields:Vec<_>=ace.split(';').collect();
+            if fields.len()!=6 || fields[0]!="A" || fields[5]!=sid {return Err(VaultError::InsecurePermissions);}
+            count+=1;
+        }
+        if count==0 || !sddl.starts_with("D:P") {return Err(VaultError::InsecurePermissions);}
+    }
+    Ok(())
 }
 fn validate_ref(s: &str) -> Result<(), VaultError> {
     if s.trim().is_empty() {
@@ -257,16 +312,18 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
             Err(e) => return Err(io(e)),
         }
     };
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let result = (|| -> Result<(),VaultError> {
+        enforce_user_only_acl(&temp)?;
+        file.write_all(bytes).map_err(io)?;
+        file.sync_all().map_err(io)?;
         drop(file);
-        fs::rename(&temp, path)
+        fs::rename(&temp, path).map_err(io)?;
+        enforce_user_only_acl(path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    result.map_err(io)
+    result
 }
 
 #[cfg(test)]
@@ -297,6 +354,13 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn acl_rejects_everyone_after_tampering() {
+        let dir=TempDir::new();let path=dir.0.join("vault.json");
+        drop(CredentialVault::open_or_create(path.clone()).unwrap());verify_user_only_acl(&path).unwrap();
+        assert!(std::process::Command::new(system_tool("icacls.exe").unwrap()).arg(&path).args(["/grant","*S-1-1-0:(R)"]).output().unwrap().status.success());
+        assert!(matches!(CredentialVault::open_or_create(path),Err(VaultError::InsecurePermissions)));
     }
     #[test]
     fn dpapi_roundtrip_persistence_overwrite_remove_no_plaintext() {

@@ -263,9 +263,9 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
             caught.exception.close()
         self.call('/api/control/arm', {})
         self.recognition._token = self.config.tokens['recognition']
-        rejected = self.recognition.submit_proposal(self.proposal(old_fence, 'old-session'))
-        self.assertEqual(rejected['status'], 'rejected')
-        self.assertIn(rejected['reason'], ('session_mismatch', 'stale_generation', 'stale_recognition_session'))
+        from app.control.director_client import DirectorUnavailable
+        with self.assertRaisesRegex(DirectorUnavailable, 'director_http_403'):
+            self.recognition.submit_proposal(self.proposal(old_fence, 'old-session'))
         self.call('/api/control/resume', {'target': 'program'})
         fresh = self.recognition.fetch_fence()
         accepted = self.recognition.submit_proposal(self.proposal(fresh, 'fresh-session'))

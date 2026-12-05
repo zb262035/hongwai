@@ -48,9 +48,17 @@ pub struct DirectorApp {
     previews: Arc<Semaphore>,
     // Serializes file configuration mutations only; never backend teardown or authority.
     config_lock: Arc<Mutex<()>>,
+    rotation_lock: Arc<Mutex<()>>,
+    presentation_exec_lock: Arc<Mutex<()>>,
 }
 
 type ApiResult = Result<Value, HttpResponse>;
+fn normalize_position(v:&mut Value)->Result<(),HttpResponse> {
+    if v["page"].as_u64().filter(|n|*n>0).is_none() || ["click","step"].iter().any(|k|v.get(*k).map_or(false,|n|n.as_u64().is_none())) {return Err(bad("invalid_position"));}
+    let click=v["click"].as_u64();let step=v["step"].as_u64();
+    if click.is_some() && step.is_some() && click!=step {return Err(bad("conflicting_step_click"));}
+    let resolved=click.or(step).unwrap_or(0);v["click"]=json!(resolved);v["step"]=json!(resolved);Ok(())
+}
 fn bad(reason: &str) -> HttpResponse { HttpResponse::json(400, json!({"error":reason})) }
 fn vault_error(e:VaultError) -> HttpResponse {match e {
     VaultError::InvalidReference=>bad("invalid_credential_ref"),VaultError::InvalidSecret=>bad("invalid_secret"),
@@ -177,7 +185,7 @@ impl DirectorApp {
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
         Ok(Self {authority,policy,pool,layout_manager,output_manager,
-            state_dir,enumerate_outputs,presentation_hook,vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),config_lock:Arc::new(Mutex::new(()))})
+            state_dir,enumerate_outputs,presentation_hook,vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_exec_lock:Arc::new(Mutex::new(())),config_lock:Arc::new(Mutex::new(()))})
     }
     pub fn with_vault(mut self, vault:Arc<CredentialVault>) -> Self {self.vault=Some(vault);self}
     pub fn with_output_controller(mut self, controller:Arc<OutputController>) -> Self {self.output_controller=Some(controller);self}
@@ -194,9 +202,12 @@ impl DirectorApp {
         let (revision,active)=self.layout_manager.active();
         json!({"revision":revision,"active":parsed(&active.to_json()),"draft":parsed(&self.layout_manager.preview().to_json())})
     }
-    fn execute(&self,p: ActionProposal) -> ApiResult {
+    fn execute(&self,mut p: ActionProposal) -> ApiResult {
         // Validate executor support before consuming arbitration state.
-        let desired = wire(&p.desired_state);
+        let mut desired = wire(&p.desired_state);
+        if p.target == ControlTarget::Presentation && p.action_kind == "goto" {
+            normalize_position(&mut desired)?; p.desired_state=cv(&desired)?;
+        }
         if p.target == ControlTarget::Presentation {
             if p.source == ActionSource::Auto && !matches!(p.action_kind.as_str(), "goto"|"next"|"prev") { return Err(HttpResponse::empty(403)); }
             if matches!(p.action_kind.as_str(), "goto"|"next"|"prev") {
@@ -224,9 +235,16 @@ impl DirectorApp {
         if prior.is_some() || r.status!=ActionStatus::Accepted {
             let mut v=receipt(&r);v.as_object_mut().unwrap().remove("max_send_ms");return Ok(v);
         }
+        // Admission/dedup precedes serialization; execution deadline starts only
+        // once this action owns the presentation dispatch lane.
+        let _presentation = if p.target==ControlTarget::Presentation {Some(self.presentation_exec_lock.try_lock())} else {None};
         let r=self.authority.mark_executing_now(&r.action_id).map_err(|e|bad(&e.0))?;
         if r.status!=ActionStatus::Executing {return Ok(receipt(&r));}
         if p.target==ControlTarget::Ir {return Ok(receipt(&r));}
+        if matches!(_presentation,Some(Err(_))) {
+            let r=self.authority.finish_internal(&r.action_id,"failed","presentation_queue_busy",ControlValue::Null,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
+            return Ok(receipt(&r));
+        }
         let (status,reason,observed)=if let Some(id)=selected {
             self.output_manager.select_tv2_source(Some(id.clone()));
             {self.wake_outputs();let status=self.output_status();let tv2=&status["roles"]["tv2_program"];
@@ -241,13 +259,21 @@ impl DirectorApp {
         if !req.role.map_or(false,|r|allowed.contains(&r)) {return HttpResponse::empty(403);}
         if req.method=="GET" && req.path.starts_with("/api/preview/") {return self.preview(&req.path);}
         if matches!((req.method.as_str(), req.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals")) && !req.recognition_principal.as_ref().map_or(false, |p|p.active) {return HttpResponse::empty(403);}
+        let guarded=matches!((req.method.as_str(),req.path.as_str()),("GET","/api/control/fence")|("POST","/api/proposals")|("POST","/api/control/recognition_session/rotate"));
+        let _rotation=if guarded {Some(self.rotation_lock.lock().unwrap_or_else(|e|e.into_inner()))} else {None};
+        if matches!(req.path.as_str(),"/api/control/fence"|"/api/proposals") {
+            let valid=req.recognition_principal.as_ref().map_or(false,|p|p.active
+                && self.policy.is_active_session(&p.session_id)
+                && Some(p.session_id.as_str())==self.authority.snapshot().recognition_session_id.as_deref());
+            if !valid {return HttpResponse::empty(403);}
+        }
         let result=self.route(&req);
         let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
         if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
         response
     }
     fn route(&self, req: &HttpRequest) -> ApiResult {
-        let v:Value=if req.body.is_empty() {json!({})} else {serde_json::from_slice(&req.body).map_err(|_|bad("invalid_json"))?};
+        let mut v:Value=if req.body.is_empty() {json!({})} else {serde_json::from_slice(&req.body).map_err(|_|bad("invalid_json"))?};
         let path=req.path.as_str();
         match (req.method.as_str(),path) {
             ("GET","/api/credentials")=>Ok(json!({"available":self.vault.is_some(),"refs":self.vault.as_ref().map_or_else(Vec::new,|v|v.list_refs())})),
@@ -275,6 +301,7 @@ impl DirectorApp {
             ("GET","/api/presentation/target")=>Ok(self.presentation_hook.observation()),
             ("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>{
                 let action=match path {"/api/presentation/target"=>"select_backend","/api/presentation/bind_deck"=>"bind_deck",_=>path.rsplit('/').next().unwrap()};
+                if action=="goto" {normalize_position(&mut v)?;}
                 if action=="goto" && (v["page"].as_u64().filter(|n|*n>0).is_none() || v.get("click").map_or(false,|n|n.as_u64().is_none())) {return Err(bad("invalid_position"));}
                 static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
                 let id=v["request_id"].as_str().map(str::to_owned).unwrap_or_else(||format!("presentation-manual-{}",NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
@@ -347,6 +374,7 @@ impl DirectorApp {
             ("POST","/api/proposals")=>{
                 if v["source"]!="auto" {return Err(HttpResponse::empty(403));}
                 let mut p=ActionProposal::from_json(&v.to_string()).map_err(|e|bad(&e.0))?;
+                if p.recognition_session_id.as_deref()!=req.recognition_principal.as_ref().map(|p|p.session_id.as_str()) {return Err(HttpResponse::empty(403));}
                 p.action_id=None; // IDs are allocated only by the authority.
                 self.execute(p)
             }
@@ -364,12 +392,11 @@ impl DirectorApp {
         }
         if let Some(rest)=req.path.strip_prefix("/api/sources/") {
             if req.method=="DELETE" && !rest.contains('/') {
-                self.pool.disconnect(rest,"removed").map_err(|_|bad("disconnect_failed"))?;
-                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());let c=self.pool.inner.registry.unregister(rest).map_err(|_|bad("source_not_found"))?;
-                if atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources())).is_err() {
-                    let _=self.pool.inner.registry.register(c);return Err(internal());
-                }
-                self.pool.inner.frames.remove_source(rest);return Ok(json!({"removed":true}));
+                self.pool.remove_source(rest,"removed",|| {
+                    let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());
+                    atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources()))
+                }).map_err(|_|bad("remove_source_failed"))?;
+                return Ok(json!({"removed":true}));
             }
             if let Some((id,operation))=rest.split_once('/') {
                 if req.method=="POST" {match operation {
@@ -482,6 +509,42 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio::time::timeout;
 
+    fn direct_request(role:Role,path:&str,body:Value,principal:Option<crate::auth::RecognitionPrincipal>)->HttpRequest {
+        HttpRequest {method:if path=="/api/control/fence" {"GET"} else {"POST"}.into(),path:path.into(),query:None,headers:Default::default(),body:serde_json::to_vec(&body).unwrap(),role:Some(role),recognition_principal:principal}
+    }
+    #[tokio::test]
+    async fn concurrent_rotations_reject_copied_and_mismatched_principals() {
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;
+        let threads:Vec<_>=(0..16).map(|_| {let app=f.app.clone();std::thread::spawn(move|| {
+            let response=app.dispatch(direct_request(Role::Supervisor,"/api/control/recognition_session/rotate",json!({}),None));
+            assert_eq!(response.status,200);serde_json::from_slice::<Value>(&response.body).unwrap()
+        })}).collect();
+        let results:Vec<_>=threads.into_iter().map(|t|t.join().unwrap()).collect();
+        let active=f.app.authority.snapshot().recognition_session_id.unwrap();
+        assert_eq!(results.iter().filter(|v|f.app.policy.is_active_session(v["recognition_session_id"].as_str().unwrap())).count(),1);
+        for v in results {
+            let session=v["recognition_session_id"].as_str().unwrap();
+            let principal=crate::auth::RecognitionPrincipal {session_id:session.into(),active:true};
+            assert_eq!(f.app.dispatch(direct_request(Role::Recognition,"/api/control/fence",json!({}),Some(principal))).status,if session==active {200} else {403});
+        }
+        let principal=crate::auth::RecognitionPrincipal {session_id:active,active:true};
+        let p=json!({"source":"auto","target":"presentation","action_kind":"goto","request_id":"forged-session","recognition_session_id":"other","desired_state":{"page":3}});
+        assert_eq!(f.app.dispatch(direct_request(Role::Recognition,"/api/proposals",p,Some(principal))).status,403);
+        for payload in [json!({"page":3,"step":2,"click":1}),json!({"page":3,"step":-1})] {
+            assert_eq!(f.app.dispatch(direct_request(Role::Operator,"/api/presentation/goto",payload,None)).status,400);
+        }
+        f.server.shutdown().await.unwrap();
+    }
+    #[test]
+    fn occupied_presentation_lane_never_dispatches_or_replays() {
+        let dir=StateDir::new();let hook=Arc::new(HookSpy::default());
+        let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),Arc::new(MockReceiverBackend::default()),None));
+        let app=DirectorApp::open(&dir.0,pool,Arc::new(||Ok(vec![])),hook.clone(),Arc::new(AuthPolicy::new(test_config()).unwrap())).unwrap();
+        let lane=app.presentation_exec_lock.lock().unwrap();
+        let proposal=ActionProposal::manual("queued",ControlTarget::Presentation,"goto",cv(&json!({"page":3,"step":2})).ok().unwrap());
+        let result=app.execute(proposal.clone()).ok().unwrap();assert_eq!(result["status"],"failed");assert_eq!(result["reason"],"presentation_queue_busy");
+        drop(lane);assert_eq!(app.execute(proposal).ok().unwrap(),result);assert_eq!(hook.0.load(Ordering::SeqCst),0);
+    }
     struct SlowDisconnectBackend {entered:std::sync::atomic::AtomicBool,sink:Mutex<Option<crate::session_pool::FrameSink>>}
     impl crate::session_pool::ReceiverBackend for SlowDisconnectBackend {
         fn start_session(&self,_:u64,_:u64,_:&SourceConfig,_:Option<&str>,sink:crate::session_pool::FrameSink)->Result<(),String> {*self.sink.lock().unwrap()=Some(sink);Ok(())}

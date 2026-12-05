@@ -7,6 +7,7 @@ mod entry {
     use std::{collections::HashMap, io::{Read, Write}, net::SocketAddr, sync::Arc, time::Duration};
 
     pub async fn run() -> Result<(), ()> {
+        hongwai_director_runtime::output_window::ensure_per_monitor_dpi_awareness();
         let specs = [("output-windows","HONGWAI_OUTPUT_WINDOWS","visible"),("bind","HONGWAI_DIRECTOR_BIND","127.0.0.1:35890"), ("deck-bind","HONGWAI_DECK_BIND","127.0.0.1:35891"), ("state-dir","HONGWAI_DIRECTOR_STATE_DIR","data/director"), ("deck-root","HONGWAI_DECK_ROOT","data/decks"), ("receiver-backend","HONGWAI_RECEIVER_BACKEND","mock"), ("com-mode","HONGWAI_COM_MODE","live"), ("python-exe","HONGWAI_PYTHON_EXE","C:/hongwai-next-tools/python-env/python.exe"), ("ack-timeout-ms","HONGWAI_ACK_TIMEOUT_MS","2000"), ("com-timeout-ms","HONGWAI_COM_TIMEOUT_MS","2000")];
         let mut config:HashMap<String,String> = specs.iter().map(|(key,env,default)| (key.to_string(),std::env::var(env).unwrap_or_else(|_|default.to_string()))).collect();
         let mut args=std::env::args().skip(1);

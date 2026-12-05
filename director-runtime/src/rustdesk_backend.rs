@@ -2,7 +2,7 @@
 use crate::session_pool::{FrameSink, ReceiverBackend};
 use hongwai_director::{FrameInput, PixelFormat, SourceConfig};
 use std::{collections::HashMap, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf},
-    panic::{catch_unwind, AssertUnwindSafe}, sync::Mutex, time::Instant};
+    panic::{catch_unwind, AssertUnwindSafe}, sync::{Mutex, Arc, atomic::{AtomicBool,Ordering}}, time::Instant};
 use windows::{core::{PCSTR, PCWSTR}, Win32::{Foundation::HMODULE, System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR}}};
 
@@ -47,6 +47,7 @@ type Init = unsafe extern "C" fn(*const u8, usize) -> i32;
 type Create = unsafe extern "C" fn(*const HongwaiSessionConfigV1, *mut *mut c_void) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void) -> i32;
 struct CallbackContext { sink: FrameSink, expected_remote_display: u32 }
+enum SessionEntry { Active(Session), Destroying(Arc<AtomicBool>) }
 struct Session { handle: usize, context: Box<CallbackContext> }
 
 extern "C" fn on_frame(user: *mut c_void, frame: *const HongwaiVideoFrameV1) {
@@ -84,7 +85,7 @@ pub struct RustDeskDllBackend {
     create: Create,
     destroy: Destroy,
     connect_immediately: bool,
-    sessions: Mutex<HashMap<u64, Session>>,
+    sessions: Mutex<HashMap<u64, SessionEntry>>,
 }
 fn absolute_existing(path: &Path, directory: bool) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() || !path.is_absolute()
@@ -157,26 +158,32 @@ impl ReceiverBackend for RustDeskDllBackend {
         };
         let mut handle = std::ptr::null_mut();
         let result = unsafe { (self.create)(&cfg, &mut handle) };
-        if !handle.is_null() { sessions.insert(id, Session {handle: handle as usize, context}); }
+        if !handle.is_null() { sessions.insert(id, SessionEntry::Active(Session {handle: handle as usize, context})); }
         if result != 0 || handle.is_null() { return Err("dll_create_failed".into()); }
         Ok(())
     }
     fn stop_session(&self, id: u64) -> Result<(), String> {
-        let session=self.sessions.lock().unwrap_or_else(|e|e.into_inner()).remove(&id);
-        if let Some(session)=session {
-            let destroy=self.destroy;
-            let (tx,rx)=std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let result=unsafe {destroy(session.handle as *mut c_void)};
-                // On failure upstream may retain callbacks; retain their context too.
-                if result==0 {drop(session.context);} else {std::mem::forget(session.context);}
-                let _=tx.send(result);
-            });
-            match rx.recv_timeout(std::time::Duration::from_millis(1500)) {
-                Ok(0)=>{},
-                Ok(_)=>return Err("dll_destroy_failed".into()),
-                Err(_)=>{eprintln!("receiver cleanup timed out");return Err("dll_destroy_timeout".into());}
-            }
+        let mut sessions=self.sessions.lock().unwrap_or_else(|e|e.into_inner());
+        match sessions.get(&id) {
+            Some(SessionEntry::Destroying(done))=> {
+                if !done.load(Ordering::Acquire) {return Err("destroy_in_progress".into());}
+                sessions.remove(&id);return Ok(());
+            },None=>return Ok(()),Some(SessionEntry::Active(_))=>{},
+        }
+        let session=match sessions.remove(&id).unwrap() {SessionEntry::Active(s)=>s,_=>unreachable!()};
+        let done=Arc::new(AtomicBool::new(false));
+        sessions.insert(id,SessionEntry::Destroying(done.clone()));drop(sessions);
+        let destroy=self.destroy;
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result=unsafe {destroy(session.handle as *mut c_void)};
+            if result==0 {drop(session.context);done.store(true,Ordering::Release);} else {std::mem::forget(session.context);}
+            let _=tx.send(result);
+        });
+        match rx.recv_timeout(std::time::Duration::from_millis(1500)) {
+            Ok(0)=>{self.sessions.lock().unwrap_or_else(|e|e.into_inner()).remove(&id);},
+            Ok(_)=>return Err("dll_destroy_failed".into()),
+            Err(_)=>return Err("destroy_in_progress".into()),
         }
         Ok(())
     }
@@ -198,6 +205,24 @@ mod tests {
     fn config() -> SourceConfig {
         SourceConfig {source_id:"offline-probe".into(), alias:"probe".into(),
             endpoint:SourceEndpoint {host:"127.0.0.1".into(), remote_display:2, ..Default::default()}}
+    }
+    #[test]
+    fn timed_out_destroy_stays_pending_until_cleanup_returns() {
+        static RELEASE:AtomicBool=AtomicBool::new(false);
+        unsafe extern "C" fn destroy(_: *mut c_void)->i32 {while !RELEASE.load(Ordering::Acquire) {std::thread::sleep(std::time::Duration::from_millis(2));}0}
+        unsafe extern "C" fn create(_: *const HongwaiSessionConfigV1,_: *mut *mut c_void)->i32 {0}
+        unsafe extern "C" fn headless()->i32 {1}
+        let registry=Arc::new(SourceRegistry::default());registry.register(config()).unwrap();
+        let mock=Arc::new(MockReceiverBackend::default());let pool=SessionPool::new(registry,Arc::new(FrameDistributor::new()),mock.clone(),None);
+        let (id,_)=pool.connect("offline-probe").unwrap();
+        let context=Box::new(CallbackContext {sink:mock.sink(id).unwrap(),expected_remote_display:2});
+        let backend=RustDeskDllBackend {_module:HMODULE(0),abi_version:1,headless,create,destroy,connect_immediately:false,sessions:Mutex::new(HashMap::from([(id,SessionEntry::Active(Session {handle:1,context}))]))};
+        assert_eq!(backend.stop_session(id),Err("destroy_in_progress".into()));
+        for _ in 0..3 {assert_eq!(backend.stop_session(id),Err("destroy_in_progress".into()));}
+        RELEASE.store(true,Ordering::Release);
+        let started=Instant::now();
+        while backend.stop_session(id).is_err() {assert!(started.elapsed()<std::time::Duration::from_secs(2));std::thread::sleep(std::time::Duration::from_millis(2));}
+        assert!(backend.sessions.lock().unwrap().is_empty());
     }
     #[test]
     fn rejects_invalid_paths_before_loading() {

@@ -21,6 +21,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub fn ensure_per_monitor_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext,DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE};
+    static DPI:OnceLock<()>=OnceLock::new();
+    DPI.get_or_init(|| unsafe {
+        if let Err(error)=SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) {
+            if error.code()!=windows::core::HRESULT(0x80070005u32 as i32) {let _=SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);}
+        }
+    });
+}
+thread_local! {static PHYSICAL_BOUNDS:std::cell::RefCell<std::collections::HashMap<isize,OutputRect>>=std::cell::RefCell::new(std::collections::HashMap::new());}
 const WAKE: u32 = WM_APP + 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowError {
@@ -203,6 +213,7 @@ pub struct OutputWindowHandle {
 }
 impl OutputWindowHandle {
     pub fn spawn(config: OutputWindowConfig) -> Result<Self, WindowError> {
+        ensure_per_monitor_dpi_awareness();
         dimensions(config.bounds.width, config.bounds.height)?;
         if config.title.contains('\0') {
             return Err(WindowError::InvalidTitle);
@@ -334,6 +345,13 @@ fn wake(s: &mut Shared) -> Result<(), WindowError> {
     Ok(())
 }
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_DPICHANGED {
+        let bounds=PHYSICAL_BOUNDS.with(|all|all.borrow().get(&hwnd.0).copied());
+        if let Some(bounds)=bounds {
+            let _=SetWindowPos(hwnd,HWND(0),bounds.x,bounds.y,bounds.width as i32,bounds.height as i32,SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+        return LRESULT(0);
+    }
     if msg == WM_CLOSE {
         PostQuitMessage(0);
         return LRESULT(0);
@@ -367,6 +385,7 @@ impl Drop for OwnedWindow {
     fn drop(&mut self) {
         // SAFETY: constructed and dropped exclusively on the window's owning thread.
         unsafe {
+            PHYSICAL_BOUNDS.with(|all|all.borrow_mut().remove(&self.0.0));
             let _ = DestroyWindow(self.0);
         }
     }
@@ -479,6 +498,7 @@ fn run(
         if hwnd.0 == 0 {
             return Err(last_error());
         }
+        PHYSICAL_BOUNDS.with(|all|all.borrow_mut().insert(hwnd.0,config.bounds));
         let window = OwnedWindow(hwnd);
         let presenter = unsafe {
             ActivePresenter::new(
@@ -582,6 +602,7 @@ fn pump(
             match commands.try_recv() {
                 Ok(Command::Present) => {}
                 Ok(Command::Bounds(bounds)) => {
+                    PHYSICAL_BOUNDS.with(|all|all.borrow_mut().insert(hwnd.0,bounds));
                     unsafe {
                         SetWindowPos(
                             hwnd,
@@ -646,6 +667,18 @@ fn pump(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+    #[test]
+    fn dpi_awareness_and_changed_message_reassert_physical_bounds() {
+        ensure_per_monitor_dpi_awareness();ensure_per_monitor_dpi_awareness();
+        assert_eq!(unsafe {window_proc(HWND(0),WM_DPICHANGED,WPARAM(0),LPARAM(0))},LRESULT(0));
+        let handle=OutputWindowHandle::spawn(config()).unwrap();
+        let hwnd=handle.shared.0.lock().unwrap().hwnd;
+        unsafe {SendMessageW(HWND(hwnd),WM_DPICHANGED,WPARAM(144),LPARAM(0));}
+        let mut rect=windows::Win32::Foundation::RECT::default();
+        unsafe {GetWindowRect(HWND(hwnd),&mut rect).unwrap();}
+        let bounds=config().bounds;
+        assert_eq!((rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top),(bounds.x,bounds.y,bounds.width as i32,bounds.height as i32));
+    }
     fn config() -> OutputWindowConfig {
         OutputWindowConfig {
             role: OutputRole::Tv2Program,

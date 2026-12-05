@@ -138,6 +138,9 @@ impl AuthPolicy {
             session_cookie,
         })
     }
+    pub fn is_active_session(&self, session_id:&str)->bool {
+        self.recognition.lock().unwrap().iter().any(|(_,p)|p.active && p.session_id==session_id)
+    }
     pub fn validate_host(&self, host: Option<&str>) -> bool {
         host.map_or(false, |h| self.config.allowed_hosts.contains(h))
     }

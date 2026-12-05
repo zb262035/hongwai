@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -99,19 +99,56 @@ pub trait RequestHandler: Send + Sync + 'static {
     fn allowed_roles(&self, method: &str, path: &str) -> &'static [Role];
     fn handle(&self, request: HttpRequest) -> HandlerFuture<'_, HttpResponse>;
 }
+const PENDING:u8=0;
+const COMMITTED:u8=1;
+const CANCELLED:u8=2;
+/// Linearization point shared by cancellation and irreversible socket enqueue.
+pub struct CommandGate(AtomicU8);
+#[cfg(test)]
+thread_local! {pub(crate) static CANCEL_CHECK:std::cell::RefCell<Option<Box<dyn Fn()>>>=std::cell::RefCell::new(None);}
+
+impl CommandGate {
+    pub fn new()->Arc<Self> {Arc::new(Self(AtomicU8::new(PENDING)))}
+    pub fn try_cancel(&self)->bool {
+        #[cfg(test)]
+        CANCEL_CHECK.with(|check| {if let Some(check)=check.borrow().as_ref() {check();}});
+        self.0.compare_exchange(PENDING,CANCELLED,Ordering::AcqRel,Ordering::Acquire).is_ok()}
+    pub fn try_commit(&self,deadline:Option<tokio::time::Instant>)->bool {
+        if deadline.map_or(false,|d|tokio::time::Instant::now()>=d) {self.try_cancel();return false;}
+        self.0.compare_exchange(PENDING,COMMITTED,Ordering::AcqRel,Ordering::Acquire).is_ok()
+    }
+    pub fn is_committed(&self)->bool {self.0.load(Ordering::Acquire)==COMMITTED}
+    pub fn is_cancelled(&self)->bool {self.0.load(Ordering::Acquire)==CANCELLED}
+}
+pub(crate) async fn write_bridge_outbound<S,E>(sink:&mut S,out:BridgeOutbound,body_timeout:Duration)->Result<bool,()>
+where S:futures_util::Sink<Message,Error=E>+Unpin {
+    let now=tokio::time::Instant::now();
+    let end=out.deadline.unwrap_or(now+body_timeout).min(now+body_timeout);
+    if end<=now {if let Some(g)=&out.gate {g.try_cancel();}return Ok(false);}
+    let send_budget=end.saturating_duration_since(now);
+    match timeout(send_budget,futures_util::future::poll_fn(|cx|Pin::new(&mut *sink).poll_ready(cx))).await {
+        Ok(Ok(()))=>{},
+        other=>{if let Some(g)=&out.gate {g.try_cancel();}return if other.is_err() {Ok(false)} else {Err(())};}
+    }
+    // No suspension between the CAS and start_send: cancellation has one winner.
+    if out.gate.as_ref().map_or(false,|g|!g.try_commit(out.deadline))
+        || (out.gate.is_none() && out.deadline.map_or(false,|d|tokio::time::Instant::now()>=d)) {return Ok(false);}
+    Pin::new(&mut *sink).start_send(out.message).map_err(|_|())?;
+    let remaining_flush_budget=end.saturating_duration_since(tokio::time::Instant::now());
+    match timeout(remaining_flush_budget,futures_util::future::poll_fn(|cx|Pin::new(&mut *sink).poll_flush(cx))).await {
+        Ok(Ok(()))=>Ok(true),_=>Err(())
+    }
+}
 /// Independent bounded directions. Sending never requires polling `inbound`.
 pub(crate) async fn write_bridge<S>(writer:&mut S,outgoing:&mut mpsc::Receiver<BridgeOutbound>,config:&TransportConfig)
 where S:futures_util::Sink<Message>+Unpin {
     while let Some(out)=outgoing.recv().await {
         if out.message.len()>config.max_ws_message_bytes {break;}
-        let deadline=out.deadline.unwrap_or(tokio::time::Instant::now()+config.body_timeout).min(tokio::time::Instant::now()+config.body_timeout);
-        if out.cancelled.as_ref().map_or(false,|c|c.load(Ordering::Acquire))
-            || out.deadline.map_or(false,|d|tokio::time::Instant::now()>=d) {continue;}
-        if !matches!(tokio::time::timeout_at(deadline,writer.send(out.message)).await,Ok(Ok(()))) {break;}
+        if write_bridge_outbound(writer,out,config.body_timeout).await.is_err() {break;}
     }
 }
-pub struct BridgeOutbound { pub message:Message, pub deadline:Option<tokio::time::Instant>, pub cancelled:Option<Arc<AtomicBool>> }
-impl From<Message> for BridgeOutbound { fn from(message:Message)->Self {Self {message,deadline:None,cancelled:None}} }
+pub struct BridgeOutbound { pub message:Message, pub deadline:Option<tokio::time::Instant>, pub gate:Option<Arc<CommandGate>> }
+impl From<Message> for BridgeOutbound { fn from(message:Message)->Self {Self {message,deadline:None,gate:None}} }
 pub struct BridgeConnection {
     pub outbound: mpsc::Sender<BridgeOutbound>,
     pub inbound: mpsc::Receiver<Message>,
@@ -649,16 +686,61 @@ async fn bridge(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Default)]
+    struct BackpressureSink {
+        ready:bool, parked:bool, waker:Option<std::task::Waker>, messages:Vec<Message>,
+    }
+    impl futures_util::Sink<Message> for BackpressureSink {
+        type Error=();
+        fn poll_ready(mut self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Result<(),()>> {
+            if self.ready {Poll::Ready(Ok(()))} else {self.parked=true;self.waker=Some(cx.waker().clone());Poll::Pending}
+        }
+        fn start_send(mut self:Pin<&mut Self>,message:Message)->Result<(),()> {self.messages.push(message);Ok(())}
+        fn poll_flush(self:Pin<&mut Self>,_:&mut Context<'_>)->Poll<Result<(),()>> {Poll::Ready(Ok(()))}
+        fn poll_close(self:Pin<&mut Self>,_:&mut Context<'_>)->Poll<Result<(),()>> {Poll::Ready(Ok(()))}
+    }
+    #[tokio::test]
+    async fn writer_backpressure_cancel_prevents_start_send() {
+        let mut sink=BackpressureSink::default();let gate=CommandGate::new();
+        let out=BridgeOutbound {message:Message::text("goto"),deadline:None,gate:Some(gate.clone())};
+        // Poll once deterministically, retaining the pending future while inspecting
+        // the sink through a shared wrapper; no scheduler timing assumptions.
+        struct SharedSink(Arc<std::sync::Mutex<BackpressureSink>>);
+        impl futures_util::Sink<Message> for SharedSink {
+            type Error=();
+            fn poll_ready(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Result<(),()>> {Pin::new(&mut *self.0.lock().unwrap()).poll_ready(cx)}
+            fn start_send(self:Pin<&mut Self>,m:Message)->Result<(),()> {Pin::new(&mut *self.0.lock().unwrap()).start_send(m)}
+            fn poll_flush(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Result<(),()>> {Pin::new(&mut *self.0.lock().unwrap()).poll_flush(cx)}
+            fn poll_close(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<Result<(),()>> {Pin::new(&mut *self.0.lock().unwrap()).poll_close(cx)}
+        }
+        sink.ready=false;
+        let shared=Arc::new(std::sync::Mutex::new(sink));let mut writer=SharedSink(shared.clone());
+        let mut write=Box::pin(write_bridge_outbound(&mut writer,out,Duration::from_secs(2)));
+        futures_util::future::poll_fn(|cx| {assert!(write.as_mut().poll(cx).is_pending());Poll::Ready(())}).await;
+        assert!(shared.lock().unwrap().parked);
+        assert!(gate.try_cancel());
+        let waker={let mut s=shared.lock().unwrap();s.ready=true;s.waker.take().unwrap()};waker.wake();
+        assert_eq!(write.await,Ok(false));assert!(shared.lock().unwrap().messages.is_empty());
+    }
+    #[tokio::test]
+    async fn writer_commit_vs_cancel_is_strictly_linearizable() {
+        let gate=CommandGate::new();assert!(gate.try_commit(None));assert!(!gate.try_cancel());assert!(gate.is_committed());
+        let gate=CommandGate::new();assert!(gate.try_cancel());assert!(!gate.try_cancel());assert!(!gate.try_commit(None));assert!(gate.is_cancelled());
+        let mut sink=BackpressureSink {ready:true,..Default::default()};
+        assert_eq!(write_bridge_outbound(&mut sink,BridgeOutbound {message:Message::text("goto"),deadline:None,gate:Some(gate)},Duration::from_secs(1)).await,Ok(false));
+        assert!(sink.messages.is_empty());
+        let expired=CommandGate::new();assert!(!expired.try_commit(Some(tokio::time::Instant::now())));assert!(expired.is_cancelled());
+    }
     #[tokio::test]
     async fn writer_drops_cancelled_commands_before_socket_write() {
         let (server,client)=tokio::io::duplex(4096);
         let mut writer=tokio_tungstenite::WebSocketStream::from_raw_socket(server,tokio_tungstenite::tungstenite::protocol::Role::Server,None).await;
         let mut reader=tokio_tungstenite::WebSocketStream::from_raw_socket(client,tokio_tungstenite::tungstenite::protocol::Role::Client,None).await;
         let (tx,mut rx)=mpsc::channel(2);
-        let cancelled=Arc::new(AtomicBool::new(false));
-        tx.send(BridgeOutbound {message:Message::text("cancelled goto"),deadline:Some(tokio::time::Instant::now()+Duration::from_secs(2)),cancelled:Some(cancelled.clone())}).await.unwrap();
+        let gate=CommandGate::new();
+        tx.send(BridgeOutbound {message:Message::text("cancelled goto"),deadline:Some(tokio::time::Instant::now()+Duration::from_secs(2)),gate:Some(gate.clone())}).await.unwrap();
         tx.send(Message::text("live marker").into()).await.unwrap();drop(tx);
-        cancelled.store(true,Ordering::Release);
+        assert!(gate.try_cancel());
         write_bridge(&mut writer,&mut rx,&TransportConfig::default()).await;
         assert_eq!(reader.next().await.unwrap().unwrap().into_text().unwrap(),"live marker");
         assert!(timeout(Duration::from_millis(20),reader.next()).await.is_err());
@@ -670,7 +752,7 @@ mod tests {
         let mut writer=tokio_tungstenite::WebSocketStream::from_raw_socket(server,tokio_tungstenite::tungstenite::protocol::Role::Server,None).await;
         let mut reader=tokio_tungstenite::WebSocketStream::from_raw_socket(client,tokio_tungstenite::tungstenite::protocol::Role::Client,None).await;
         let (tx,mut rx)=mpsc::channel(2);
-        tx.send(BridgeOutbound {message:Message::text("expired goto"),deadline:Some(tokio::time::Instant::now()-Duration::from_millis(1)),cancelled:None}).await.unwrap();
+        tx.send(BridgeOutbound {message:Message::text("expired goto"),deadline:Some(tokio::time::Instant::now()-Duration::from_millis(1)),gate:None}).await.unwrap();
         tx.send(Message::text("live marker").into()).await.unwrap();drop(tx);
         write_bridge(&mut writer,&mut rx,&TransportConfig::default()).await;
         assert_eq!(reader.next().await.unwrap().unwrap().into_text().unwrap(),"live marker");

@@ -1,14 +1,14 @@
 //! Director-owned presentation identity, observations and acknowledged execution.
-use crate::transport::{BridgeConnection, BridgeOutbound, BridgeHandler, HandlerFuture};
+use crate::transport::{BridgeConnection, BridgeOutbound, CommandGate, BridgeHandler, HandlerFuture};
 use crate::domain_api::PresentationHook;
 use hongwai_director::{ActionStatus, ControlValue};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, VecDeque}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock}, time::{Duration,Instant}};
+use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex, OnceLock}, time::{Duration,Instant}};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 pub struct BridgeAck { pub status: ActionStatus, pub reason: String, pub observed: Value, pub public_version:Option<(u64,u64)>, _pin:Option<ReceiptPin> }
-struct PendingAction { expected_deck_id:String, connection_epoch:u64, baseline_state_seq:Option<u64>, cancelled:Arc<AtomicBool>, tx:oneshot::Sender<BridgeAck> }
+struct PendingAction { expected_deck_id:String, connection_epoch:u64, baseline_state_seq:Option<u64>, gate:Arc<CommandGate>, tx:oneshot::Sender<BridgeAck> }
 #[derive(Default)]
 struct State {
     outbound: Option<mpsc::Sender<BridgeOutbound>>, socket_epoch:u64, connection_epoch:u64, obs_seq:u64,
@@ -56,7 +56,7 @@ impl DirectorHtmlBridge {
     fn drain_pending(&self,s:&mut State,reason:&str)->Vec<(PendingAction,BridgeAck)> {
         let raw=value(s);
         s.pending.drain().map(|(_,pending)| {
-            pending.cancelled.store(true,Ordering::Release);
+            pending.gate.try_cancel();
             let ack=self.receipt(ActionStatus::Unknown,reason,raw.clone());
             (pending,ack)
         }).collect()
@@ -93,7 +93,7 @@ impl DirectorHtmlBridge {
     pub async fn execute_until(&self,action:&str,page:Option<u64>,click:Option<u64>,deadline:tokio::time::Instant)->(ActionStatus,String,ControlValue) {
         let effective_deadline=deadline.min(tokio::time::Instant::now()+self.ack_timeout);
         if tokio::time::Instant::now()>=effective_deadline {return Self::finish_ack(self.snapshot_receipt(ActionStatus::Unknown,"ack_timeout"));}
-        let (id,rx,cancelled,outbound,out)={
+        let (id,rx,gate,outbound,out)={
             let mut s=self.state.lock().unwrap();
             let fail=if s.outbound.is_none() {Some("bridge_disconnected")} else if s.bound_deck_id.is_none() || s.bound_deck_id!=s.deck_id {Some("deck_mismatch")} else {None};
             if let Some(reason)=fail {let raw=value(&s);return Self::finish_ack(self.receipt(ActionStatus::Failed,reason,raw));}
@@ -101,20 +101,20 @@ impl DirectorHtmlBridge {
             let (tx,rx)=oneshot::channel();
             if tokio::time::Instant::now()>=effective_deadline {let raw=value(&s);return Self::finish_ack(self.receipt(ActionStatus::Unknown,"ack_timeout",raw));}
             let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0),"expires_in_ms":effective_deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64});
-            let cancelled=Arc::new(AtomicBool::new(false));
-            let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,cancelled:cancelled.clone(),tx};
+            let gate=CommandGate::new();
+            let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,gate:gate.clone(),tx};
             s.pending.insert(id.clone(),pending);
             let outbound=s.outbound.as_ref().unwrap().clone();
-            let out=BridgeOutbound {message:Message::Text(cmd.to_string().into()),deadline:Some(effective_deadline),cancelled:Some(cancelled.clone())};
-            (id,rx,cancelled,outbound,out)
+            let out=BridgeOutbound {message:Message::Text(cmd.to_string().into()),deadline:Some(effective_deadline),gate:Some(gate.clone())};
+            (id,rx,gate,outbound,out)
         };
         // L1 and L2 are released before dispatch. Drains fence queued commands
         // under L1; the writer checks that fence again immediately before I/O.
-        if !cancelled.load(Ordering::Acquire) && outbound.try_send(out).is_err() {
-            cancelled.store(true,Ordering::Release);
+        if !gate.is_cancelled() && outbound.try_send(out).is_err() {
             let failure={
                 let mut s=self.state.lock().unwrap();
-                if s.pending.remove(&id).is_some() {Some(self.receipt(ActionStatus::Failed,"bridge_unavailable",value(&s)))} else {None}
+                gate.try_cancel();
+                if s.pending.remove(&id).is_some() {Some(self.receipt(if gate.is_committed() {ActionStatus::Unknown} else {ActionStatus::Failed},"bridge_unavailable",value(&s)))} else {None}
             };
             if let Some(ack)=failure {return Self::finish_ack(ack);}
             // A drain already owns the waiter and its pinned wake receipt.
@@ -122,8 +122,8 @@ impl DirectorHtmlBridge {
         let ack=match tokio::time::timeout_at(effective_deadline,rx).await {
             Ok(Ok(a))=>a,
             _=>{
-                cancelled.store(true,Ordering::Release);
                 let mut s=self.state.lock().unwrap();
+                gate.try_cancel();
                 s.pending.remove(&id);
                 self.receipt(ActionStatus::Unknown,"ack_timeout",value(&s))
             }
@@ -221,7 +221,7 @@ impl DirectorPresentationRouter {
             obs.selected_backend=backend;obs.selection_gen+=1;s.obs_seq+=1;
             let raw=value(&s);
             s.pending.drain().map(|(_,pending)| {
-            pending.cancelled.store(true,Ordering::Release);
+            pending.gate.try_cancel();
                 let (_,pin)=Self::capture_locked(&self.observation_state,&mut obs,raw.clone());
                 let version=obs.pinned[&observation_key(&raw)].0;
                 let ack=BridgeAck {status:ActionStatus::Unknown,reason:"bridge_reconnected".into(),observed:raw.clone(),public_version:Some(version),_pin:Some(pin)};
@@ -383,6 +383,39 @@ mod tests {
     use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest, WebSocketStream};
 
     #[tokio::test]
+    async fn cancellation_holds_l1_on_drain_error_and_timeout() {
+        use std::{future::Future,task::{Context,Poll}};
+        struct Reset;
+        impl Drop for Reset {fn drop(&mut self) {crate::transport::CANCEL_CHECK.with(|c|*c.borrow_mut()=None);}}
+        for mode in ["drain","error","timeout","committed_timeout"] {
+            let html=Arc::new(DirectorHtmlBridge::default());
+            let router=DirectorPresentationRouter::new(html.clone(),None);
+            router.select_backend(PresentationBackend::Html);
+            let (tx,mut commands)=mpsc::channel(1);
+            if mode=="error" {tx.try_send(Message::text("occupied").into()).unwrap();}
+            {let mut s=html.state.lock().unwrap();s.outbound=Some(tx);s.deck_id=Some("demo".into());s.bound_deck_id=Some("demo".into());}
+            let calls=Arc::new(AtomicUsize::new(0));
+            let weak=Arc::downgrade(&html);let count=calls.clone();
+            crate::transport::CANCEL_CHECK.with(|c|*c.borrow_mut()=Some(Box::new(move || {
+                assert!(weak.upgrade().unwrap().state.try_lock().is_err(),"cancellation must hold L1");
+                count.fetch_add(1,Ordering::SeqCst);
+            })));
+            let _reset=Reset;
+            let mut action=Box::pin(html.execute("next",None,None,Duration::from_millis(20)));
+            if mode!="error" {
+                let waker=futures_util::task::noop_waker();let mut cx=Context::from_waker(&waker);
+                assert!(matches!(action.as_mut().poll(&mut cx),Poll::Pending));
+                let out=commands.recv().await.unwrap();
+                if mode=="committed_timeout" {assert!(out.gate.as_ref().unwrap().try_commit(None));}
+                if mode=="drain" {let drained={let mut s=html.state.lock().unwrap();html.drain_pending(&mut s,"bridge_reconnected")};DirectorHtmlBridge::notify_pending(drained);}
+            }
+            let result=action.await;
+            assert_eq!(result.0,if mode=="error" {ActionStatus::Failed} else {ActionStatus::Unknown});
+            assert!(calls.load(Ordering::SeqCst)>0,"{mode}");
+            assert!(html.state.lock().unwrap().pending.is_empty());router.assert_unpinned();
+        }
+    }
+    #[tokio::test]
     async fn cancelled_command_never_writes_to_socket_and_try_send_runs_unlocked() {
         use std::{future::Future, task::{Context, Poll, Wake, Waker}};
         struct CheckUnlocked { html:Arc<DirectorHtmlBridge>, calls:AtomicUsize }
@@ -405,8 +438,8 @@ mod tests {
         let mut action=Box::pin(html.execute("next",None,None,Duration::from_secs(2)));
         assert!(matches!(action.as_mut().poll(&mut cx),Poll::Pending));
         assert!(check.calls.load(Ordering::SeqCst)>0,"dispatch must wake the registered receiver");
-        let flag=html.state.lock().unwrap().pending.values().next().unwrap().cancelled.clone();
-        let drained={let mut s=html.state.lock().unwrap();let drained=html.drain_pending(&mut s,"bridge_reconnected");assert!(flag.load(Ordering::Acquire));drained};
+        let flag=html.state.lock().unwrap().pending.values().next().unwrap().gate.clone();
+        let drained={let mut s=html.state.lock().unwrap();let drained=html.drain_pending(&mut s,"bridge_reconnected");assert!(flag.is_cancelled());drained};
         DirectorHtmlBridge::notify_pending(drained);
         assert_eq!(action.await.1,"bridge_reconnected");
         assert!(html.state.lock().unwrap().pending.is_empty());
@@ -485,7 +518,7 @@ mod tests {
         assert_eq!(expired.1,"ack_timeout");assert!(rx.try_recv().is_err());
         let deadline=tokio::time::Instant::now()+Duration::from_millis(30);
         let (result,out)=tokio::join!(bridge.execute_until("next",None,None,deadline),rx.recv());
-        assert_eq!(result.1,"ack_timeout");let out=out.unwrap();assert_eq!(out.deadline,Some(deadline));assert!(out.cancelled.as_ref().unwrap().load(Ordering::Acquire));
+        assert_eq!(result.1,"ack_timeout");let out=out.unwrap();assert_eq!(out.deadline,Some(deadline));assert!(out.gate.as_ref().unwrap().is_cancelled());
         let command:Value=serde_json::from_str(&out.message.into_text().unwrap()).unwrap();assert!(command["expires_in_ms"].as_u64().unwrap()<=30);
         assert!(bridge.state.lock().unwrap().pending.is_empty());
     }
@@ -512,7 +545,7 @@ mod tests {
                     connection=Some((input,task));
                 }
             }
-            assert!(out.cancelled.as_ref().unwrap().load(Ordering::Acquire),"{mode} must fence dispatch");
+            assert!(out.gate.as_ref().unwrap().is_cancelled(),"{mode} must fence dispatch");
             let (key,exact)={let state=router.observation_state.lock().unwrap();assert_eq!(state.pinned.len(),1);let (key,(version,count))=state.pinned.iter().next().unwrap();assert_eq!(*count,1);(*key,*version)};
             assert_ne!(exact.1,0,"{mode}");
             let tag=if mode=="switch" {"native"} else {"html"};

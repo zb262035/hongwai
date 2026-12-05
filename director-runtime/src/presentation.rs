@@ -1,9 +1,9 @@
 //! Director-owned presentation identity, observations and acknowledged execution.
-use crate::transport::{BridgeConnection, BridgeHandler, HandlerFuture};
+use crate::transport::{BridgeConnection, BridgeOutbound, BridgeHandler, HandlerFuture};
 use crate::domain_api::PresentationHook;
 use hongwai_director::{ActionStatus, ControlValue};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration,Instant}};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -11,13 +11,13 @@ pub struct BridgeAck { pub status: ActionStatus, pub reason: String, pub observe
 struct PendingAction { expected_deck_id:String, connection_epoch:u64, baseline_state_seq:Option<u64>, tx:oneshot::Sender<BridgeAck> }
 #[derive(Default)]
 struct State {
-    outbound: Option<mpsc::Sender<Message>>, socket_epoch:u64, connection_epoch:u64, obs_seq:u64,
+    outbound: Option<mpsc::Sender<BridgeOutbound>>, socket_epoch:u64, connection_epoch:u64, obs_seq:u64,
     deck_id:Option<String>, bound_deck_id:Option<String>, page:Option<u64>, step:Option<u64>,
     total_pages:Option<u64>, state_seq:Option<u64>, last_ack:Option<String>,
     pending:HashMap<String,PendingAction>, next_action:u64,
 }
-#[derive(Default)]
-pub struct DirectorHtmlBridge { state:Mutex<State> }
+pub struct DirectorHtmlBridge { state:Mutex<State>, ack_timeout:Duration }
+impl Default for DirectorHtmlBridge {fn default()->Self {Self {state:Mutex::new(State::default()),ack_timeout:Duration::from_secs(2)}}}
 fn wake(s:&mut State, reason:&str) {
     let observed=value(s);
     for (_,pending) in s.pending.drain() { let _=pending.tx.send(BridgeAck {status:ActionStatus::Unknown,reason:reason.into(),observed:observed.clone()}); }
@@ -36,18 +36,24 @@ impl DirectorHtmlBridge {
     pub fn observation(&self)->Value {value(&self.state.lock().unwrap())}
     pub fn bind_deck(&self,id:&str) {let mut s=self.state.lock().unwrap(); if s.bound_deck_id.as_deref()!=Some(id) {wake(&mut s,"bridge_reconnected");s.bound_deck_id=Some(id.into());s.connection_epoch+=1;s.obs_seq+=1;}}
     pub async fn execute(&self,action:&str,page:Option<u64>,click:Option<u64>,timeout:Duration)->(ActionStatus,String,ControlValue) {
+        self.execute_until(action,page,click,tokio::time::Instant::now()+timeout).await
+    }
+    pub async fn execute_until(&self,action:&str,page:Option<u64>,click:Option<u64>,deadline:tokio::time::Instant)->(ActionStatus,String,ControlValue) {
+        let effective_deadline=deadline.min(tokio::time::Instant::now()+self.ack_timeout);
+        if tokio::time::Instant::now()>=effective_deadline {return (ActionStatus::Unknown,"ack_timeout".into(),cv(self.observation()));}
         let (id,rx)={
             let mut s=self.state.lock().unwrap();
             let fail=if s.outbound.is_none() {Some("bridge_disconnected")} else if s.bound_deck_id.is_none() || s.bound_deck_id!=s.deck_id {Some("deck_mismatch")} else {None};
             if let Some(reason)=fail {return (ActionStatus::Failed,reason.into(),cv(value(&s)));}
             s.next_action+=1;let id=format!("html-{}",s.next_action);
             let (tx,rx)=oneshot::channel();
-            let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0)});
-            if s.outbound.as_ref().unwrap().try_send(Message::Text(cmd.to_string().into())).is_err() {return (ActionStatus::Failed,"bridge_unavailable".into(),cv(value(&s)));}
+            if tokio::time::Instant::now()>=effective_deadline {return (ActionStatus::Unknown,"ack_timeout".into(),cv(value(&s)));}
+            let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0),"expires_in_ms":effective_deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64});
+            if s.outbound.as_ref().unwrap().try_send(BridgeOutbound {message:Message::Text(cmd.to_string().into()),deadline:Some(effective_deadline)}).is_err() {return (ActionStatus::Failed,"bridge_unavailable".into(),cv(value(&s)));}
             let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,tx};
             s.pending.insert(id.clone(),pending);(id,rx)
         };
-        let ack=match tokio::time::timeout(timeout,rx).await {Ok(Ok(a))=>a,_=>BridgeAck {status:ActionStatus::Unknown,reason:"ack_timeout".into(),observed:self.observation()}};
+        let ack=match tokio::time::timeout_at(effective_deadline,rx).await {Ok(Ok(a))=>a,_=>BridgeAck {status:ActionStatus::Unknown,reason:"ack_timeout".into(),observed:self.observation()}};
         let mut s=self.state.lock().unwrap();s.pending.remove(&id);
         (ack.status,ack.reason,cv(ack.observed))
     }
@@ -86,12 +92,13 @@ impl BridgeHandler for DirectorHtmlBridge {
 pub trait NativePresentationBackend:Send+Sync {
     fn observation(&self)->Value;
     fn refresh_observation(&self) {}
+    fn execute_until(&self,action:&str,desired:&ControlValue,_deadline:Instant)->(ActionStatus,String,ControlValue) {self.execute(action,desired)}
     fn execute(&self,action:&str,desired:&ControlValue)->(ActionStatus,String,ControlValue);
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum PresentationBackend {None,Html,Native}
 #[derive(Default)]
-struct RouterObsState { public_obs_seq:u64, public_connection_epoch:u64, last:Option<Value> }
+struct RouterObsState { public_obs_seq:u64, public_connection_epoch:u64, last:Option<Value>, epoch_map:HashMap<(u8,u64),(u64,u64)> }
 pub struct DirectorPresentationRouter {
     observation_state:Mutex<RouterObsState>,
     pub html:Arc<DirectorHtmlBridge>, native:Option<Arc<dyn NativePresentationBackend>>,
@@ -102,23 +109,29 @@ impl DirectorPresentationRouter {
     pub fn select_backend(&self,backend:PresentationBackend) {let mut b=self.backend.lock().unwrap();if *b!=backend {let mut s=self.html.state.lock().unwrap();wake(&mut s,"bridge_reconnected");s.obs_seq+=1;*b=backend;} drop(b); let _=self.observation();}
     pub fn bind_deck(&self,id:&str) {self.html.bind_deck(id);}
     fn normalize(&self,raw:Value)->Value {self.normalize_snapshot(raw,false)}
-    fn normalize_snapshot(&self,mut raw:Value,outcome:bool)->Value {
+    fn normalize_snapshot(&self,mut raw:Value,_outcome:bool)->Value {
         if !raw.is_object() {raw=json!({});}
         let tuple=json!([raw["backend"],raw["connection_epoch"],raw["obs_seq"],raw["deck_id"],raw["bound_deck_id"],raw["page"],raw["step"],raw["total_pages"],raw["connected"],raw["state_seq"]]);
+        let selected=self.backend.lock().unwrap();
+        let tag=match raw["backend"].as_str() {Some("html")=>1,Some("native")=>2,_=>0};
+        let selected_tag=match *selected {PresentationBackend::Html=>1,PresentationBackend::Native=>2,PresentationBackend::None=>0};
+        let key=(tag,tuple[1].as_u64().unwrap_or(0));
         let mut state=self.observation_state.lock().unwrap();
-        if outcome && state.last.as_ref().map_or(false,|old| {
-            old[0]!=tuple[0] || (old[1]==tuple[1] && (
-                tuple[9].as_u64().zip(old[9].as_u64()).map_or(false,|(a,b)|a<b)
-                || tuple[2].as_u64().zip(old[2].as_u64()).map_or(false,|(a,b)|a<b)))
-        }) {
-            // Historical receipt evidence never becomes a new observation head.
-            raw["obs_seq"]=json!(raw["obs_seq"].as_u64().unwrap_or(0).min(state.public_obs_seq));
-            return raw;
+        let stale=state.last.as_ref().map_or(false,|old|old[0]==tuple[0] && (
+            tuple[1].as_u64().unwrap_or(0)<old[1].as_u64().unwrap_or(0) ||
+            (tuple[1]==old[1] && (tuple[2].as_u64().unwrap_or(0)<old[2].as_u64().unwrap_or(0) ||
+                tuple[9].as_u64().zip(old[9].as_u64()).map_or(false,|(a,b)|a<b)))));
+        if stale || tag!=selected_tag {
+            let (epoch,seq)=state.epoch_map.get(&key).copied().unwrap_or((0,0));
+            raw["connection_epoch"]=json!(epoch);raw["obs_seq"]=json!(seq);return raw;
         }
         if state.last.as_ref()!=Some(&tuple) {
             if state.last.as_ref().map_or(true,|old|[0,1,3,4].iter().any(|i|old[*i]!=tuple[*i])) {state.public_connection_epoch+=1;}
             state.public_obs_seq+=1; state.last=Some(tuple);
         }
+        let mapped=(state.public_connection_epoch,state.public_obs_seq);
+        state.epoch_map.insert(key,mapped);
+        if state.epoch_map.len()>64 {if let Some(oldest)=state.epoch_map.iter().min_by_key(|(_,v)|v.1).map(|(k,_)|*k) {state.epoch_map.remove(&oldest);}}
         raw["obs_seq"]=json!(state.public_obs_seq);raw["connection_epoch"]=json!(state.public_connection_epoch);raw
     }
     fn normalize_outcome(&self,result:(ActionStatus,String,ControlValue))->(ActionStatus,String,ControlValue) {
@@ -128,16 +141,25 @@ impl DirectorPresentationRouter {
         (status,reason,cv(self.normalize_snapshot(raw,true)))
     }
     fn run(&self,action:&str,desired:&ControlValue)->(ActionStatus,String,ControlValue) {
+        self.run_until(action,desired,Instant::now()+self.ack_timeout)
+    }
+    fn run_until(&self,action:&str,desired:&ControlValue,deadline:Instant)->(ActionStatus,String,ControlValue) {
         let backend=*self.backend.lock().unwrap();
         let result=match backend {
-            PresentationBackend::Html=>{let v:Value=serde_json::from_str(&desired.to_canonical_json()).unwrap();tokio::runtime::Handle::current().block_on(self.html.execute(action,v["page"].as_u64(),v["click"].as_u64().or_else(||v["step"].as_u64()),self.ack_timeout))}
-            PresentationBackend::Native=>self.native.as_ref().map_or((ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null),|n|n.execute(action,desired)),
+            PresentationBackend::Html=>{let v:Value=serde_json::from_str(&desired.to_canonical_json()).unwrap();tokio::runtime::Handle::current().block_on(self.html.execute_until(action,v["page"].as_u64(),v["click"].as_u64().or_else(||v["step"].as_u64()),deadline.min(Instant::now()+self.ack_timeout).into()))}
+            PresentationBackend::Native=>self.native.as_ref().map_or((ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null),|n|n.execute_until(action,desired,deadline)),
             PresentationBackend::None=>(ActionStatus::Failed,"presentation_unselected".into(),ControlValue::Null),
         };
         self.normalize_outcome(result)
     }
 }
 impl PresentationHook for DirectorPresentationRouter {
+    fn execute_auto_until(&self,a:&str,d:&ControlValue,deadline:Instant)->(ActionStatus,String,ControlValue) {
+        if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),ControlValue::Null);} self.run_until(a,d,deadline)
+    }
+    fn execute_manual_until(&self,a:&str,d:&ControlValue,deadline:Instant)->(ActionStatus,String,ControlValue) {
+        if a=="select_backend" || (a=="bind_deck" && *self.backend.lock().unwrap()!=PresentationBackend::Native) {self.execute_manual(a,d)} else {self.run_until(a,d,deadline)}
+    }
     fn observation(&self)->Value {let backend=*self.backend.lock().unwrap(); let raw=match backend {PresentationBackend::Html=>self.html.observation(),PresentationBackend::Native=>self.native.as_ref().map_or(json!({"backend":"native","deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false}),|n|{n.refresh_observation();n.observation()}),PresentationBackend::None=>json!({"backend":null,"deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false})};self.normalize(raw)}
     fn execute_auto(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),cv(self.observation()));} self.run(a,d)}
     fn execute_manual(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {
@@ -162,6 +184,33 @@ mod tests {
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, time::timeout};
     use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest, WebSocketStream};
 
+    #[tokio::test]
+    async fn html_deadline_is_attached_and_expired_calls_never_enqueue() {
+        let bridge=DirectorHtmlBridge::default();let (tx,mut rx)=mpsc::channel(2);
+        {let mut s=bridge.state.lock().unwrap();s.outbound=Some(tx);s.deck_id=Some("demo".into());s.bound_deck_id=Some("demo".into());}
+        let expired=bridge.execute_until("goto",Some(9),None,tokio::time::Instant::now()-Duration::from_millis(1)).await;
+        assert_eq!(expired.1,"ack_timeout");assert!(rx.try_recv().is_err());
+        let deadline=tokio::time::Instant::now()+Duration::from_millis(30);
+        let (result,out)=tokio::join!(bridge.execute_until("next",None,None,deadline),rx.recv());
+        assert_eq!(result.1,"ack_timeout");let out=out.unwrap();assert_eq!(out.deadline,Some(deadline));
+        let command:Value=serde_json::from_str(&out.message.into_text().unwrap()).unwrap();assert!(command["expires_in_ms"].as_u64().unwrap()<=30);
+        assert!(bridge.state.lock().unwrap().pending.is_empty());
+    }
+    #[test]
+    fn reconnect_ack_and_out_of_order_queries_preserve_live_head() {
+        let router=DirectorPresentationRouter::new(Arc::new(DirectorHtmlBridge::default()),None);
+        router.select_backend(PresentationBackend::Html);
+        let snapshot=|epoch,page,seq|json!({"backend":"html","connection_epoch":epoch,"page":page,"obs_seq":seq,"state_seq":seq});
+        let old=snapshot(1,2,3);let mapped=router.normalize(old.clone());
+        let live=router.normalize(snapshot(2,9,5));
+        let receipt=router.normalize_outcome((ActionStatus::Completed,String::new(),cv(old.clone())));
+        let receipt:Value=serde_json::from_str(&receipt.2.to_canonical_json()).unwrap();
+        assert_eq!(receipt["page"],2);assert_eq!(receipt["connection_epoch"],mapped["connection_epoch"]);assert_eq!(receipt["obs_seq"],mapped["obs_seq"]);
+        for older in [old,snapshot(2,2,3)] {router.normalize(older);assert_eq!(router.normalize(snapshot(2,9,5)),live);}
+        let state=router.observation_state.lock().unwrap();
+        assert_eq!(state.public_obs_seq,live["obs_seq"].as_u64().unwrap());assert_eq!(state.public_connection_epoch,live["connection_epoch"].as_u64().unwrap());
+        assert_eq!(state.last.as_ref().unwrap()[5],9);
+    }
     #[test]
     fn historical_ack_does_not_replace_live_page_nine() {
         let html=Arc::new(DirectorHtmlBridge::default());
@@ -194,14 +243,14 @@ mod tests {
             (json!({"page":2,"state_seq":6}),"deck_mismatch"),
         ] {
             let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
-            let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+            let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().message.into_text().unwrap()).unwrap();
             let mut ack=evidence;ack["type"]=json!("ack");ack["action_id"]=cmd["action_id"].clone();ack["ok"]=json!(true);
             input.send(Message::text(ack.to_string())).await.unwrap();
             let result=action.await.unwrap();assert_eq!(result.0,ActionStatus::Failed);assert_eq!(result.1,reason);
             assert_eq!(bridge.observation()["page"],1);
         }
         let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
-        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().message.into_text().unwrap()).unwrap();
         // Both messages are queued without yielding; ACK delivery must retain page 2.
         input.try_send(Message::text(json!({"type":"ack","action_id":cmd["action_id"],"ok":true,"deck_id":"demo","page":2,"state_seq":5}).to_string())).unwrap();
         input.try_send(Message::text(json!({"type":"status","deck_id":"demo","page":9,"state_seq":7}).to_string())).unwrap();
@@ -210,13 +259,13 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&result.2.to_canonical_json()).unwrap()["page"],2);
         // A newer status while an action is pending also raises the ACK floor.
         let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
-        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().message.into_text().unwrap()).unwrap();
         input.send(Message::text(json!({"type":"status","deck_id":"demo","page":10,"state_seq":9}).to_string())).await.unwrap();
         input.send(Message::text(json!({"type":"ack","action_id":cmd["action_id"],"ok":true,"deck_id":"demo","page":8,"state_seq":8}).to_string())).await.unwrap();
         let result=action.await.unwrap();assert_eq!(result.0,ActionStatus::Failed);assert_eq!(result.1,"invalid_ack_evidence");
         assert_eq!(bridge.observation()["page"],10);
         let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
-        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().message.into_text().unwrap()).unwrap();
         input.send(Message::text(json!({"type":"ack","action_id":cmd["action_id"],"ok":false,"reason":"","deck_id":"demo","page":11,"state_seq":10}).to_string())).await.unwrap();
         assert_eq!(action.await.unwrap().0,ActionStatus::Failed);
         drop(input);task.await.unwrap();

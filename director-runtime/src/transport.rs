@@ -100,8 +100,19 @@ pub trait RequestHandler: Send + Sync + 'static {
     fn handle(&self, request: HttpRequest) -> HandlerFuture<'_, HttpResponse>;
 }
 /// Independent bounded directions. Sending never requires polling `inbound`.
+async fn write_bridge<S>(writer:&mut S,outgoing:&mut mpsc::Receiver<BridgeOutbound>,config:&TransportConfig)
+where S:futures_util::Sink<Message>+Unpin {
+    while let Some(out)=outgoing.recv().await {
+        if out.message.len()>config.max_ws_message_bytes {break;}
+        if out.deadline.map_or(false,|d|tokio::time::Instant::now()>=d) {continue;}
+        let deadline=out.deadline.unwrap_or(tokio::time::Instant::now()+config.body_timeout).min(tokio::time::Instant::now()+config.body_timeout);
+        if !matches!(tokio::time::timeout_at(deadline,writer.send(out.message)).await,Ok(Ok(()))) {break;}
+    }
+}
+pub struct BridgeOutbound { pub message:Message, pub deadline:Option<tokio::time::Instant> }
+impl From<Message> for BridgeOutbound { fn from(message:Message)->Self {Self {message,deadline:None}} }
 pub struct BridgeConnection {
-    pub outbound: mpsc::Sender<Message>,
+    pub outbound: mpsc::Sender<BridgeOutbound>,
     pub inbound: mpsc::Receiver<Message>,
 }
 pub trait BridgeHandler: Send + Sync + 'static {
@@ -605,21 +616,9 @@ async fn bridge(
     ) {
         return;
     }
-    let (outbound, mut outgoing) = mpsc::channel::<Message>(32);
+    let (outbound, mut outgoing) = mpsc::channel::<BridgeOutbound>(32);
     let (incoming, inbound) = mpsc::channel::<Message>(32);
-    let write = async {
-        while let Some(message) = outgoing.recv().await {
-            if message.len() > config.max_ws_message_bytes {
-                break;
-            }
-            if !matches!(
-                timeout(config.body_timeout, writer.send(message)).await,
-                Ok(Ok(()))
-            ) {
-                break;
-            }
-        }
-    };
+    let write = write_bridge(&mut writer,&mut outgoing,&config);
     let read = async {
         while let Some(Ok(message)) = reader.next().await {
             match message {
@@ -627,7 +626,7 @@ async fn bridge(
                 // Tungstenite queues pong responses internally. Wake the independent
                 // writer to flush them, without waiting for the application handler.
                 Message::Ping(payload) => {
-                    if outbound.send(Message::Pong(payload)).await.is_err() {
+                    if outbound.send(Message::Pong(payload).into()).await.is_err() {
                         break;
                     }
                 }
@@ -649,6 +648,19 @@ async fn bridge(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn writer_drops_expired_commands_before_socket_write() {
+        let (server,client)=tokio::io::duplex(4096);
+        let mut writer=tokio_tungstenite::WebSocketStream::from_raw_socket(server,tokio_tungstenite::tungstenite::protocol::Role::Server,None).await;
+        let mut reader=tokio_tungstenite::WebSocketStream::from_raw_socket(client,tokio_tungstenite::tungstenite::protocol::Role::Client,None).await;
+        let (tx,mut rx)=mpsc::channel(2);
+        tx.send(BridgeOutbound {message:Message::text("expired goto"),deadline:Some(tokio::time::Instant::now()-Duration::from_millis(1))}).await.unwrap();
+        tx.send(Message::text("live marker").into()).await.unwrap();drop(tx);
+        write_bridge(&mut writer,&mut rx,&TransportConfig::default()).await;
+        assert_eq!(reader.next().await.unwrap().unwrap().into_text().unwrap(),"live marker");
+        assert!(timeout(Duration::from_millis(20),reader.next()).await.is_err());
+    }
+
     use super::*;
     use crate::auth::test_config;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -691,14 +703,14 @@ mod tests {
                 } = connection;
                 // A server-initiated message must reach the client while this
                 // handler waits for an ACK from the independently polled reader.
-                if outbound.send(Message::text("server_push")).await.is_err() {
+                if outbound.send(Message::text("server_push").into()).await.is_err() {
                     return;
                 }
                 while let Some(message) = inbound.recv().await {
                     self.messages.fetch_add(1, Ordering::SeqCst);
                     if let Message::Text(text) = message {
                         if outbound
-                            .send(Message::text(format!("echo:{text}")))
+                            .send(Message::text(format!("echo:{text}")).into())
                             .await
                             .is_err()
                         {

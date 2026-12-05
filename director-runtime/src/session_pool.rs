@@ -76,15 +76,13 @@ impl SessionPool {
         if self.inner.registry.snapshot(source_id,Instant::now()).map_or(false,|s|s.status==SourceStatus::Connecting) {let _=self.inner.registry.mark_connected(source_id);}
         Ok((id,epoch))
     }
-    pub fn remove_source<F,E>(&self,source_id:&str,_reason:&str,persist:F)->Result<(),SessionPoolError>
+    // The callback owns config locking, unregister, durable persistence and
+    // rollback. The source lifecycle lock spans teardown and that transaction.
+    pub fn remove_source<F,E>(&self,source_id:&str,_reason:&str,on_removed_under_config_lock:F)->Result<(),SessionPoolError>
     where F:FnOnce()->Result<(),E> {
         let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
         self.disconnect_locked(source_id)?;
-        let config=self.inner.registry.unregister(source_id).map_err(|_|"source_not_found".to_owned())?;
-        if persist().is_err() {
-            self.inner.registry.register(config).map_err(|_|"source_restore_failed".to_owned())?;
-            return Err("source_persist_failed".into());
-        }
+        if on_removed_under_config_lock().is_err() { return Err("source_persist_failed".into()); }
         self.inner.frames.remove_source(source_id);Ok(())
     }
     pub fn disconnect(&self,source_id:&str,_reason:&str)->Result<(),String> {
@@ -139,7 +137,7 @@ mod tests {
         assert!(registry.snapshot("s",Instant::now()).is_some());assert!(!old.push_frame(input(),Instant::now()));
         pool.connect("s").unwrap();
         let (entered_tx,entered_rx)=std::sync::mpsc::channel();let (release_tx,release_rx)=std::sync::mpsc::channel();
-        let removal={let pool=pool.clone();std::thread::spawn(move||pool.remove_source("s","test",|| {entered_tx.send(()).unwrap();release_rx.recv().unwrap();Ok::<_,()>(())}))};
+        let removal={let pool=pool.clone();std::thread::spawn(move||pool.remove_source("s","test",|| {entered_tx.send(()).unwrap();release_rx.recv().unwrap();pool.inner.registry.unregister("s").unwrap();Ok::<_,()>(())}))};
         entered_rx.recv().unwrap();
         let reconnect={let pool=pool.clone();std::thread::spawn(move||pool.connect("s"))};
         assert!(!reconnect.is_finished());release_tx.send(()).unwrap();removal.join().unwrap().unwrap();

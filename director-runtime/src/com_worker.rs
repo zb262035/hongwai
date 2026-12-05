@@ -46,12 +46,12 @@ impl ComWorkerClient {
             "deck_id":null,"bound_deck_id":null,"page":null,"step":null,"total_pages":null,"running":false
         })) }
     }
-    fn spawn(&self) -> Result<Worker, ()> {
-        if !matches!(self.config.mode.as_str(), "live" | "mock") || self.config.max_line_bytes == 0 || self.config.max_line_bytes > 65536 { return Err(()); }
-        let mut child = Command::new(&self.config.python_exe).arg(&self.config.script_path)
-            .args(["--mode", &self.config.mode]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| ())?;
+    fn spawn(config: ComWorkerConfig) -> Result<Worker, ()> {
+        if !matches!(config.mode.as_str(), "live" | "mock") || config.max_line_bytes == 0 || config.max_line_bytes > 65536 { return Err(()); }
+        let mut child = Command::new(&config.python_exe).arg(&config.script_path)
+            .args(["--mode", &config.mode]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| ())?;
         let stdout = child.stdout.take().expect("piped stdout");
-        let limit = self.config.max_line_bytes;
+        let limit = config.max_line_bytes;
         let (tx, rx) = mpsc::sync_channel(1);
         let reader = std::thread::spawn(move || {
             let mut input = BufReader::new(stdout);
@@ -64,8 +64,6 @@ impl ComWorkerClient {
                 if tx.try_send(Ok(line)).is_err() { break; }
             }
         });
-        let mut cache = self.cached.lock().unwrap();
-        cache["connection_epoch"] = json!(cache["connection_epoch"].as_u64().unwrap_or(0) + 1);
         Ok(Worker { child, responses: rx, reader: Some(reader) })
     }
     fn disconnected(&self) {
@@ -90,10 +88,12 @@ impl ComWorkerClient {
     pub async fn start(&self) -> Outcome { self.request("ping", json!({})).await }
     pub async fn shutdown(&self) -> Outcome { self.request("shutdown", json!({})).await }
     pub async fn request(&self, op: &str, params: Value) -> Outcome {
-        self.request_with_timeout(op,params,self.config.request_timeout).await
+        self.request_until(op,params,tokio::time::Instant::now()+self.config.request_timeout).await
     }
     pub async fn request_with_timeout(&self,op:&str,params:Value,timeout:Duration)->Outcome {
-        let deadline=tokio::time::Instant::now()+timeout;
+        self.request_until(op,params,tokio::time::Instant::now()+timeout).await
+    }
+    pub async fn request_until(&self,op:&str,params:Value,deadline:tokio::time::Instant)->Outcome {
         let mut state=match tokio::time::timeout_at(deadline,self.state.lock()).await {
             Ok(state)=>state,Err(_)=>return (ActionStatus::Failed,"com_worker_queue_timeout".into(),ControlValue::Null),
         };
@@ -102,17 +102,23 @@ impl ComWorkerClient {
     async fn request_locked(&self,state:&mut State,op:&str,params:Value,deadline:tokio::time::Instant)->Outcome {
         if tokio::time::Instant::now()>=deadline {return (ActionStatus::Failed,"com_worker_queue_timeout".into(),ControlValue::Null);}
         if state.worker.is_none() {
-            match self.spawn() { Ok(w) => state.worker = Some(w), Err(()) => return (ActionStatus::Failed,"com_worker_spawn_failed".into(),ControlValue::Null) }
+            let config=self.config.clone();
+            match tokio::time::timeout_at(deadline,tokio::task::spawn_blocking(move || Self::spawn(config))).await {
+                Ok(Ok(Ok(w)))=>{state.worker=Some(w);let mut cache=self.cached.lock().unwrap();cache["connection_epoch"]=json!(cache["connection_epoch"].as_u64().unwrap_or(0)+1);}
+                Err(_)=>return (ActionStatus::Failed,"com_worker_spawn_timeout".into(),ControlValue::Null),
+                _=>return (ActionStatus::Failed,"com_worker_spawn_failed".into(),ControlValue::Null),
+            }
         }
         state.next_id += 1;
         let id = format!("com-{}", state.next_id);
         let mut frame = json!({"id":id,"op":op,"params":params}).to_string().into_bytes();
         frame.push(b'\n');
         if frame.len() > self.config.max_line_bytes { return (ActionStatus::Failed,"com_worker_request_too_large".into(),ControlValue::Null); }
+        if tokio::time::Instant::now()>=deadline {return (ActionStatus::Failed,"com_worker_deadline_exceeded".into(),ControlValue::Null);}
         let worker = state.worker.as_mut().unwrap();
         // Frames are bounded; writing is offloaded so the deadline includes a blocked pipe.
         let mut stdin = worker.child.stdin.take().expect("serialized stdin");
-        let write = tokio::task::spawn_blocking(move || { let result = stdin.write_all(&frame).and_then(|_| stdin.flush()); (stdin, result) });
+        let write = tokio::task::spawn_blocking(move || { let result = if tokio::time::Instant::now()>=deadline {Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"expired"))} else {stdin.write_all(&frame).and_then(|_| stdin.flush())}; (stdin, result) });
         let exchange = async {
             let (stdin, result) = write.await.map_err(|_| "com_worker_exited")?;
             worker.child.stdin = Some(stdin);
@@ -160,12 +166,14 @@ impl ComWorkerClient {
 impl NativePresentationBackend for ComWorkerClient {
     fn refresh_observation(&self) {self.refresh_status_if_stale(Duration::from_millis(300));}
     fn observation(&self) -> Value { self.cached.lock().unwrap().clone() }
-    fn execute(&self, action: &str, desired: &ControlValue) -> Outcome {
+    fn execute(&self, action: &str, desired: &ControlValue) -> Outcome { self.execute_until(action,desired,Instant::now()+self.config.request_timeout) }
+    fn execute_until(&self, action: &str, desired: &ControlValue, deadline:Instant) -> Outcome {
+        let deadline=deadline.min(Instant::now()+self.config.request_timeout);
         // The existing hook is synchronous and may run on a Tokio blocking pool.
         // A scoped thread also supports callers already inside any runtime flavor.
         std::thread::scope(|scope| scope.spawn(|| {
             tokio::runtime::Builder::new_current_thread().enable_all().build().expect("RPC runtime")
-                .block_on(self.request(action,serde_json::from_str(&desired.to_canonical_json()).unwrap_or(json!({}))))
+                .block_on(self.request_until(action,serde_json::from_str(&desired.to_canonical_json()).unwrap_or(json!({})),deadline.into()))
         }).join().expect("RPC thread"))
     }
 }
@@ -182,6 +190,21 @@ mod tests {
         let result=client.request_with_timeout("goto",json!({"page":3}),Duration::from_millis(15)).await;
         assert_eq!(result.0,ActionStatus::Failed);assert_eq!(result.1,"com_worker_queue_timeout");
         assert_eq!(guard.next_id,0);assert!(guard.worker.is_none());
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn authority_deadline_beats_long_worker_timeout_and_status_queue() {
+        let client=Arc::new(ComWorkerClient::new(ComWorkerConfig {mode:"mock".into(),request_timeout:Duration::from_secs(10),..Default::default()}));
+        assert_eq!(client.start().await.0,ActionStatus::Completed);
+        let status={let client=client.clone();tokio::task::spawn_blocking(move || client.execute("status",&control(json!({"delay_ms":150}))))};
+        while client.state.try_lock().is_ok() {tokio::task::yield_now().await;}
+        let started=Instant::now();
+        let result=client.request_until("goto",json!({"page":9}),tokio::time::Instant::now()+Duration::from_millis(50)).await;
+        assert_eq!(result.1,"com_worker_queue_timeout");assert!(started.elapsed()<Duration::from_millis(140));
+        let result=client.execute_until("next",&control(json!({})),Instant::now()+Duration::from_millis(20));
+        assert_eq!(result.1,"com_worker_queue_timeout");
+        assert_eq!(status.await.unwrap().0,ActionStatus::Completed);
+        assert_eq!(client.state.lock().await.next_id,2,"only ping and status reached stdin");
+        assert_eq!(client.shutdown().await.0,ActionStatus::Completed);
     }
     fn setup() -> (Arc<ComWorkerClient>, DirectorPresentationRouter) {
         let client = Arc::new(ComWorkerClient::new(ComWorkerConfig { mode:"mock".into(), request_timeout:Duration::from_millis(400), ..Default::default() }));

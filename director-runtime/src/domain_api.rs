@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 pub trait PresentationHook: Send + Sync {
+    fn execute_auto_until(&self, action: &str, desired: &ControlValue, _deadline: Instant) -> (ActionStatus,String,ControlValue) { self.execute_auto(action,desired) }
+    fn execute_manual_until(&self, action: &str, desired: &ControlValue, _deadline: Instant) -> (ActionStatus,String,ControlValue) { self.execute_manual(action,desired) }
     fn observation(&self) -> Value {
         json!({"backend":null,"deck_id":null,"obs_seq":0,"connection_epoch":0,
             "page":null,"step":null,"connected":false})
@@ -241,6 +243,18 @@ impl DirectorApp {
         let r=self.authority.mark_executing_now(&r.action_id).map_err(|e|bad(&e.0))?;
         if r.status!=ActionStatus::Executing {return Ok(receipt(&r));}
         if p.target==ControlTarget::Ir {return Ok(receipt(&r));}
+        let remaining_ms=r.exec_deadline_ms.unwrap_or(r.updated_at_ms+2000).saturating_sub(self.authority.now_ms());
+        if remaining_ms<=0 {
+            self.authority.expire_inflight_now();
+            let mut expired=self.authority.get_receipt(&r.action_id).unwrap_or(r);
+            // Authority expiry uses a strict greater-than comparison; equality
+            // still has zero dispatch budget and must produce a terminal receipt.
+            if expired.status==ActionStatus::Executing {
+                expired=self.authority.finish_internal(&expired.action_id,"unknown","execution_timeout",ControlValue::Null,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
+            }
+            return Ok(receipt(&expired));
+        }
+        let deadline=Instant::now()+Duration::from_millis(remaining_ms as u64);
         if matches!(_presentation,Some(Err(_))) {
             let r=self.authority.finish_internal(&r.action_id,"failed","presentation_queue_busy",ControlValue::Null,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
             return Ok(receipt(&r));
@@ -249,7 +263,7 @@ impl DirectorApp {
             self.output_manager.select_tv2_source(Some(id.clone()));
             {self.wake_outputs();let status=self.output_status();let tv2=&status["roles"]["tv2_program"];
             (ActionStatus::Completed,"completed".into(),cv(&json!({"source_id":id,"tv2_window_open":tv2["window_open"].as_bool().unwrap_or(false),"tv2_binding_state":tv2["binding_state"].as_str().unwrap_or("unbound")}))?)}
-        } else if p.source==ActionSource::Manual {self.presentation_hook.execute_manual(&p.action_kind,&p.desired_state)} else {self.presentation_hook.execute_auto(&p.action_kind,&p.desired_state)};
+        } else if p.source==ActionSource::Manual {self.presentation_hook.execute_manual_until(&p.action_kind,&p.desired_state,deadline)} else {self.presentation_hook.execute_auto_until(&p.action_kind,&p.desired_state,deadline)};
         let outcome=match status {ActionStatus::Completed=>"completed",ActionStatus::Failed=>"failed",_=>"unknown"};
         let r=self.authority.finish_internal(&r.action_id,outcome,&reason,observed,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
         Ok(receipt(&r))
@@ -394,7 +408,12 @@ impl DirectorApp {
             if req.method=="DELETE" && !rest.contains('/') {
                 self.pool.remove_source(rest,"removed",|| {
                     let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());
-                    atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources()))
+                    let saved=self.pool.inner.registry.unregister(rest).map_err(|_|io::Error::new(io::ErrorKind::NotFound,"source_not_found"))?;
+                    if let Err(error)=atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources())) {
+                        self.pool.inner.registry.register(saved).expect("config lock protects rollback");
+                        return Err(error);
+                    }
+                    Ok(())
                 }).map_err(|_|bad("remove_source_failed"))?;
                 return Ok(json!({"removed":true}));
             }
@@ -534,6 +553,24 @@ mod tests {
             assert_eq!(f.app.dispatch(direct_request(Role::Operator,"/api/presentation/goto",payload,None)).status,400);
         }
         f.server.shutdown().await.unwrap();
+    }
+    #[test]
+    fn failed_delete_rollback_is_atomic_with_concurrent_post() {
+        let dir=StateDir::new();
+        let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),Arc::new(MockReceiverBackend::default()),None));
+        let app=Arc::new(DirectorApp::open(&dir.0,pool,Arc::new(||Ok(vec![])),Arc::new(HookSpy::default()),Arc::new(AuthPolicy::new(test_config()).unwrap())).unwrap());
+        let source=json!({"source_id":"s","alias":"saved","endpoint":{"host":"sender"}});
+        assert_eq!(app.dispatch(direct_request(Role::Operator,"/api/sources",source.clone(),None)).status,200);
+        std::fs::remove_file(dir.0.join("sources.json")).unwrap();std::fs::create_dir(dir.0.join("sources.json")).unwrap();
+        let guard=app.config_lock.lock().unwrap();
+        let deletion={let app=app.clone();std::thread::spawn(move|| {let mut req=direct_request(Role::Operator,"/api/sources/s",json!({}),None);req.method="DELETE".into();app.dispatch(req)})};
+        let creation={let app=app.clone();std::thread::spawn(move||app.dispatch(direct_request(Role::Operator,"/api/sources",source,None)))};
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(app.pool.inner.registry.snapshot("s",Instant::now()).is_some());
+        assert!(!deletion.is_finished());assert!(!creation.is_finished());drop(guard);
+        assert_eq!(deletion.join().unwrap().status,400);assert_eq!(creation.join().unwrap().status,400);
+        let saved=app.pool.inner.registry.snapshot("s",Instant::now()).unwrap();assert_eq!(saved.alias,"saved");
+        assert_eq!(app.sources().len(),1);
     }
     #[test]
     fn occupied_presentation_lane_never_dispatches_or_replays() {

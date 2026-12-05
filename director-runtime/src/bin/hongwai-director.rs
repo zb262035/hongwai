@@ -1,12 +1,13 @@
 ﻿//! Standalone loopback Director supervisor entry point. Errors never echo input.
 #[cfg(windows)]
 mod entry {
+    use hongwai_director_runtime::{credential_vault::CredentialVault, output_controller::{OutputController, OutputControllerConfig, OutputWindowMode}};
     use hongwai_director::{FrameDistributor, SourceRegistry};
     use hongwai_director_runtime::{auth::{AuthConfig, AuthPolicy}, com_worker::{ComWorkerClient, ComWorkerConfig}, deck_server::DeckServer, domain_api::DirectorApp, presentation::{DirectorHtmlBridge, DirectorPresentationRouter, NativePresentationBackend}, rustdesk_backend::RustDeskDllBackend, session_pool::{MockReceiverBackend, ReceiverBackend, SessionPool}, transport::{TransportConfig, TransportServer}};
     use std::{collections::HashMap, io::{Read, Write}, net::SocketAddr, sync::Arc, time::Duration};
 
     pub async fn run() -> Result<(), ()> {
-        let specs = [("bind","HONGWAI_DIRECTOR_BIND","127.0.0.1:35890"), ("deck-bind","HONGWAI_DECK_BIND","127.0.0.1:35891"), ("state-dir","HONGWAI_DIRECTOR_STATE_DIR","data/director"), ("deck-root","HONGWAI_DECK_ROOT","data/decks"), ("receiver-backend","HONGWAI_RECEIVER_BACKEND","mock"), ("com-mode","HONGWAI_COM_MODE","live"), ("python-exe","HONGWAI_PYTHON_EXE","C:/hongwai-next-tools/python-env/python.exe"), ("ack-timeout-ms","HONGWAI_ACK_TIMEOUT_MS","2000"), ("com-timeout-ms","HONGWAI_COM_TIMEOUT_MS","2000")];
+        let specs = [("output-windows","HONGWAI_OUTPUT_WINDOWS","visible"),("bind","HONGWAI_DIRECTOR_BIND","127.0.0.1:35890"), ("deck-bind","HONGWAI_DECK_BIND","127.0.0.1:35891"), ("state-dir","HONGWAI_DIRECTOR_STATE_DIR","data/director"), ("deck-root","HONGWAI_DECK_ROOT","data/decks"), ("receiver-backend","HONGWAI_RECEIVER_BACKEND","mock"), ("com-mode","HONGWAI_COM_MODE","live"), ("python-exe","HONGWAI_PYTHON_EXE","C:/hongwai-next-tools/python-env/python.exe"), ("ack-timeout-ms","HONGWAI_ACK_TIMEOUT_MS","2000"), ("com-timeout-ms","HONGWAI_COM_TIMEOUT_MS","2000")];
         let mut config:HashMap<String,String> = specs.iter().map(|(key,env,default)| (key.to_string(),std::env::var(env).unwrap_or_else(|_|default.to_string()))).collect();
         let mut args=std::env::args().skip(1);
         let mut eof=false;
@@ -39,12 +40,18 @@ mod entry {
             "rustdesk"=>Arc::new(RustDeskDllBackend::load_live(std::env::var("HONGWAI_RUSTDESK_DLL").map_err(|_|())?,std::env::var("HONGWAI_RUSTDESK_PROFILE_DIR").map_err(|_|())?).map_err(|_|())?),
             _=>return Err(())
         };
-        let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),backend,None));
+        std::fs::create_dir_all(&config["state-dir"]).map_err(|_|())?;
+        let vault=Arc::new(CredentialVault::open_or_create(std::path::Path::new(&config["state-dir"]).join("credentials.dpapi.json")).map_err(|_|())?);
+        let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),backend,Some(vault.clone())));
         let html=Arc::new(DirectorHtmlBridge::default());
         let com=if config["com-mode"]=="disabled" {None} else {Some(Arc::new(ComWorkerClient::new(ComWorkerConfig {python_exe:config["python-exe"].clone().into(),mode:config["com-mode"].clone(),request_timeout:com_timeout,..Default::default()})))};
         let native=com.as_ref().map(|c|c.clone() as Arc<dyn NativePresentationBackend>);
         let mut router=DirectorPresentationRouter::new(html.clone(),native);router.ack_timeout=ack_timeout;
-        let app=Arc::new(DirectorApp::open(&config["state-dir"],pool,Arc::new(||Ok(hongwai_director::enumerate_windows_outputs().unwrap_or_default())),Arc::new(router),policy.clone()).map_err(|_|())?);
+        let enumerate:hongwai_director_runtime::domain_api::OutputEnumerator=Arc::new(hongwai_director::enumerate_windows_outputs);
+        let app=DirectorApp::open(&config["state-dir"],pool,enumerate.clone(),Arc::new(router),policy.clone()).map_err(|_|())?.with_vault(vault);
+        let mode=match config["output-windows"].as_str() {"visible"=>OutputWindowMode::Visible,"hidden"=>OutputWindowMode::Hidden,"off"=>OutputWindowMode::Off,_=>return Err(())};
+        let output_controller=Arc::new(OutputController::start(app.layout_manager.clone(),app.output_manager.clone(),app.pool.inner.frames.clone(),enumerate,OutputControllerConfig {mode,..Default::default()}).map_err(|_|())?);
+        let app=Arc::new(app.with_output_controller(output_controller.clone()));
         std::fs::create_dir_all(&config["deck-root"]).map_err(|_|())?;
         let mut decks=DeckServer::start_with_control_port(&config["deck-root"],deck,bind.port()).await.map_err(|_|())?;
         let (expiry_tx,expiry_rx)=tokio::sync::oneshot::channel();
@@ -59,6 +66,7 @@ mod entry {
         let _=expiry.await;
         let transport_result=server.shutdown().await;
         let deck_result=decks.shutdown().await;
+        output_controller.shutdown();
         if let Some(com)=com {let _=com.shutdown().await;}
         transport_result.map_err(|_|())?;deck_result.map_err(|_|())?;
         Ok(())

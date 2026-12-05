@@ -12,6 +12,7 @@
     bind: ['POST', '/api/outputs/bind'], unbind: ['DELETE', '/api/outputs/bind/{id}'],
     presentation: ['GET', '/api/observations/presentation'], backend: ['POST', '/api/presentation/target'],
     deck: ['POST', '/api/presentation/bind_deck'], prev: ['POST', '/api/presentation/prev'], next: ['POST', '/api/presentation/next'], goto: ['POST', '/api/presentation/goto'],
+    outputStatus: ['GET', '/api/outputs/status'], credentials: ['GET', '/api/credentials'], storeCredential: ['POST', '/api/credentials'], deleteCredential: ['DELETE', '/api/credentials/{id}'], place: ['POST', '/api/presentation/place'],
     tv1: ['GET', '/api/preview/tv1.bmp'], tv2: ['GET', '/api/preview/tv2.bmp']
   };
   let authenticated = false, refreshing = false, sources = [], draft = null;
@@ -94,9 +95,9 @@
     $('physical').replaceChildren(el('pre', pretty(physical))); $('bindings').replaceChildren();
     const bindings = data.bindings || [];
     $('pending').hidden = !(data.pending_rebind || bindings.some(b => b.pending_rebind || physical.filter(p => p.device_path === b.device_path).length !== 1));
-    for (const role of ['tv1','tv2','tv3','operator']) {
+    for (const [role, label] of [['tv1_layout', 'TV1 ????'], ['tv2_program', 'TV2 ????'], ['tv3_presentation', 'TV3 ????'], ['operator_console', '???']]) {
       const bound = bindings.find(b => b.role === role); const box = el('div', undefined, 'target');
-      box.append(el('h3', role), el('pre', bound ? pretty(bound) : '未绑定'));
+      box.append(el('h3', label), el('pre', bound ? pretty(bound) : '未绑定'));
       const output = el('select'); output.setAttribute('aria-label', `${role} physical output`);
       for (const p of physical) { const o = el('option', `${p.friendly_name} · ${p.gdi_name} · ${p.device_path}`); o.value = p.device_path; output.append(o); }
       if (bound) output.value = bound.device_path;
@@ -118,7 +119,7 @@
         for (const key of ['lock','resume','override']) box.append(button(key, () => mutate(key, {target}))); $('targets').append(box);
       }
       $('program').textContent = `活动 TV2: ${pretty(status.targets.program.observed_state)}`;
-      const [ss, layout, physical, bindings, observation] = await Promise.all(['sources','layout','physical','bindings','presentation'].map(k => api(k)));
+      const [ss, layout, physical, bindings, observation, outputStatus, credentials] = await Promise.all(['sources','layout','physical','bindings','presentation','outputStatus','credentials'].map(k => api(k)));
       const changed = pretty(ss.map(s => [s.source_id,s.alias])) !== pretty(sources.map(s => [s.source_id,s.alias]));
       sources = ss; renderSources();
       $('revision').textContent = `Active revision: ${layout.revision}`;
@@ -126,6 +127,9 @@
       const signature = pretty([physical, bindings]);
       if (signature !== outputSignature) {renderOutputs(physical, bindings); outputSignature = signature;}
       $('presentation').textContent = pretty(observation);
+      $('output-status').textContent = pretty(outputStatus);
+      $('credential-refs').replaceChildren(el('p', credentials.available ? 'DPAPI Vault ??' : 'Vault ???'));
+      for (const ref of credentials.refs) { const row = el('div', undefined, 'row'); row.append(el('span', ref), button('Delete', () => mutate('deleteCredential', undefined, ref))); $('credential-refs').append(row); }
     } finally { refreshing = false; }
   }
   $('login').addEventListener('submit', e => {
@@ -138,7 +142,13 @@
     });
   });
   function form(id, work) { $(id).addEventListener('submit', e => {e.preventDefault(); const values = Object.fromEntries(new FormData(e.currentTarget)); run(() => work(values), e.submitter);}); }
-  form('add-source', v => mutate('addSource', {source_id:v.source_id, alias:v.alias, endpoint:{host:v.host, port:Number(v.port), remote_display:Number(v.remote_display)}}));
+  form('add-source', v => mutate('addSource', {source_id:v.source_id, alias:v.alias, endpoint:{host:v.host, port:Number(v.port), remote_display:Number(v.remote_display), credential_ref:v.credential_ref || null}}));
+  $('credential-form').addEventListener('submit', e => {
+    e.preventDefault(); const input = $('credential-secret');
+    const body = {credential_ref:$('credential-ref').value, secret:input.value}; input.value = '';
+    run(async () => {try {return await mutate('storeCredential', body);} finally {body.secret = ''; }}, e.submitter);
+  });
+  action('place', () => mutate('place', {}));
   form('backend-form', v => mutate('backend', {backend:v.backend, request_id:requestId()}));
   form('deck-form', v => mutate('deck', {deck_id:v.deck_id, request_id:requestId()}));
   form('goto-form', v => mutate('goto', {page:Number(v.page), click:Number(v.click), request_id:requestId()}));

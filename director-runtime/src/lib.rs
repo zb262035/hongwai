@@ -6,6 +6,8 @@ pub mod credential_vault;
 pub mod d3d11_presenter;
 #[cfg(windows)]
 pub mod output_window;
+#[cfg(windows)]
+pub mod output_controller;
 pub mod transport;
 #[cfg(windows)]
 pub mod session_pool;

@@ -2,6 +2,8 @@
 //! run off the async transport workers; execution grants are never replayed.
 use crate::auth::{Role, AuthPolicy};
 use crate::session_pool::SessionPool;
+use crate::credential_vault::{CredentialVault, VaultError};
+use crate::output_controller::OutputController;
 use crate::transport::{HandlerFuture, HttpRequest, HttpResponse, RequestHandler};
 use hongwai_director::*;
 use serde_json::{json, Value};
@@ -41,6 +43,8 @@ pub struct DirectorApp {
     pub state_dir: PathBuf,
     enumerate_outputs: OutputEnumerator,
     presentation_hook: Arc<dyn PresentationHook>,
+    vault: Option<Arc<CredentialVault>>,
+    output_controller: Option<Arc<OutputController>>,
     previews: Arc<Semaphore>,
     // Serializes file configuration mutations only; never backend teardown or authority.
     config_lock: Arc<Mutex<()>>,
@@ -48,6 +52,15 @@ pub struct DirectorApp {
 
 type ApiResult = Result<Value, HttpResponse>;
 fn bad(reason: &str) -> HttpResponse { HttpResponse::json(400, json!({"error":reason})) }
+fn vault_error(e:VaultError) -> HttpResponse {match e {
+    VaultError::InvalidReference=>bad("invalid_credential_ref"),VaultError::InvalidSecret=>bad("invalid_secret"),
+    _=>HttpResponse::json(503,json!({"error":"credential_vault_unavailable"})),
+}}
+fn decode_reference(s:&str)->Option<String> {
+    let mut bytes=s.bytes();let mut out=Vec::new();
+    while let Some(b)=bytes.next() {out.push(if b==b'%' {let a=(bytes.next()? as char).to_digit(16)?;let b=(bytes.next()? as char).to_digit(16)?;(a*16+b) as u8} else {b});}
+    String::from_utf8(out).ok()
+}
 fn internal() -> HttpResponse { HttpResponse::json(500, json!({"error":"internal_error"})) }
 fn cv(value: &Value) -> Result<ControlValue, HttpResponse> {
     // Reuse the strict core codec through the public proposal decoder.
@@ -164,8 +177,12 @@ impl DirectorApp {
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
         Ok(Self {authority,policy,pool,layout_manager,output_manager,
-            state_dir,enumerate_outputs,presentation_hook,previews:Arc::new(Semaphore::new(2)),config_lock:Arc::new(Mutex::new(()))})
+            state_dir,enumerate_outputs,presentation_hook,vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),config_lock:Arc::new(Mutex::new(()))})
     }
+    pub fn with_vault(mut self, vault:Arc<CredentialVault>) -> Self {self.vault=Some(vault);self}
+    pub fn with_output_controller(mut self, controller:Arc<OutputController>) -> Self {self.output_controller=Some(controller);self}
+    fn output_status(&self) -> Value {self.output_controller.as_ref().map_or_else(||json!({"mode":"off","roles":{}}),|c|c.status_json())}
+    fn wake_outputs(&self) {if let Some(c)=&self.output_controller {c.reconcile_now();}}
     pub async fn run_expiry(authority: Arc<ControlAuthority>, mut shutdown: tokio::sync::oneshot::Receiver<()>) {
         let mut interval=tokio::time::interval(Duration::from_millis(200));
         loop {tokio::select! { _=interval.tick()=>{authority.expire_inflight_now();}, _=&mut shutdown=>break }}
@@ -212,7 +229,8 @@ impl DirectorApp {
         if p.target==ControlTarget::Ir {return Ok(receipt(&r));}
         let (status,reason,observed)=if let Some(id)=selected {
             self.output_manager.select_tv2_source(Some(id.clone()));
-            (ActionStatus::Completed,"completed".into(),cv(&json!({"source_id":id}))?)
+            {self.wake_outputs();let status=self.output_status();let tv2=&status["roles"]["tv2_program"];
+            (ActionStatus::Completed,"completed".into(),cv(&json!({"source_id":id,"tv2_window_open":tv2["window_open"].as_bool().unwrap_or(false),"tv2_binding_state":tv2["binding_state"].as_str().unwrap_or("unbound")}))?)}
         } else if p.source==ActionSource::Manual {self.presentation_hook.execute_manual(&p.action_kind,&p.desired_state)} else {self.presentation_hook.execute_auto(&p.action_kind,&p.desired_state)};
         let outcome=match status {ActionStatus::Completed=>"completed",ActionStatus::Failed=>"failed",_=>"unknown"};
         let r=self.authority.finish_internal(&r.action_id,outcome,&reason,observed,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
@@ -225,13 +243,35 @@ impl DirectorApp {
         if matches!((req.method.as_str(), req.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals")) && !req.recognition_principal.as_ref().map_or(false, |p|p.active) {return HttpResponse::empty(403);}
         let result=self.route(&req);
         let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
-        if req.path=="/api/control/recognition_session/rotate" {response.headers.push(("Cache-Control".into(),"no-store".into()));}
+        if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
         response
     }
     fn route(&self, req: &HttpRequest) -> ApiResult {
         let v:Value=if req.body.is_empty() {json!({})} else {serde_json::from_slice(&req.body).map_err(|_|bad("invalid_json"))?};
         let path=req.path.as_str();
         match (req.method.as_str(),path) {
+            ("GET","/api/credentials")=>Ok(json!({"available":self.vault.is_some(),"refs":self.vault.as_ref().map_or_else(Vec::new,|v|v.list_refs())})),
+            ("POST","/api/credentials")=>{
+                let vault=self.vault.as_ref().ok_or_else(||HttpResponse::json(503,json!({"error":"credential_vault_unavailable"})))?;
+                let reference=field(&v,"credential_ref")?;
+                vault.put(reference,field(&v,"secret")?).map_err(vault_error)?;
+                Ok(json!({"credential_ref":reference,"stored":true}))
+            }
+            ("GET","/api/outputs/status")=>Ok(self.output_status()),
+            ("POST","/api/presentation/place")=>{
+                let physical=(self.enumerate_outputs)().map_err(|_|internal())?;
+                let states=self.output_manager.reconcile(&physical);
+                let p=match &states[&OutputRole::Tv3Presentation] {
+                    BindingStatus::Unbound=>return Err(bad("tv3_output_not_bound")),
+                    BindingStatus::PendingRebind{..}=>return Err(bad("tv3_output_pending_rebind")),
+                    BindingStatus::Bound(p)=>p,
+                };
+                let dpi=match v.get("dpi") {None=>96,Some(n)=>n.as_u64().filter(|n|*n>0 && *n<=960).ok_or_else(||bad("invalid_dpi"))?};
+                let payload=json!({"x":p.bounds.x,"y":p.bounds.y,"width":p.bounds.width,"height":p.bounds.height,"dpi":dpi});
+                static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+                let id=format!("presentation-place-{}",NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed));
+                self.execute(ActionProposal::manual(id,ControlTarget::Presentation,"place",cv(&payload)?))
+            }
             ("GET","/api/presentation/target")=>Ok(self.presentation_hook.observation()),
             ("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>{
                 let action=match path {"/api/presentation/target"=>"select_backend","/api/presentation/bind_deck"=>"bind_deck",_=>path.rsplit('/').next().unwrap()};
@@ -302,7 +342,7 @@ impl DirectorApp {
                 self.output_manager.bind(role,candidates[0],field(&v,"alias")?).map_err(|_|bad("output_binding_conflict"))?;
                 if self.output_manager.save_bindings_to_file(&self.state_dir.join("outputs.json")).is_err() {
                     let _=self.output_manager.load_bindings_from_json(&before);return Err(internal());
-                }Ok(parsed(&self.output_manager.bindings_to_json()))
+                }self.wake_outputs();Ok(parsed(&self.output_manager.bindings_to_json()))
             }
             ("POST","/api/proposals")=>{
                 if v["source"]!="auto" {return Err(HttpResponse::empty(403));}
@@ -315,6 +355,13 @@ impl DirectorApp {
         }
     }
     fn dynamic(&self,req:&HttpRequest,v:&Value) -> ApiResult {
+        if let Some(reference)=req.path.strip_prefix("/api/credentials/") {
+            if req.method=="DELETE" {
+                let reference=decode_reference(reference).ok_or_else(||bad("invalid_credential_ref"))?;
+                let vault=self.vault.as_ref().ok_or_else(||HttpResponse::json(503,json!({"error":"credential_vault_unavailable"})))?;
+                return Ok(json!({"removed":vault.remove(&reference).map_err(vault_error)?}));
+            }
+        }
         if let Some(rest)=req.path.strip_prefix("/api/sources/") {
             if req.method=="DELETE" && !rest.contains('/') {
                 self.pool.disconnect(rest,"removed").map_err(|_|bad("disconnect_failed"))?;
@@ -326,7 +373,7 @@ impl DirectorApp {
             }
             if let Some((id,operation))=rest.split_once('/') {
                 if req.method=="POST" {match operation {
-                    "connect"=>{let (id,epoch)=self.pool.connect(id).map_err(|_|bad("connect_failed"))?;return Ok(json!({"session_id":id,"session_epoch":epoch}));}
+                    "connect"=>{let (id,epoch)=self.pool.connect(id).map_err(|e|bad(match e.as_str() {"credential_vault_unavailable"|"credential_not_found"|"credential_unavailable"|"source_not_found"|"already_connected"|"session_stop_pending"|"session_epoch_exhausted"|"backend_start_failed"=>e.as_str(),_=>"connect_failed"}))?;return Ok(json!({"session_id":id,"session_epoch":epoch}));}
                     "disconnect"=>{self.pool.disconnect(id,"operator").map_err(|_|bad("disconnect_failed"))?;return Ok(json!({"disconnected":true}));}
                     _=>{}
                 }}
@@ -337,7 +384,7 @@ impl DirectorApp {
                 let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());let role=output_role(role)?;let before=self.output_manager.bindings_to_json();self.output_manager.unbind(role);
                 if self.output_manager.save_bindings_to_file(&self.state_dir.join("outputs.json")).is_err() {
                     let _=self.output_manager.load_bindings_from_json(&before);return Err(internal());
-                }return Ok(parsed(&self.output_manager.bindings_to_json()));
+                }self.wake_outputs();return Ok(parsed(&self.output_manager.bindings_to_json()));
             }
         }
         if let Some(rest)=req.path.strip_prefix("/api/actions/") {
@@ -386,7 +433,9 @@ impl DirectorApp {
 impl RequestHandler for DirectorApp {
     fn allowed_roles(&self,method:&str,path:&str) -> &'static [Role] {
         use Role::*;
+        if path.starts_with("/api/credentials/") {return &[Operator];}
         match (method,path) {
+            ("GET","/api/credentials"|"/api/outputs/status")|("POST","/api/credentials"|"/api/presentation/place")=>&[Operator],
             ("GET","/api/presentation/target")|("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>&[Operator],
             ("POST","/api/control/recognition_session/rotate")=>&[Supervisor],
             ("POST","/api/control/disarm")=>&[Operator,Supervisor],
@@ -492,7 +541,8 @@ mod tests {
     impl Fixture {
         async fn open(path: &Path) -> Self {
             let backend = Arc::new(MockReceiverBackend::default());
-            let pool = Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()), Arc::new(FrameDistributor::new()), backend.clone(), None));
+            let vault=Arc::new(CredentialVault::open_or_create(path.join("credentials.dpapi.json")).unwrap());
+            let pool = Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()), Arc::new(FrameDistributor::new()), backend.clone(), Some(vault.clone())));
             let outputs: OutputEnumerator = Arc::new(|| Ok((1..=3).map(|n| PhysicalOutput {
                 device_path: format!("local-output-{n}"), adapter_luid_low: 1, adapter_luid_high: 0,
                 target_id: n, connector_instance: n, output_technology: 5,
@@ -502,7 +552,7 @@ mod tests {
             }).collect()));
             let policy=Arc::new(AuthPolicy::new(test_config()).unwrap());
             let hook=Arc::new(HookSpy::default());
-            let app = Arc::new(DirectorApp::open(path, pool, outputs, hook.clone(), policy.clone()).unwrap());
+            let app = Arc::new(DirectorApp::open(path, pool, outputs, hook.clone(), policy.clone()).unwrap().with_vault(vault));
             let server = TransportServer::start(TransportConfig {
                 bind_addr: ([127, 0, 0, 1], 0).into(), ..Default::default()
             }, policy, app.clone(), Arc::new(NoBridge)).await.unwrap();
@@ -528,6 +578,63 @@ mod tests {
             assert_eq!(status, 200, "{method} {path}: {}", String::from_utf8_lossy(&bytes));
             serde_json::from_slice(&bytes).unwrap()
         }
+    }
+    #[tokio::test]
+    async fn credentials_operator_only_dpapi_and_connect() {
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;
+        for (role, expected) in [("r",403),("s",403),("b",401)] {
+            for (method,path) in [("GET","/api/credentials"),("POST","/api/credentials"),("DELETE","/api/credentials/ref"),("GET","/api/outputs/status"),("POST","/api/presentation/place")] {
+                assert_eq!(f.request(role,method,path,json!({"credential_ref":"ref","secret":"private-value"})).await.0,expected);
+            }
+        }
+        assert_eq!(f.json("o","GET","/api/credentials",json!({})).await,json!({"available":true,"refs":[]}));
+        for body in [json!({"credential_ref":" ","secret":"value"}),json!({"credential_ref":"ref","secret":""})] {assert_eq!(f.request("o","POST","/api/credentials",body).await.0,400);}
+        let (code,headers,body)=f.request("o","POST","/api/credentials",json!({"credential_ref":"ref","secret":"private-value"})).await;
+        assert_eq!(code,200);assert!(headers.to_lowercase().contains("cache-control: no-store"));
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),json!({"credential_ref":"ref","stored":true}));
+        assert_eq!(f.json("o","GET","/api/credentials",json!({})).await,json!({"available":true,"refs":["ref"]}));
+        f.json("o","POST","/api/sources",json!({"source_id":"secure","alias":"Secure","endpoint":{"host":"127.0.0.1","credential_ref":"ref"}})).await;
+        f.json("o","POST","/api/sources/secure/connect",json!({})).await;
+        assert_eq!(f.backend.start_count(),1);
+        f.json("o","POST","/api/sources/secure/disconnect",json!({})).await;
+        assert_eq!(f.json("o","DELETE","/api/credentials/ref",json!({})).await,json!({"removed":true}));
+        assert_eq!(f.json("o","DELETE","/api/credentials/ref",json!({})).await,json!({"removed":false}));
+        let (status,_,bytes)=f.request("o","POST","/api/sources/secure/connect",json!({})).await;
+        assert_eq!(status,400);assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],"credential_not_found");
+        assert_eq!(f.request("o","POST","/api/sources/absent/connect",json!({})).await.0,400);
+        f.server.shutdown().await.unwrap();
+    }
+    #[derive(Default)]
+    struct NativePlaceSpy(Mutex<Vec<(String,Value)>>);
+    impl crate::presentation::NativePresentationBackend for NativePlaceSpy {
+        fn observation(&self)->Value {json!({"backend":"native","connected":true,"deck_id":"demo","obs_seq":1,"connection_epoch":1})}
+        fn execute(&self,action:&str,desired:&ControlValue)->(ActionStatus,String,ControlValue) {
+            self.0.lock().unwrap().push((action.into(),wire(desired)));
+            (ActionStatus::Completed,"completed".into(),desired.clone())
+        }
+    }
+    #[tokio::test]
+    async fn place_routes_exact_physical_bounds_through_native_router() {
+        use crate::presentation::{DirectorHtmlBridge,DirectorPresentationRouter,PresentationBackend};
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;f.server.shutdown().await.unwrap();
+        let native=Arc::new(NativePlaceSpy::default());
+        let router=DirectorPresentationRouter::new(Arc::new(DirectorHtmlBridge::default()),Some(native.clone()));router.select_backend(PresentationBackend::Native);
+        let physical=Arc::new(Mutex::new((f.app.enumerate_outputs)().unwrap()));
+        physical.lock().unwrap()[2].bounds=OutputRect{x:-1920,y:120,width:1920,height:1080};
+        let p=physical.clone();let policy=Arc::new(AuthPolicy::new(test_config()).unwrap());
+        let mut app=(*f.app).clone();app.enumerate_outputs=Arc::new(move||Ok(p.lock().unwrap().clone()));app.presentation_hook=Arc::new(router);
+        f.app=Arc::new(app);
+        f.server=TransportServer::start(TransportConfig{bind_addr:([127,0,0,1],0).into(),..Default::default()},policy,f.app.clone(),Arc::new(NoBridge)).await.unwrap();
+        let (_,_,body)=f.request("o","POST","/api/presentation/place",json!({})).await;assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"],"tv3_output_not_bound");
+        f.json("o","POST","/api/outputs/bind",json!({"role":"tv3_presentation","device_path":"local-output-3","alias":"TV3"})).await;
+        let p=physical.lock().unwrap().pop().unwrap();
+        let (code,_,body)=f.request("o","POST","/api/presentation/place",json!({})).await;assert_eq!(code,400);assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"],"tv3_output_pending_rebind");assert!(native.0.lock().unwrap().is_empty());
+        physical.lock().unwrap().push(p);
+        assert_eq!(f.json("o","POST","/api/presentation/place",json!({"dpi":144})).await["status"],"completed");
+        assert_eq!(native.0.lock().unwrap()[0],("place".into(),json!({"x":-1920,"y":120,"width":1920,"height":1080,"dpi":144})));
+        f.json("o","POST","/api/presentation/place",json!({})).await;
+        assert_eq!(native.0.lock().unwrap()[1].1["dpi"],96);
+        f.server.shutdown().await.unwrap();
     }
     fn proposal(fence: &Value, target: &str, request_id: &str, desired: Value) -> Value {
         json!({"request_id":request_id,"target":target,"source":"auto",

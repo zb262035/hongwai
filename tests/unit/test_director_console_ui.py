@@ -48,7 +48,7 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         parser = ShellParser()
         parser.feed(html)
-        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261204a'])
+        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205a'])
         self.assertEqual(parser.inline, [])
         for forbidden in ['localStorage', 'sessionStorage', 'innerHTML', 'console.log', 'console.debug']:
             self.assertNotIn(forbidden, js)
@@ -72,7 +72,7 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         domain = (ROOT / 'director-runtime/src/domain_api.rs').read_text(encoding='utf-8')
         entries = re.findall(r"\['(GET|POST|PUT|DELETE)', '(/api/[^']+)'\]", js)
-        self.assertEqual(len(entries), 28)
+        self.assertEqual(len(entries), 33)
         self.assertEqual(set(re.findall(r"['\"](/api/[^'\"]+)['\"]", js)), {path for _, path in entries})
         # Parse the actual Rust role match arms, including grouped alternatives.
         allowed = domain.split('impl RequestHandler for DirectorApp', 1)[1]
@@ -91,6 +91,10 @@ class DirectorConsoleUI(unittest.TestCase):
                     if method == 'POST':
                         self.assertIn(path.rsplit('/', 1)[1], ('connect', 'disconnect'))
                         self.assertIn('"connect"|"disconnect"', allowed)
+                elif path == '/api/credentials/{id}':
+                    self.assertEqual(method, 'DELETE')
+                    self.assertIn('starts_with("/api/credentials/")', allowed)
+                    self.assertIn('strip_prefix("/api/credentials/")', domain)
                 else:
                     self.assertEqual((method, path), ('DELETE', '/api/outputs/bind/{id}'))
                     self.assertIn('method=="DELETE" && path.strip_prefix("/api/outputs/bind/")', allowed)
@@ -120,7 +124,7 @@ class DirectorConsoleUI(unittest.TestCase):
             finally:
                 conn.close()
         with tempfile.TemporaryDirectory(prefix='director-ui-', dir=ROOT / 'director-runtime/target') as tmp:
-            proc = subprocess.Popen([str(binary), '--bind', f'127.0.0.1:{control}', '--deck-bind', f'127.0.0.1:{deck}', '--state-dir', str(Path(tmp)/'state'), '--deck-root', str(Path(tmp)/'decks'), '--receiver-backend', 'mock', '--com-mode', 'disabled', '--exit-on-stdin-eof'], cwd=tmp, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            proc = subprocess.Popen([str(binary), '--bind', f'127.0.0.1:{control}', '--deck-bind', f'127.0.0.1:{deck}', '--state-dir', str(Path(tmp)/'state'), '--deck-root', str(Path(tmp)/'decks'), '--receiver-backend', 'mock', '--output-windows', 'hidden', '--com-mode', 'disabled', '--exit-on-stdin-eof'], cwd=tmp, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
                 deadline = time.monotonic() + 15
                 while True:
@@ -131,7 +135,7 @@ class DirectorConsoleUI(unittest.TestCase):
                         if proc.poll() is not None or time.monotonic() > deadline:
                             self.fail('Director failed to start')
                         time.sleep(.1)
-                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261204a', 'application/javascript')]:
+                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205a', 'application/javascript')]:
                     status, headers, body = request('GET', path)
                     self.assertEqual(status, 200)
                     self.assertEqual(headers['cache-control'], 'no-store')

@@ -69,6 +69,7 @@ class StackConfig:
     log_dir: Path = ROOT / 'logs/director-stack'
     receiver_backend: str = 'mock'
     com_mode: str = 'live'
+    output_windows: str = 'visible'
     preload_models: bool = False
     restart_backoff_s: float = .2
     tokens: dict = field(default=None, repr=False)
@@ -88,6 +89,8 @@ class StackConfig:
         ports = [self.director_port, self.deck_port, self.recognition_port, self.manual_port]
         if len(set(ports)) != 4 or any(type(p) is not int or not 1 <= p <= 65535 for p in ports):
             raise ValueError('Four distinct valid ports required')
+        if self.output_windows not in ('visible', 'hidden', 'off'):
+            raise ValueError('Invalid output window mode')
         if self.com_mode not in ('live', 'mock', 'disabled') or self.receiver_backend not in ('mock', 'rustdesk'):
             raise ValueError('Invalid backend mode')
         if not math.isfinite(self.restart_backoff_s) or not 0 < self.restart_backoff_s <= 5:
@@ -209,7 +212,7 @@ class DirectorStackSupervisor:
         try:
             self.director_proc = self._spawn([str(c.director_bin), '--exit-on-stdin-eof', '--bind', f'127.0.0.1:{c.director_port}',
                 '--deck-bind', f'127.0.0.1:{c.deck_port}', '--state-dir', str(c.state_dir), '--deck-root', str(c.deck_root),
-                '--receiver-backend', c.receiver_backend, '--com-mode', c.com_mode, '--python-exe', str(c.python_exe)])
+                '--output-windows', c.output_windows, '--receiver-backend', c.receiver_backend, '--com-mode', c.com_mode, '--python-exe', str(c.python_exe)])
             self._wait_ready(self.director_proc, lambda: self.director_liveness() and self.director_readiness())
             self.disarm_director()
             self.rotate_recognition_session()
@@ -275,6 +278,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name, default in [('director', 35890), ('deck', 35891), ('recognition', 35889), ('manual', 35888)]:
         parser.add_argument('--' + name + '-port', type=int, default=default)
+    parser.add_argument('--output-windows', choices=('visible', 'hidden', 'off'), default='visible')
     parser.add_argument('--com-mode', choices=('live', 'mock', 'disabled'), default='live')
     parser.add_argument('--receiver-backend', choices=('mock', 'rustdesk'), default='mock')
     parser.add_argument('--preload-models', action='store_true')

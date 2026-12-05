@@ -49,7 +49,7 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
             for sock in sockets:
                 sock.close()
         root = Path(self.temp.name)
-        self.config = StackConfig(director_port=ports[0], deck_port=ports[1], recognition_port=ports[2],
+        self.config = StackConfig(output_windows='hidden', director_port=ports[0], deck_port=ports[1], recognition_port=ports[2],
             manual_port=ports[3], state_dir=root/'state', deck_root=root/'decks', log_dir=root/'logs',
             com_mode='mock', preload_models=False, restart_backoff_s=.1)
         self.stack = DirectorStackSupervisor(self.config)

@@ -45,7 +45,7 @@ class DualServicePresentationSync(unittest.TestCase):
         env = dict(os.environ, **{f'HONGWAI_{role}_TOKEN': token for role, token in tokens.items()})
         self.child = subprocess.Popen([str(BINARY), '--bind', f'127.0.0.1:{port}',
             '--deck-bind', f'127.0.0.1:{deck_port}', '--state-dir', self.temp.name + '/state',
-            '--deck-root', self.temp.name + '/decks', '--com-mode', 'mock',
+            '--deck-root', self.temp.name + '/decks', '--output-windows', 'hidden', '--com-mode', 'mock',
             '--python-exe', sys.executable, '--ack-timeout-ms', '150', '--com-timeout-ms', '150',
             '--exit-on-stdin-eof'], cwd=ROOT, env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

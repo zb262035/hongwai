@@ -42,8 +42,8 @@ pub struct DirectorApp {
     enumerate_outputs: OutputEnumerator,
     presentation_hook: Arc<dyn PresentationHook>,
     previews: Arc<Semaphore>,
-    // Serializes admission, execution, rotation and durable configuration changes.
-    operations: Arc<Mutex<()>>,
+    // Serializes file configuration mutations only; never backend teardown or authority.
+    config_lock: Arc<Mutex<()>>,
 }
 
 type ApiResult = Result<Value, HttpResponse>;
@@ -164,7 +164,7 @@ impl DirectorApp {
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
         Ok(Self {authority,policy,pool,layout_manager,output_manager,
-            state_dir,enumerate_outputs,presentation_hook,previews:Arc::new(Semaphore::new(2)),operations:Arc::new(Mutex::new(()))})
+            state_dir,enumerate_outputs,presentation_hook,previews:Arc::new(Semaphore::new(2)),config_lock:Arc::new(Mutex::new(()))})
     }
     pub async fn run_expiry(authority: Arc<ControlAuthority>, mut shutdown: tokio::sync::oneshot::Receiver<()>) {
         let mut interval=tokio::time::interval(Duration::from_millis(200));
@@ -222,7 +222,6 @@ impl DirectorApp {
         let allowed=self.allowed_roles(&req.method,&req.path);
         if !req.role.map_or(false,|r|allowed.contains(&r)) {return HttpResponse::empty(403);}
         if req.method=="GET" && req.path.starts_with("/api/preview/") {return self.preview(&req.path);}
-        let _guard=if req.path.starts_with("/api/presentation/") || req.path=="/api/observations/presentation" || req.path=="/api/proposals" {None} else {Some(self.operations.lock().unwrap_or_else(|e|e.into_inner()))};
         if matches!((req.method.as_str(), req.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals")) && !req.recognition_principal.as_ref().map_or(false, |p|p.active) {return HttpResponse::empty(403);}
         let result=self.route(&req);
         let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
@@ -271,23 +270,23 @@ impl DirectorApp {
             }
             ("GET","/api/sources")=>Ok(json!(self.sources())),
             ("POST","/api/sources")=>{
-                let c=config(&v)?;self.pool.inner.registry.register(c.clone()).map_err(|_|bad("invalid_or_duplicate_source"))?;
+                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());let c=config(&v)?;self.pool.inner.registry.register(c.clone()).map_err(|_|bad("invalid_or_duplicate_source"))?;
                 if atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources())).is_err() {
                     let _=self.pool.inner.registry.unregister(&c.source_id);return Err(internal());
                 }Ok(json!({"source_id":c.source_id}))
             }
             ("GET","/api/layout")=>Ok(self.layout()),
             ("PUT","/api/layout/draft")=>{
-                let spec=LayoutSpec::from_json(&v.to_string()).map_err(|_|bad("invalid_layout"))?;
+                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());let spec=LayoutSpec::from_json(&v.to_string()).map_err(|_|bad("invalid_layout"))?;
                 self.layout_manager.set_draft(spec).map_err(|_|bad("invalid_layout"))?;Ok(self.layout())
             }
             ("POST","/api/layout/apply")=>{
-                // Durable replacement precedes the single active-layout swap.
+                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());// Durable replacement precedes the single active-layout swap.
                 let draft=self.layout_manager.preview();
                 atomic_json(&self.state_dir.join("layout.json"),&parsed(&draft.to_json())).map_err(|_|internal())?;
                 self.layout_manager.apply_draft();Ok(self.layout())
             }
-            ("POST","/api/layout/discard")=>{self.layout_manager.discard_draft();Ok(self.layout())}
+            ("POST","/api/layout/discard")=>{let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());self.layout_manager.discard_draft();Ok(self.layout())}
             ("POST","/api/program/select")=>{
                 let p=ActionProposal::manual(field(&v,"request_id")?,ControlTarget::Program,"select_source",cv(&json!({"source_id":field(&v,"source_id")?}))?);
                 self.execute(p)
@@ -295,7 +294,7 @@ impl DirectorApp {
             ("GET","/api/outputs/physical")=>(self.enumerate_outputs)().map(|o|json!(o.iter().map(physical).collect::<Vec<_>>())).map_err(|_|internal()),
             ("GET","/api/outputs/bindings")=>Ok(parsed(&self.output_manager.bindings_to_json())),
             ("POST","/api/outputs/bind")=>{
-                let role=output_role(field(&v,"role")?)?;
+                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());let role=output_role(field(&v,"role")?)?;
                 let outputs=(self.enumerate_outputs)().map_err(|_|internal())?;
                 let candidates:Vec<_>=outputs.iter().filter(|o|Some(o.device_path.as_str())==v["device_path"].as_str()).collect();
                 if candidates.len()!=1 {return Err(bad("physical_output_not_unique"));}
@@ -319,7 +318,7 @@ impl DirectorApp {
         if let Some(rest)=req.path.strip_prefix("/api/sources/") {
             if req.method=="DELETE" && !rest.contains('/') {
                 self.pool.disconnect(rest,"removed").map_err(|_|bad("disconnect_failed"))?;
-                let c=self.pool.inner.registry.unregister(rest).map_err(|_|bad("source_not_found"))?;
+                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());let c=self.pool.inner.registry.unregister(rest).map_err(|_|bad("source_not_found"))?;
                 if atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources())).is_err() {
                     let _=self.pool.inner.registry.register(c);return Err(internal());
                 }
@@ -335,7 +334,7 @@ impl DirectorApp {
         }
         if let Some(role)=req.path.strip_prefix("/api/outputs/bind/") {
             if req.method=="DELETE" {
-                let role=output_role(role)?;let before=self.output_manager.bindings_to_json();self.output_manager.unbind(role);
+                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());let role=output_role(role)?;let before=self.output_manager.bindings_to_json();self.output_manager.unbind(role);
                 if self.output_manager.save_bindings_to_file(&self.state_dir.join("outputs.json")).is_err() {
                     let _=self.output_manager.load_bindings_from_json(&before);return Err(internal());
                 }return Ok(parsed(&self.output_manager.bindings_to_json()));
@@ -434,6 +433,30 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio::time::timeout;
 
+    struct SlowDisconnectBackend {entered:std::sync::atomic::AtomicBool,sink:Mutex<Option<crate::session_pool::FrameSink>>}
+    impl crate::session_pool::ReceiverBackend for SlowDisconnectBackend {
+        fn start_session(&self,_:u64,_:u64,_:&SourceConfig,_:Option<&str>,sink:crate::session_pool::FrameSink)->Result<(),String> {*self.sink.lock().unwrap()=Some(sink);Ok(())}
+        fn stop_session(&self,_:u64)->Result<(),String> {self.entered.store(true,Ordering::SeqCst);std::thread::sleep(Duration::from_millis(400));Ok(())}
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn authority_remains_responsive_during_slow_disconnect() {
+        let dir=StateDir::new();
+        let backend=Arc::new(SlowDisconnectBackend {entered:std::sync::atomic::AtomicBool::new(false),sink:Mutex::new(None)});
+        let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),backend.clone(),None));
+        let policy=Arc::new(AuthPolicy::new(test_config()).unwrap());
+        let app=Arc::new(DirectorApp::open(&dir.0,pool.clone(),Arc::new(||Ok(vec![])),Arc::new(HookSpy::default()),policy.clone()).unwrap());
+        pool.inner.registry.register(SourceConfig {source_id:"s1".into(),alias:"s1".into(),endpoint:SourceEndpoint {host:"127.0.0.1".into(),..Default::default()}}).unwrap();pool.connect("s1").unwrap();
+        let server=TransportServer::start(TransportConfig {bind_addr:([127,0,0,1],0).into(),..Default::default()},policy,app.clone(),Arc::new(NoBridge)).await.unwrap();
+        let fixture=Arc::new(Fixture {hook:Arc::new(HookSpy::default()),server,app,backend:Arc::new(MockReceiverBackend::default())});
+        let disconnect={let f=fixture.clone();tokio::spawn(async move {f.json("o","POST","/api/sources/s1/disconnect",json!({})).await})};
+        timeout(Duration::from_secs(2),async {while !backend.entered.load(Ordering::SeqCst) {tokio::time::sleep(Duration::from_millis(1)).await;}}).await.unwrap();
+        let call=|path|{let f=fixture.clone();async move {let start=Instant::now();f.json("s","POST",path,json!({})).await;assert!(start.elapsed()<Duration::from_millis(80),"authority blocked by teardown");}};
+        tokio::join!(call("/api/control/disarm"),call("/api/control/recognition_session/rotate"));
+        assert!(!disconnect.is_finished());
+        let sink=backend.sink.lock().unwrap().clone().unwrap();
+        assert!(!sink.push_frame(FrameInput {remote_display:0,width:1,height:1,stride:4,format:PixelFormat::Rgba8,bytes:vec![0;4]},Instant::now()));
+        disconnect.await.unwrap();let mut fixture=Arc::try_unwrap(fixture).ok().unwrap();fixture.server.shutdown().await.unwrap();
+    }
     struct NoBridge;
     impl BridgeHandler for NoBridge {
         fn on_connected(&self, _connection: BridgeConnection) -> HandlerFuture<'_, ()> {

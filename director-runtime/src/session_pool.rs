@@ -76,10 +76,11 @@ impl SessionPool {
         let active={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
             let epoch=s.epochs.entry(source_id.into()).or_default();*epoch=epoch.saturating_add(1);
             s.active.remove(source_id).or_else(||s.retiring.remove(source_id))};
+        // Publish the fence and disconnected status before potentially slow teardown.
+        self.inner.registry.mark_disconnected(source_id,Some("session_disconnected".into()),Instant::now(),0.0).map_err(|_|"source_not_found")?;
         let failed=active.map_or(false,|a| {
             if self.backend.stop_session(a.id).is_err() {self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).retiring.insert(source_id.into(),a);true} else {false}
         });
-        self.inner.registry.mark_disconnected(source_id,Some("session_disconnected".into()),Instant::now(),0.0).map_err(|_|"source_not_found")?;
         if failed {Err("backend_stop_failed".into())} else {Ok(())}
     }
 }

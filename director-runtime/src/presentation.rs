@@ -7,22 +7,28 @@ use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-pub struct BridgeAck { pub status: ActionStatus, pub reason: String }
+pub struct BridgeAck { pub status: ActionStatus, pub reason: String, pub observed: Value }
+struct PendingAction { expected_deck_id:String, connection_epoch:u64, baseline_state_seq:Option<u64>, tx:oneshot::Sender<BridgeAck> }
 #[derive(Default)]
 struct State {
     outbound: Option<mpsc::Sender<Message>>, socket_epoch:u64, connection_epoch:u64, obs_seq:u64,
     deck_id:Option<String>, bound_deck_id:Option<String>, page:Option<u64>, step:Option<u64>,
     total_pages:Option<u64>, state_seq:Option<u64>, last_ack:Option<String>,
-    pending:HashMap<String,oneshot::Sender<BridgeAck>>, next_action:u64,
+    pending:HashMap<String,PendingAction>, next_action:u64,
 }
 #[derive(Default)]
 pub struct DirectorHtmlBridge { state:Mutex<State> }
 fn wake(s:&mut State, reason:&str) {
-    for (_,tx) in s.pending.drain() { let _=tx.send(BridgeAck {status:ActionStatus::Unknown,reason:reason.into()}); }
+    let observed=value(s);
+    for (_,pending) in s.pending.drain() { let _=pending.tx.send(BridgeAck {status:ActionStatus::Unknown,reason:reason.into(),observed:observed.clone()}); }
 }
 fn value(s:&State)->Value { json!({"backend":"html","deck_id":s.deck_id,"bound_deck_id":s.bound_deck_id,
     "obs_seq":s.obs_seq,"connection_epoch":s.connection_epoch,"page":s.page,"step":s.step,
     "total_pages":s.total_pages,"connected":s.outbound.is_some()}) }
+fn update(s:&mut State,v:&Value) {
+    s.deck_id=v["deck_id"].as_str().map(str::to_owned);s.state_seq=v["state_seq"].as_u64();
+    s.page=v["page"].as_u64().filter(|n|*n>0);s.step=v["step"].as_u64();s.total_pages=v["total_pages"].as_u64();s.obs_seq+=1;
+}
 fn cv(v:Value)->ControlValue {
     hongwai_director::ActionProposal::from_json(&json!({"target":"presentation","source":"manual","action_kind":"observe","desired_state":v}).to_string()).expect("observation JSON").desired_state
 }
@@ -38,11 +44,12 @@ impl DirectorHtmlBridge {
             let (tx,rx)=oneshot::channel();
             let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0)});
             if s.outbound.as_ref().unwrap().try_send(Message::Text(cmd.to_string().into())).is_err() {return (ActionStatus::Failed,"bridge_unavailable".into(),cv(value(&s)));}
-            s.pending.insert(id.clone(),tx);(id,rx)
+            let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,tx};
+            s.pending.insert(id.clone(),pending);(id,rx)
         };
-        let ack=match tokio::time::timeout(timeout,rx).await {Ok(Ok(a))=>a,_=>BridgeAck {status:ActionStatus::Unknown,reason:"ack_timeout".into()}};
+        let ack=match tokio::time::timeout(timeout,rx).await {Ok(Ok(a))=>a,_=>BridgeAck {status:ActionStatus::Unknown,reason:"ack_timeout".into(),observed:self.observation()}};
         let mut s=self.state.lock().unwrap();s.pending.remove(&id);
-        (ack.status,ack.reason,cv(value(&s)))
+        (ack.status,ack.reason,cv(ack.observed))
     }
 }
 struct Disconnect<'a> {bridge:&'a DirectorHtmlBridge, epoch:u64}
@@ -56,57 +63,81 @@ impl BridgeHandler for DirectorHtmlBridge {
             let v:Value=match serde_json::from_str(&text) {Ok(v)=>v,Err(_)=>continue};
             if !matches!(v["type"].as_str(),Some("hello"|"status"|"ack")) {continue;}
             let mut s=self.state.lock().unwrap();if s.socket_epoch!=epoch {break;}
-            let seq=v["state_seq"].as_u64();
-            if seq.is_some() && s.state_seq.map_or(true,|old|seq.unwrap()>old) {
-                let deck=v["deck_id"].as_str().map(str::to_owned);
-                if deck!=s.deck_id {s.obs_seq+=1;}
-                s.deck_id=deck;s.state_seq=seq;
-                s.page=v["page"].as_u64().filter(|n|*n>0);s.step=v["step"].as_u64();s.total_pages=v["total_pages"].as_u64();s.obs_seq+=1;
-            }
-            if v["type"]=="ack" {if let Some(id)=v["action_id"].as_str() {
-                if let Some(tx)=s.pending.remove(id) {
-                    let mismatch=s.deck_id!=s.bound_deck_id || v["reason"]=="deck_mismatch";
-                    let ok=v["ok"]==true && !mismatch;
-                    s.last_ack=Some(id.into());
-                    let _=tx.send(BridgeAck {status:if ok {ActionStatus::Completed} else {ActionStatus::Failed},reason:if mismatch {"deck_mismatch".into()} else if ok {String::new()} else {v["reason"].as_str().unwrap_or("bridge_failed").into()}});
+            if v["type"]=="ack" {
+                if let Some(pending)=v["action_id"].as_str().and_then(|id|s.pending.remove(id)) {
+                    let deck_ok=v["deck_id"].as_str()==Some(pending.expected_deck_id.as_str())
+                        && s.bound_deck_id.as_deref()==Some(pending.expected_deck_id.as_str());
+                    let evidence=v["state_seq"].as_u64().map_or(false,|seq|seq>=pending.baseline_state_seq.unwrap_or(0) && seq>=s.state_seq.unwrap_or(0))
+                        && v["page"].as_u64().map_or(false,|page|page>=1) && pending.connection_epoch==s.connection_epoch;
+                    let reason=if v["ok"]!=true {v["reason"].as_str().unwrap_or("bridge_failed")}
+                        else if !deck_ok {"deck_mismatch"} else if !evidence {"invalid_ack_evidence"} else {""};
+                    let completed=v["ok"]==true && deck_ok && evidence;
+                    if completed {update(&mut s,&v);}
+                    s.last_ack=v["action_id"].as_str().map(str::to_owned);
+                    let observed=value(&s);
+                    let _=pending.tx.send(BridgeAck {status:if completed {ActionStatus::Completed} else {ActionStatus::Failed},reason:reason.into(),observed});
                 }
-            }}
+            } else if v["state_seq"].as_u64().map_or(false,|seq|s.state_seq.map_or(true,|old|seq>old)) {
+                update(&mut s,&v);
+            }
         }
     })}
 }
 pub trait NativePresentationBackend:Send+Sync {
     fn observation(&self)->Value;
+    fn refresh_observation(&self) {}
     fn execute(&self,action:&str,desired:&ControlValue)->(ActionStatus,String,ControlValue);
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum PresentationBackend {None,Html,Native}
+#[derive(Default)]
+struct RouterObsState { public_obs_seq:u64, public_connection_epoch:u64, last:Option<Value> }
 pub struct DirectorPresentationRouter {
+    observation_state:Mutex<RouterObsState>,
     pub html:Arc<DirectorHtmlBridge>, native:Option<Arc<dyn NativePresentationBackend>>,
     backend:Mutex<PresentationBackend>, pub ack_timeout:Duration,
 }
 impl DirectorPresentationRouter {
-    pub fn new(html:Arc<DirectorHtmlBridge>,native:Option<Arc<dyn NativePresentationBackend>>)->Self {Self {html,native,backend:Mutex::new(PresentationBackend::None),ack_timeout:Duration::from_secs(2)}}
-    pub fn select_backend(&self,backend:PresentationBackend) {let mut b=self.backend.lock().unwrap();if *b!=backend {let mut s=self.html.state.lock().unwrap();wake(&mut s,"bridge_reconnected");s.obs_seq+=1;*b=backend;}}
+    pub fn new(html:Arc<DirectorHtmlBridge>,native:Option<Arc<dyn NativePresentationBackend>>)->Self {Self {observation_state:Mutex::new(RouterObsState::default()),html,native,backend:Mutex::new(PresentationBackend::None),ack_timeout:Duration::from_secs(2)}}
+    pub fn select_backend(&self,backend:PresentationBackend) {let mut b=self.backend.lock().unwrap();if *b!=backend {let mut s=self.html.state.lock().unwrap();wake(&mut s,"bridge_reconnected");s.obs_seq+=1;*b=backend;} drop(b); let _=self.observation();}
     pub fn bind_deck(&self,id:&str) {self.html.bind_deck(id);}
+    fn normalize(&self,mut raw:Value)->Value {
+        if !raw.is_object() {raw=json!({});}
+        let tuple=json!([raw["backend"],raw["connection_epoch"],raw["obs_seq"],raw["deck_id"],raw["bound_deck_id"],raw["page"],raw["step"],raw["total_pages"],raw["connected"]]);
+        let mut state=self.observation_state.lock().unwrap();
+        if state.last.as_ref()!=Some(&tuple) {
+            if state.last.as_ref().map_or(true,|old|[0,1,3,4].iter().any(|i|old[*i]!=tuple[*i])) {state.public_connection_epoch+=1;}
+            state.public_obs_seq+=1; state.last=Some(tuple);
+        }
+        raw["obs_seq"]=json!(state.public_obs_seq);raw["connection_epoch"]=json!(state.public_connection_epoch);raw
+    }
+    fn normalize_outcome(&self,result:(ActionStatus,String,ControlValue))->(ActionStatus,String,ControlValue) {
+        let (status,reason,observed)=result;
+        if observed==ControlValue::Null {return (status,reason,cv(self.observation()));}
+        let raw=serde_json::from_str(&observed.to_canonical_json()).expect("observation");
+        (status,reason,cv(self.normalize(raw)))
+    }
     fn run(&self,action:&str,desired:&ControlValue)->(ActionStatus,String,ControlValue) {
         let backend=*self.backend.lock().unwrap();
-        match backend {
+        let result=match backend {
             PresentationBackend::Html=>{let v:Value=serde_json::from_str(&desired.to_canonical_json()).unwrap();tokio::runtime::Handle::current().block_on(self.html.execute(action,v["page"].as_u64(),v["click"].as_u64(),self.ack_timeout))}
             PresentationBackend::Native=>self.native.as_ref().map_or((ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null),|n|n.execute(action,desired)),
             PresentationBackend::None=>(ActionStatus::Failed,"presentation_unselected".into(),ControlValue::Null),
-        }
+        };
+        self.normalize_outcome(result)
     }
 }
 impl PresentationHook for DirectorPresentationRouter {
-    fn observation(&self)->Value {match *self.backend.lock().unwrap() {PresentationBackend::Html=>self.html.observation(),PresentationBackend::Native=>self.native.as_ref().map_or(json!({"backend":"native","deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false}),|n|n.observation()),PresentationBackend::None=>json!({"backend":null,"deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false})}}
-    fn execute_auto(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),ControlValue::Null);} self.run(a,d)}
+    fn observation(&self)->Value {let backend=*self.backend.lock().unwrap(); let raw=match backend {PresentationBackend::Html=>self.html.observation(),PresentationBackend::Native=>self.native.as_ref().map_or(json!({"backend":"native","deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false}),|n|{n.refresh_observation();n.observation()}),PresentationBackend::None=>json!({"backend":null,"deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false})};self.normalize(raw)}
+    fn execute_auto(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),cv(self.observation()));} self.run(a,d)}
     fn execute_manual(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {
         let v:Value=serde_json::from_str(&d.to_canonical_json()).unwrap();
-        match a {"select_backend"=>match v["backend"].as_str() {Some("html")=>self.select_backend(PresentationBackend::Html),Some("native")=>self.select_backend(PresentationBackend::Native),_=>return (ActionStatus::Failed,"invalid_backend".into(),ControlValue::Null)},"bind_deck"=>match v["deck_id"].as_str() {Some(id) if !id.is_empty()=>match *self.backend.lock().unwrap() {
+        let selected=*self.backend.lock().unwrap();
+        match a {"select_backend"=>match v["backend"].as_str() {Some("html")=>self.select_backend(PresentationBackend::Html),Some("native")=>self.select_backend(PresentationBackend::Native),_=>return (ActionStatus::Failed,"invalid_backend".into(),cv(self.observation()))},"bind_deck"=>match v["deck_id"].as_str() {Some(id) if !id.is_empty()=>match selected {
             PresentationBackend::Html=>self.html.bind_deck(id),
-            PresentationBackend::Native=>return self.native.as_ref().map_or((ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null),|n|n.execute("bind_deck",d)),
-            PresentationBackend::None=>return (ActionStatus::Failed,"presentation_unselected".into(),ControlValue::Null),
-        },_=>return (ActionStatus::Failed,"invalid_deck_id".into(),ControlValue::Null)},_=>return self.run(a,d)}
+            PresentationBackend::Native=>return self.run("bind_deck",d),
+            PresentationBackend::None=>return (ActionStatus::Failed,"presentation_unselected".into(),cv(self.observation())),
+        },_=>return (ActionStatus::Failed,"invalid_deck_id".into(),cv(self.observation()))},_=>return self.run(a,d)}
         (ActionStatus::Completed,String::new(),cv(self.observation()))
     }
 }
@@ -121,6 +152,71 @@ mod tests {
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, time::timeout};
     use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest, WebSocketStream};
 
+    #[tokio::test]
+    async fn strict_ack_evidence_and_snapshot_isolation() {
+        let bridge=Arc::new(DirectorHtmlBridge::default());
+        let (outbound,mut commands)=mpsc::channel(16);
+        let (input,inbound)=mpsc::channel(16);
+        let task={let bridge=bridge.clone();tokio::spawn(async move {bridge.on_connected(BridgeConnection {outbound,inbound}).await})};
+        input.send(Message::text(json!({"type":"hello","deck_id":"demo","page":1,"state_seq":5}).to_string())).await.unwrap();
+        wait_state(&bridge,|v|v["page"]==1).await;
+        bridge.bind_deck("demo");
+        for (evidence,reason) in [
+            (json!({"deck_id":"demo","page":2}),"invalid_ack_evidence"),
+            (json!({"deck_id":"other","page":2,"state_seq":6}),"deck_mismatch"),
+            (json!({"deck_id":"demo","page":2,"state_seq":4}),"invalid_ack_evidence"),
+            (json!({"deck_id":"demo","state_seq":6}),"invalid_ack_evidence"),
+            (json!({"deck_id":"demo","page":0,"state_seq":6}),"invalid_ack_evidence"),
+            (json!({"page":2,"state_seq":6}),"deck_mismatch"),
+        ] {
+            let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
+            let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+            let mut ack=evidence;ack["type"]=json!("ack");ack["action_id"]=cmd["action_id"].clone();ack["ok"]=json!(true);
+            input.send(Message::text(ack.to_string())).await.unwrap();
+            let result=action.await.unwrap();assert_eq!(result.0,ActionStatus::Failed);assert_eq!(result.1,reason);
+            assert_eq!(bridge.observation()["page"],1);
+        }
+        let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
+        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+        // Both messages are queued without yielding; ACK delivery must retain page 2.
+        input.try_send(Message::text(json!({"type":"ack","action_id":cmd["action_id"],"ok":true,"deck_id":"demo","page":2,"state_seq":5}).to_string())).unwrap();
+        input.try_send(Message::text(json!({"type":"status","deck_id":"demo","page":9,"state_seq":7}).to_string())).unwrap();
+        wait_state(&bridge,|v|v["page"]==9).await;
+        let result=action.await.unwrap();assert_eq!(result.0,ActionStatus::Completed);
+        assert_eq!(serde_json::from_str::<Value>(&result.2.to_canonical_json()).unwrap()["page"],2);
+        // A newer status while an action is pending also raises the ACK floor.
+        let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
+        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+        input.send(Message::text(json!({"type":"status","deck_id":"demo","page":10,"state_seq":9}).to_string())).await.unwrap();
+        input.send(Message::text(json!({"type":"ack","action_id":cmd["action_id"],"ok":true,"deck_id":"demo","page":8,"state_seq":8}).to_string())).await.unwrap();
+        let result=action.await.unwrap();assert_eq!(result.0,ActionStatus::Failed);assert_eq!(result.1,"invalid_ack_evidence");
+        assert_eq!(bridge.observation()["page"],10);
+        let action={let bridge=bridge.clone();tokio::spawn(async move {bridge.execute("next",None,None,Duration::from_secs(1)).await})};
+        let cmd:Value=serde_json::from_str(&commands.recv().await.unwrap().into_text().unwrap()).unwrap();
+        input.send(Message::text(json!({"type":"ack","action_id":cmd["action_id"],"ok":false,"reason":"","deck_id":"demo","page":11,"state_seq":10}).to_string())).await.unwrap();
+        assert_eq!(action.await.unwrap().0,ActionStatus::Failed);
+        drop(input);task.await.unwrap();
+    }
+    #[test]
+    fn router_counters_follow_backend_and_deck_identity() {
+        let html=Arc::new(DirectorHtmlBridge::default());
+        let router=DirectorPresentationRouter::new(html.clone(),Some(Arc::new(NativeSpy::default())));
+        let mut previous=router.observation();
+        for backend in [PresentationBackend::Html,PresentationBackend::Native,PresentationBackend::None,PresentationBackend::Html] {
+            router.select_backend(backend);let next=router.observation();
+            assert!(next["obs_seq"].as_u64()>previous["obs_seq"].as_u64());
+            assert!(next["connection_epoch"].as_u64()>previous["connection_epoch"].as_u64());previous=next;
+        }
+        for deck in ["one","two"] {
+            {let mut s=html.state.lock().unwrap();s.deck_id=Some(deck.into());s.obs_seq+=1;}
+            let next=router.observation();assert!(next["connection_epoch"].as_u64()>previous["connection_epoch"].as_u64());previous=next;
+            let result=router.execute_manual("bind_deck",&cv(json!({"deck_id":deck})));
+            let next:Value=serde_json::from_str(&result.2.to_canonical_json()).unwrap();
+            assert_eq!(next,router.observation());assert!(next["obs_seq"].as_u64()>previous["obs_seq"].as_u64());
+            assert!(next["connection_epoch"].as_u64()>previous["connection_epoch"].as_u64());previous=next;
+        }
+        assert_eq!(previous,router.observation());
+    }
     struct StateDir(PathBuf);
     impl StateDir {
         fn new() -> Self {

@@ -1,5 +1,5 @@
 //! Serialized, bounded RPC to the isolated STA presentation process.
-use std::{io::{BufRead, BufReader, Read, Write}, path::PathBuf, process::{Child, Command, Stdio}, sync::{mpsc, Mutex}, time::Duration};
+use std::{io::{BufRead, BufReader, Read, Write}, path::PathBuf, process::{Child, Command, Stdio}, sync::{mpsc, Mutex}, time::{Duration,Instant}};
 use hongwai_director::{ActionStatus, ControlValue};
 use serde_json::{json, Value};
 use crate::presentation::NativePresentationBackend;
@@ -34,13 +34,14 @@ pub struct ComWorkerClient {
     config: ComWorkerConfig,
     state: tokio::sync::Mutex<State>,
     cached: Mutex<Value>,
+    last_status_at:Mutex<Option<Instant>>,
 }
 fn control(v: Value) -> ControlValue {
     hongwai_director::ActionProposal::from_json(&json!({"target":"presentation","source":"manual","action_kind":"observe","desired_state":v}).to_string()).expect("JSON observation").desired_state
 }
 impl ComWorkerClient {
     pub fn new(config: ComWorkerConfig) -> Self {
-        Self { config, state: tokio::sync::Mutex::new(State::default()), cached: Mutex::new(json!({
+        Self { config, last_status_at:Mutex::new(None), state: tokio::sync::Mutex::new(State::default()), cached: Mutex::new(json!({
             "backend":"native","connected":false,"obs_seq":0,"connection_epoch":0,
             "deck_id":null,"bound_deck_id":null,"page":null,"step":null,"total_pages":null,"running":false
         })) }
@@ -73,10 +74,26 @@ impl ComWorkerClient {
         cache["running"] = json!(false);
         cache["obs_seq"] = json!(cache["obs_seq"].as_u64().unwrap_or(0) + 1);
     }
+    pub fn refresh_status_if_stale(&self,max_age:Duration) {
+        let mut state=match self.state.try_lock() {Ok(state)=>state,Err(_)=>return};
+        if state.worker.is_none() {return;}
+        {
+            let mut last=self.last_status_at.lock().unwrap();
+            if last.map_or(false,|at|at.elapsed()<max_age) {return;}
+            *last=Some(Instant::now());
+        }
+        std::thread::scope(|scope|scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("status runtime")
+                .block_on(self.request_locked(&mut state,"status",json!({})))
+        }).join().expect("status thread"));
+    }
     pub async fn start(&self) -> Outcome { self.request("ping", json!({})).await }
     pub async fn shutdown(&self) -> Outcome { self.request("shutdown", json!({})).await }
     pub async fn request(&self, op: &str, params: Value) -> Outcome {
         let mut state = self.state.lock().await;
+        self.request_locked(&mut state,op,params).await
+    }
+    async fn request_locked(&self,state:&mut State,op:&str,params:Value)->Outcome {
         if state.worker.is_none() {
             match self.spawn() { Ok(w) => state.worker = Some(w), Err(()) => return (ActionStatus::Failed,"com_worker_spawn_failed".into(),ControlValue::Null) }
         }
@@ -123,15 +140,18 @@ impl ComWorkerClient {
             let seq = cache["obs_seq"].as_u64().unwrap_or(0) + 1;
             let epoch = cache["connection_epoch"].clone();
             *cache = response["observation"].clone();
-            cache["backend"] = json!("native"); cache["connected"] = json!(op != "shutdown");
+            cache["backend"] = json!("native"); cache["connected"] = json!(op != "shutdown" && response["observation"]["running"].as_bool().unwrap_or(false));
+            if op=="status" && status!=ActionStatus::Completed {cache["connected"]=json!(false);cache["running"]=json!(false);}
             cache["obs_seq"] = json!(seq); cache["connection_epoch"] = epoch;
             cache.clone()
         };
+        *self.last_status_at.lock().unwrap()=Some(Instant::now());
         if op == "shutdown" { state.worker.take(); }
         (status,response["reason"].as_str().unwrap().into(),control(observed))
     }
 }
 impl NativePresentationBackend for ComWorkerClient {
+    fn refresh_observation(&self) {self.refresh_status_if_stale(Duration::from_millis(300));}
     fn observation(&self) -> Value { self.cached.lock().unwrap().clone() }
     fn execute(&self, action: &str, desired: &ControlValue) -> Outcome {
         // The existing hook is synchronous and may run on a Tokio blocking pool.
@@ -155,6 +175,32 @@ mod tests {
         (client,router)
     }
     #[tokio::test]
+    async fn status_poll_detects_external_page_and_closed_app_without_queueing() {
+        let (client,router)=setup();
+        // Independent process changes its observation on each status poll, as a
+        // clicker then a closed PowerPoint would. No presentation command is sent.
+        let code=r#"import sys,json
+n=0
+for line in sys.stdin:
+ r=json.loads(line);n+=1
+ o=dict(deck_id='demo',bound_deck_id='demo',page=7,step=2,total_pages=20,running=n==1)
+ print(json.dumps(dict(id=r['id'],ok=True,status='completed',reason='',observation=o)),flush=True)
+"#;
+        let mut child=Command::new(&client.config.python_exe).args(["-u","-c",code]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let stdout=child.stdout.take().unwrap();let (tx,rx)=mpsc::channel();
+        let reader=std::thread::spawn(move || {for line in BufReader::new(stdout).split(b'\n') {if tx.send(line.map_err(|_|())).is_err() {break;}}});
+        client.state.lock().await.worker=Some(Worker {child,responses:rx,reader:Some(reader)});
+        let guard=client.state.lock().await;
+        let started=Instant::now();client.refresh_status_if_stale(Duration::ZERO);assert!(started.elapsed()<Duration::from_millis(80));
+        drop(guard);
+        let observed=router.observation();assert_eq!(observed["page"],7);assert_eq!(observed["connected"],true);
+        let seq=observed["obs_seq"].as_u64().unwrap();
+        assert_eq!(router.observation()["obs_seq"],seq,"status throttle");
+        *client.last_status_at.lock().unwrap()=None;
+        let observed=router.observation();assert_eq!(observed["running"],false);assert_eq!(observed["connected"],false);
+        assert!(observed["obs_seq"].as_u64().unwrap()>seq);
+    }
+    #[tokio::test]
     async fn mock_router_state_and_shutdown() {
         let (client,router) = setup();
         for (op,p) in [("bind_deck",json!({"deck_id":"demo"})),("goto",json!({"page":3,"step":2})),("next",json!({})),("status",json!({}))] {
@@ -162,7 +208,13 @@ mod tests {
         }
         assert_eq!(router.observation()["page"],4);
         assert_eq!(router.observation()["bound_deck_id"],"demo");
-        assert_eq!(router.observation()["obs_seq"],4);
+        assert!(router.observation()["obs_seq"].as_u64().unwrap()>=4);
+        let before=router.observation();
+        let result=router.execute_manual("bind_deck",&control(json!({"deck_id":"second"})));
+        let after:Value=serde_json::from_str(&result.2.to_canonical_json()).unwrap();
+        assert_eq!(after,router.observation());
+        assert!(after["connection_epoch"].as_u64()>before["connection_epoch"].as_u64());
+        assert!(after["obs_seq"].as_u64()>before["obs_seq"].as_u64());
         assert_eq!(client.shutdown().await.0,ActionStatus::Completed);
         assert!(!router.observation()["connected"].as_bool().unwrap());
     }
@@ -171,14 +223,14 @@ mod tests {
         let (client,router) = setup();
         assert_eq!(router.execute_manual("bind_deck",&control(json!({"deck_id":"demo"}))).0,ActionStatus::Completed);
         let result = router.execute_manual("next",&control(json!({"delay_ms":2000})));
-        assert_eq!(result.0,ActionStatus::Unknown); assert_eq!(result.1,"com_worker_timeout"); assert_eq!(result.2,ControlValue::Null);
+        assert_eq!(result.0,ActionStatus::Unknown); assert_eq!(result.1,"com_worker_timeout"); assert_eq!(serde_json::from_str::<Value>(&result.2.to_canonical_json()).unwrap()["connected"],false);
         assert_eq!(router.execute_manual("status",&control(json!({}))).0,ActionStatus::Completed);
         assert_eq!(router.observation()["page"],Value::Null);
-        assert_eq!(router.observation()["connection_epoch"],2);
+        assert!(router.observation()["connection_epoch"].as_u64().unwrap()>=2);
         let result = router.execute_manual("crash",&control(json!({})));
         assert_eq!(result.0,ActionStatus::Unknown); assert_eq!(result.1,"com_worker_exited");
         assert_eq!(router.execute_manual("ping",&control(json!({}))).0,ActionStatus::Completed);
-        assert_eq!(router.observation()["connection_epoch"],3);
+        assert!(router.observation()["connection_epoch"].as_u64().unwrap()>=3);
         assert_eq!(client.shutdown().await.0,ActionStatus::Completed);
     }
 }

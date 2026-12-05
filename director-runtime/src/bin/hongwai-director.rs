@@ -46,7 +46,7 @@ mod entry {
         let mut router=DirectorPresentationRouter::new(html.clone(),native);router.ack_timeout=ack_timeout;
         let app=Arc::new(DirectorApp::open(&config["state-dir"],pool,Arc::new(||Ok(hongwai_director::enumerate_windows_outputs().unwrap_or_default())),Arc::new(router),policy.clone()).map_err(|_|())?);
         std::fs::create_dir_all(&config["deck-root"]).map_err(|_|())?;
-        let mut decks=DeckServer::start(&config["deck-root"],deck).await.map_err(|_|())?;
+        let mut decks=DeckServer::start_with_control_port(&config["deck-root"],deck,bind.port()).await.map_err(|_|())?;
         let (expiry_tx,expiry_rx)=tokio::sync::oneshot::channel();
         let expiry=tokio::spawn(DirectorApp::run_expiry(app.authority.clone(),expiry_rx));
         let mut server=TransportServer::start(TransportConfig {bind_addr:bind,..Default::default()},policy,app,html).await.map_err(|_|())?;

@@ -162,12 +162,21 @@ impl ReceiverBackend for RustDeskDllBackend {
         Ok(())
     }
     fn stop_session(&self, id: u64) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = sessions.remove(&id) {
-            let result = unsafe { (self.destroy)(session.handle as *mut c_void) };
-            // destroy's CallbackGate has now drained all in-flight callbacks.
-            drop(session.context);
-            if result != 0 { return Err("dll_destroy_failed".into()); }
+        let session=self.sessions.lock().unwrap_or_else(|e|e.into_inner()).remove(&id);
+        if let Some(session)=session {
+            let destroy=self.destroy;
+            let (tx,rx)=std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let result=unsafe {destroy(session.handle as *mut c_void)};
+                // On failure upstream may retain callbacks; retain their context too.
+                if result==0 {drop(session.context);} else {std::mem::forget(session.context);}
+                let _=tx.send(result);
+            });
+            match rx.recv_timeout(std::time::Duration::from_millis(1500)) {
+                Ok(0)=>{},
+                Ok(_)=>return Err("dll_destroy_failed".into()),
+                Err(_)=>{eprintln!("receiver cleanup timed out");return Err("dll_destroy_timeout".into());}
+            }
         }
         Ok(())
     }

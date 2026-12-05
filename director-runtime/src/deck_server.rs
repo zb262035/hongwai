@@ -8,6 +8,9 @@ impl RunningDeckServer {pub async fn shutdown(&mut self)->io::Result<()> {let _=
 impl Drop for RunningDeckServer {fn drop(&mut self) {let _=self.stop.send(true);if let Some(t)=self.task.take() {t.abort();}}}
 impl DeckServer {
     pub async fn start(root:impl Into<PathBuf>,addr:SocketAddr)->io::Result<RunningDeckServer> {
+        Self::start_with_control_port(root,addr,35890).await
+    }
+    pub async fn start_with_control_port(root:impl Into<PathBuf>,addr:SocketAddr,control_port:u16)->io::Result<RunningDeckServer> {
         if !addr.ip().is_loopback() {return Err(io::Error::other("loopback_required"));}
         let root=std::fs::canonicalize(root.into())?;
         let listener=TcpListener::bind(addr).await?;let addr=listener.local_addr()?;
@@ -15,7 +18,7 @@ impl DeckServer {
         let task=tokio::spawn(async move {let mut tasks=JoinSet::new();loop {tokio::select! {
             _=rx.changed()=>break,
             Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
-            pair=listener.accept()=>{let (stream,_)=match pair {Ok(p)=>p,Err(_)=>break};let permit=match permits.clone().try_acquire_owned() {Ok(p)=>p,Err(_)=>continue};let root=root.clone();tasks.spawn(async move {let _permit=permit;let _=tokio::time::timeout(Duration::from_secs(5),serve(stream,root)).await;});}
+            pair=listener.accept()=>{let (stream,_)=match pair {Ok(p)=>p,Err(_)=>break};let permit=match permits.clone().try_acquire_owned() {Ok(p)=>p,Err(_)=>continue};let root=root.clone();tasks.spawn(async move {let _permit=permit;let _=tokio::time::timeout(Duration::from_secs(5),serve(stream,root,control_port)).await;});}
         }}tasks.abort_all();while tasks.join_next().await.is_some() {}});
         Ok(RunningDeckServer {addr,stop,task:Some(task)})
     }
@@ -41,14 +44,14 @@ fn file(root:&Path,url:&str)->Result<(Vec<u8>,&'static str),u16> {
     let metadata=std::fs::metadata(&target).map_err(|_|404u16)?;if metadata.len()>32*1024*1024 {return Err(413);}
     Ok((std::fs::read(target).map_err(|_|404u16)?,mime))
 }
-async fn serve(mut stream:TcpStream,root:PathBuf)->io::Result<()> {
+async fn serve(mut stream:TcpStream,root:PathBuf,control_port:u16)->io::Result<()> {
     let mut bytes=Vec::new();let mut chunk=[0;1024];
     while !bytes.windows(4).any(|w|w==b"\r\n\r\n") {let n=stream.read(&mut chunk).await?;if n==0 {return Ok(());}bytes.extend_from_slice(&chunk[..n]);if bytes.len()>16384 {return Ok(());}}
     // Only parse the request line. No request header is retained, logged or forwarded.
     let line=bytes.split(|b|*b==b'\n').next().unwrap_or_default();let line=String::from_utf8_lossy(line);let mut parts=line.split_whitespace();let method=parts.next().unwrap_or("");let path=parts.next().unwrap_or("");
     let head=method=="HEAD";
     let (status,body,mime)=if !matches!(method,"GET"|"HEAD") {(405,vec![],"text/plain")} else {let path=path.to_owned();match tokio::task::spawn_blocking(move||file(&root,&path)).await {Ok(Ok((b,m)))=>(200,b,m),Ok(Err(s))=>(s,vec![],"text/plain"),Err(_)=>(500,vec![],"text/plain")}};
-    let headers=format!("HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nContent-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws://127.0.0.1:35890 ws://localhost:35890; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nAllow: GET, HEAD\r\nConnection: close\r\n\r\n",body.len());
+    let headers=format!("HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nContent-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws://127.0.0.1:{control_port} ws://localhost:{control_port}; frame-ancestors 'none'\r\nAllow: GET, HEAD\r\nConnection: close\r\n\r\n",body.len());
     stream.write_all(headers.as_bytes()).await?;if !head {stream.write_all(&body).await?;}stream.shutdown().await
 }
 
@@ -84,6 +87,16 @@ mod tests {
             assert!(headers.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
             (headers.split_whitespace().nth(1).unwrap().parse().unwrap(), headers.into(), body.into())
         }).await.expect("bounded deck request")
+    }
+    #[tokio::test]
+    async fn custom_control_port_in_csp() {
+        let root=DeckRoot::new();
+        std::fs::write(root.0.join("demo/index.html"),"deck").unwrap();
+        let mut server=DeckServer::start_with_control_port(&root.0,([127,0,0,1],0).into(),41234).await.unwrap();
+        let (_,headers,_)=request(server.addr,"GET","/decks/demo/index.html",false).await;
+        let csp=headers.lines().find(|line|line.starts_with("Content-Security-Policy:")).unwrap();
+        assert_eq!(csp,"Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws://127.0.0.1:41234 ws://localhost:41234; frame-ancestors 'none'");
+        server.shutdown().await.unwrap();
     }
     #[tokio::test]
     async fn serves_allowlisted_assets_and_head_without_reflecting_cookies() {

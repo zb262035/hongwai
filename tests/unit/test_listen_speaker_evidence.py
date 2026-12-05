@@ -93,6 +93,60 @@ class ListenSpeakerEvidenceTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertIsNone(m._cached_fence)
 
+    def test_browser_and_server_share_fence_refresher_lifecycle(self):
+        import threading
+        from types import SimpleNamespace
+        m = self.listener
+        m._state_lock = threading.Lock()
+        m._browser_listening = False
+        published = threading.Event()
+        client = Mock()
+        client.fetch_fence.return_value = {'fence_id': 'browser'}
+        m._presentation_router = SimpleNamespace(client=client)
+        m._cached_fence = None
+        m._cached_fence_lock = threading.Lock()
+        m._fence_refresher_stop = threading.Event()
+        m._fence_refresher_wake = threading.Event()
+        m._fence_refresher_thread = None
+        m._server_listening = False
+        m._server_lock = threading.Lock()
+        m._pres_auto_lock = threading.Lock()
+        m._server_stream = m._server_thread = m._dispatch_thread = None
+        m._dispatch_gen = 0
+        m._auto_start_presentation = Mock()
+        refresh = m.refresh_fence_cache
+        def observed_refresh(**kwargs):
+            result = refresh(**kwargs)
+            published.set()
+            return result
+        m.refresh_fence_cache = observed_refresh
+        try:
+            self.assertTrue(m.start_listen())
+            self.assertTrue(published.wait(2))
+            thread = m._fence_refresher_thread
+            self.assertTrue(thread.is_alive())
+            self.assertEqual(m._cached_fence['fence_id'], 'browser')
+            def start_server():
+                m._server_listening = True
+                return True, 'Server listening started'
+            with patch.object(m, '_do_start_server_listen', side_effect=start_server):
+                self.assertTrue(m.start_server_listen()[0])
+            self.assertTrue(m.stop_server_listen()[0])
+            self.assertTrue(m.browser_listening)
+            self.assertIs(m._fence_refresher_thread, thread)
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(m._fence_refresher_stop.is_set())
+            self.assertEqual(m._cached_fence['fence_id'], 'browser')
+            m.stop_listen()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertIsNone(m._cached_fence)
+        finally:
+            m.browser_listening = m._server_listening = False
+            m._sync_fence_refresher()
+            if m._fence_refresher_thread:
+                m._fence_refresher_thread.join(2)
+
     def test_speaker_callback_receives_capture_fence(self):
         callback = Mock()
         self.listener._on_speaker_decision = callback

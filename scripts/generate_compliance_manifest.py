@@ -27,20 +27,56 @@ def digest(relative):
     return hashlib.sha256(safe_path(relative).read_bytes()).hexdigest()
 
 
-def source_tree_digest(repo_rel, *, exclude=()) -> tuple[int, str]:
+def tracked_entries(repo_rel):
     repo = safe_path(repo_rel)
+    if not repo.is_dir() or not (repo / '.git').exists():
+        raise ValueError('Missing checked-out repository')
     listing = subprocess.check_output(
-        ['git', '--no-optional-locks', '-C', str(repo), 'ls-files', '-z'])
+        ['git', '--no-optional-locks', '-C', str(repo), 'ls-files', '-s', '-z'])
+    entries = []
+    for entry in listing.decode('utf-8').split('\0'):
+        if not entry:
+            continue
+        metadata, path = entry.split('\t', 1)
+        mode, oid, stage = metadata.split()
+        if stage != '0':
+            raise ValueError('Unmerged source entry')
+        entries.append((path, mode, oid))
+    return sorted(entries)
+
+
+def list_nested_git_repos() -> list[str]:
+    repos = []
+    def visit(repo):
+        repos.append(repo)
+        for path, mode, _ in tracked_entries(repo):
+            if mode == '160000':
+                visit((Path(repo) / path).as_posix())
+    visit('.')
+    # rustdesk-p0 is an independently maintained nested repository.
+    if 'rustdesk-p0' not in repos:
+        visit('rustdesk-p0')
+    return repos
+
+
+def source_tree_digest(repo_rel, *, exclude=()) -> tuple[int, str]:
     hasher = hashlib.sha256()
     count = 0
-    for relative in sorted(set(listing.decode('utf-8').split('\0')) - {''} - set(exclude)):
-        path = safe_path((Path(repo_rel) / relative).as_posix())
-        if not path.is_file():
-            if path.is_dir():  # Submodule gitlinks have no file contents here.
-                continue
-            raise ValueError('Missing tracked source file')
-        hasher.update(relative.encode('utf-8') + b'\0' + path.read_bytes() + b'\0')
-        count += 1
+    for relative, mode, oid in tracked_entries(repo_rel):
+        if relative in exclude:
+            continue
+        nested = (Path(repo_rel) / relative).as_posix()
+        if mode == '160000':
+            hasher.update(b'submodule\0' + relative.encode('utf-8') + b'\0' + oid.encode('utf-8') + b'\0')
+            child_count, child_hash = source_tree_digest(nested)
+            hasher.update(child_hash.encode('ascii') + b'\0')
+            count += child_count
+        else:
+            path = safe_path(nested)
+            if not path.is_file():
+                raise ValueError('Missing tracked source file')
+            hasher.update(b'file\0' + relative.encode('utf-8') + b'\0' + path.read_bytes() + b'\0')
+            count += 1
     return count, hasher.hexdigest()
 
 
@@ -70,6 +106,7 @@ def generate_manifest():
     rust = 'rustdesk-p0'
     workspace_count, workspace_hash = source_tree_digest('.', exclude=('docs/p4/compliance-manifest.json',))
     rust_count, rust_hash = source_tree_digest(rust)
+    hbb_count, hbb_hash = source_tree_digest(rust + '/libs/hbb_common')
     changed = git(rust, 'diff', '--name-only', BASE, '--').splitlines()
     obligations = ('AGPL-3.0: dynamic loading of librustdesk.dll does NOT avoid AGPL-3.0 obligations; '
                    'full rustdesk-p0 + libs/hbb_common + director + director-runtime source, patches, '
@@ -88,6 +125,8 @@ def generate_manifest():
                        'dirty': bool(git(rust, 'status', '--porcelain')), 'branch': git(rust, 'rev-parse', '--abbrev-ref', 'HEAD'),
                        'head_commit': git(rust, 'rev-parse', 'HEAD'), 'license': 'AGPL-3.0',
                        'license_sha256': {p: digest(rust + '/' + p) for p in ('LICENCE', 'LICENSE') if safe_path(rust + '/' + p).is_file()},
+                       'hbb_common_source_file_count': hbb_count, 'hbb_common_source_tree_sha256': hbb_hash,
+                       'hbb_common_dirty': bool(git(rust + '/libs/hbb_common', 'status', '--porcelain')),
                        'hbb_common_commit': git(rust + '/libs/hbb_common', 'rev-parse', 'HEAD'),
                        'diff_base_commit': BASE, 'modified_file_count': len(changed), 'modified_files': changed,
                        'diff_scope': 'tracked working tree versus base; untracked files excluded; not a source archive',
@@ -118,8 +157,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         output = safe_path(args.output)
-        if args.require_clean and git('.', 'status', '--porcelain', '--', '.', ':!docs/p4/compliance-manifest.json'):
-            raise ValueError('Uncommitted source changes')
+        if args.require_clean:
+            for repo in list_nested_git_repos():
+                if git(repo, 'status', '--porcelain'):
+                    raise ValueError('Uncommitted source changes')
         manifest = generate_manifest()
         if args.verify:
             if json.loads(output.read_text(encoding='utf-8')) != manifest:

@@ -503,47 +503,47 @@ class PPTManager:
                     return False, "no_presentation_window"
                 if not target["has_slideshow"] or int(view.Slide.SlideIndex) != page:
                     view.GotoSlide(page)
-                if click == 0 and target["has_slideshow"]:
-                    try:
-                        current = int(view.GetClickIndex())
-                    except Exception:
-                        current = None
-                    if current != 0:
+                requested_click = click
+                if target["has_slideshow"]:
+                    if requested_click > 0:
                         try:
-                            view.GotoClick(0)
+                            click_count = int(view.GetClickCount())
                         except Exception:
+                            click_count = None
+                        if click_count is not None and requested_click > click_count:
+                            return False, "click_out_of_range"
+                        try:
+                            view.GotoClick(requested_click)
+                        except Exception:
+                            # Relative advancement requires an observed starting step.
                             try:
-                                view.GotoSlide(page)
+                                current = int(view.GetClickIndex())
                             except Exception:
-                                return False, "step_reset_failed"
-                        try:
-                            if int(view.GetClickIndex()) != 0:
-                                return False, "step_reset_failed"
-                        except Exception:
-                            return False, "step_unverified"
-                if click and target["has_slideshow"]:
-                    try:
-                        click = min(click, int(view.GetClickCount()))
-                    except Exception:
-                        pass
-                    try:
-                        view.GotoClick(click)
-                    except Exception:
-                        # Relative advancement requires an observed starting step.
+                                return False, "step_unverified"
+                            if current > requested_click:
+                                return False, "goto_click_unavailable"
+                            for _ in range(requested_click - current):
+                                view.Next()
+                    else:
                         try:
                             current = int(view.GetClickIndex())
                         except Exception:
-                            return False, "click_index_unavailable"
-                        if current > click:
-                            return False, "goto_click_unavailable"
-                        for _ in range(click - current):
-                            view.Next()
-                if click > 0 and target["has_slideshow"]:
+                            current = None
+                        if current != 0:
+                            try:
+                                view.GotoClick(0)
+                            except Exception:
+                                try:
+                                    view.GotoSlide(page)
+                                except Exception:
+                                    return False, "step_reset_failed"
+                    # Every slideshow jump must confirm the requested animation step.
                     try:
-                        if int(view.GetClickIndex()) != click:
-                            return False, "step_position_failed"
+                        actual = int(view.GetClickIndex())
                     except Exception:
                         return False, "step_unverified"
+                    if actual != requested_click:
+                        return False, "step_reset_failed" if requested_click == 0 else "step_position_failed"
                 self._note_cmd_page(page)
                 return True, f"Jump sent to slide {page}, step {click}"
             except Exception as exc:

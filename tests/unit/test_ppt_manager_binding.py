@@ -88,6 +88,39 @@ class BindingTests(unittest.TestCase):
             self.assertEqual(router._last_receipt.status, ActionStatus.UNKNOWN)
             self.assertEqual(router._last_receipt.reason, 'step_unverified')
 
+    def test_out_of_range_never_clamps_or_advances(self):
+        self.m.bind_deck(canonical_deck_id(self.a)[0])
+        view = self.aw.View
+        view.GetClickCount.return_value = 0
+        self.assertEqual(self.m.goto_state(3, 2), (False, 'click_out_of_range'))
+        view.GotoClick.assert_not_called()
+        view.Next.assert_not_called()
+
+    def test_every_success_verifies_step(self):
+        self.m.bind_deck(canonical_deck_id(self.a)[0])
+        view = self.aw.View
+        for click in (0, 2):
+            with self.subTest(click=click):
+                view.GetClickIndex.reset_mock()
+                view.GetClickIndex.return_value = click
+                self.assertTrue(self.m.goto_state(3, click)[0])
+                view.GetClickIndex.assert_called()
+        # A step-zero precheck cannot substitute for the final observation.
+        view.GetClickIndex.side_effect = [0, 1]
+        self.assertEqual(self.m.goto_state(3, 0), (False, 'step_reset_failed'))
+
+    def test_router_fallback_unreadable_is_unknown(self):
+        from app.control import ControlAuthority, ActionStatus
+        from app.managers.presentation_router import PresentationRouter
+        self.m.bind_deck(canonical_deck_id(self.a)[0])
+        self.aw.View.GotoClick.side_effect = RuntimeError('unsupported')
+        self.aw.View.GetClickIndex.side_effect = RuntimeError('unreadable')
+        router = PresentationRouter(self.m, None, ControlAuthority(armed=True))
+        router.select('native')
+        self.assertEqual(router.execute('goto', 3, 2), (False, 'step_unverified'))
+        self.assertEqual(router._last_receipt.status, ActionStatus.UNKNOWN)
+        self.aw.View.Next.assert_not_called()
+
     def actions(self, m):
         return [lambda: m.jump_to_page(3), m.next_step, m.prev_step,
                 lambda: m.goto_state(3, 2), lambda: m.place_slideshow_on_rect(0, 0, 800, 600)]
@@ -193,7 +226,7 @@ class BindingTests(unittest.TestCase):
         self.aw.View.GetClickIndex.side_effect = RuntimeError('unsupported')
         self.assertIsNone(self.m.get_status()['click_index'])
         self.aw.View.GotoClick.side_effect = RuntimeError('unsupported')
-        self.assertEqual(self.m.goto_state(2, 3), (False, 'click_index_unavailable'))
+        self.assertEqual(self.m.goto_state(2, 3), (False, 'step_unverified'))
         self.aw.View.Next.assert_not_called()
 
     def test_single_saved_legacy_and_empty(self):

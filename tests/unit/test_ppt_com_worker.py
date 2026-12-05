@@ -67,6 +67,26 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual((response['ok'], response['status'], response['reason']),
                          (False, 'unknown', 'step_unverified'))
 
+    def test_real_manager_fallback_unreadable_is_unknown_over_rpc(self):
+        code = """
+from tests.unit.test_ppt_manager_binding import BindingTests, canonical_deck_id
+from scripts import ppt_com_worker as w
+fixture = BindingTests()
+fixture.setUp()
+fixture.m.bind_deck(canonical_deck_id(fixture.a)[0])
+fixture.aw.View.GotoClick.side_effect = RuntimeError('unsupported')
+fixture.aw.View.GetClickIndex.side_effect = RuntimeError('unreadable')
+w.MockDeck.execute = lambda self, op, params: fixture.m.goto_state(params['page'], params['click'])
+w.main()
+"""
+        result = subprocess.run([PYTHON, '-c', code, '--mock'], cwd=ROOT,
+            input=b'{"id":"u","op":"goto","params":{"page":3,"click":2}}\n',
+            capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        response = json.loads(result.stdout)
+        self.assertEqual((response['ok'], response['status'], response['reason']),
+                         (False, 'unknown', 'step_unverified'))
+
     def test_eof_clean_exit(self):
         self.rpc("ping")
         self.child.stdin.close()

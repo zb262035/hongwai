@@ -81,6 +81,53 @@ class ComplianceManifestTests(unittest.TestCase):
             with patch.object(module, 'git', side_effect=fake_git):
                 self.assertEqual(main(['--verify', '--require-clean']), expected)
 
+    def test_recursive_submodule_edits_change_both_digests(self):
+        import scripts.generate_compliance_manifest as module
+        self.assertEqual(module.list_nested_git_repos(),
+                         ['.', 'rustdesk-p0', 'rustdesk-p0/libs/hbb_common'])
+        original = safe_path('rustdesk-p0/libs/hbb_common/src/lib.rs')
+        previous = self.manifest['rustdesk_p0']
+        for edit in (b'first edit', b'second edit'):
+            proxy = MockSource(original)
+            proxy.read_bytes = lambda edit=edit: original.read_bytes() + edit
+            def substituted(path):
+                resolved = safe_path(path)
+                return proxy if resolved == original else resolved
+            with patch.object(module, 'safe_path', side_effect=substituted):
+                changed = generate_manifest()['rustdesk_p0']
+            for key in ('source_tree_sha256', 'hbb_common_source_tree_sha256'):
+                self.assertNotEqual(changed[key], previous[key])
+            self.assertEqual(changed['source_file_count'], previous['source_file_count'])
+            previous = changed
+
+    def test_missing_submodule_checkout_fails_closed(self):
+        import scripts.generate_compliance_manifest as module
+        missing = unittest.mock.Mock()
+        missing.is_dir.return_value = False
+        real_safe_path = module.safe_path
+        def substituted(path):
+            if path == 'rustdesk-p0/libs/hbb_common':
+                return missing
+            return real_safe_path(path)
+        with patch.object(module, 'safe_path', side_effect=substituted):
+            with self.assertRaises(ValueError):
+                source_tree_digest('rustdesk-p0')
+            with self.assertRaises(ValueError):
+                module.list_nested_git_repos()
+
+    def test_require_clean_checks_every_nested_repo(self):
+        import scripts.generate_compliance_manifest as module
+        real_git = module.git
+        for dirty_repo in ('rustdesk-p0', 'rustdesk-p0/libs/hbb_common'):
+            for status in (' M src/lib.rs', '?? untracked.txt'):
+                with self.subTest(repo=dirty_repo, status=status):
+                    def fake_git(repo, *args):
+                        if args[:2] == ('status', '--porcelain'):
+                            return status if repo == dirty_repo else ''
+                        return real_git(repo, *args)
+                    with patch.object(module, 'git', side_effect=fake_git):
+                        self.assertEqual(main(['--verify', '--require-clean']), 1)
+
     def test_complete_lock_inventory(self):
         packages = self.manifest['director_runtime']['locked_crates']
         text = (ROOT / 'director-runtime/Cargo.lock').read_text(encoding='utf-8')

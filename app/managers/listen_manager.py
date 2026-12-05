@@ -90,6 +90,7 @@ class ListenManager:
         self._cached_fence_lock = threading.Lock()
         self._fence_refresher_stop = threading.Event()
         self._fence_refresher_thread = None
+        self._fence_refresher_wake = threading.Event()
         self._vp_manager = voiceprint_manager
         self._serial_manager = serial_manager
         self._ir_manager = ir_code_manager
@@ -200,7 +201,10 @@ class ListenManager:
     def _fence_refresher_loop(self, stop):
         while not stop.is_set():
             self.refresh_fence_cache(_stop=stop)
-            stop.wait(1.0)
+            wake = getattr(self, "_fence_refresher_wake", stop)
+            wake.wait(1.0)
+            if wake is not stop:
+                wake.clear()
 
     def _start_fence_refresher(self):
         router = getattr(self, '_presentation_router', None)
@@ -215,6 +219,25 @@ class ListenManager:
             target=self._fence_refresher_loop, args=(self._fence_refresher_stop,),
             name='fence-refresher', daemon=True)
         self._fence_refresher_thread.start()
+
+    def _stop_fence_refresher(self):
+        self._fence_refresher_stop.set()
+        wake = getattr(self, '_fence_refresher_wake', None)
+        if wake is not None:
+            wake.set()
+        with self._cached_fence_lock:
+            self._cached_fence = None
+
+    def _sync_fence_refresher(self):
+        active = bool(getattr(self, 'browser_listening', False)
+                      or getattr(self, '_server_listening', False))
+        router = getattr(self, '_presentation_router', None)
+        remote = getattr(self, '_remote_ir_authorizer', None)
+        if active and (getattr(router, 'client', None) or getattr(remote, 'client', None)):
+            self._start_fence_refresher()
+            self._fence_refresher_wake.set()
+        elif not active:
+            self._stop_fence_refresher()
 
     def _capture_control_fence(self, ttl_ms=5000):
         captured_at = time.monotonic()
@@ -512,12 +535,14 @@ class ListenManager:
 
     def start_listen(self):
         self.browser_listening = True
+        self._sync_fence_refresher()
         self.log("Listening started")
         return True
 
     def stop_listen(self):
         # 只停浏览器/WS 通道，不影响服务器麦克风采集
         self.browser_listening = False
+        self._sync_fence_refresher()
         self.log("Listening stopped")
         return True
 
@@ -1389,10 +1414,10 @@ class ListenManager:
         """Start capturing audio from the server's microphone."""
         with self._server_lock:
             ok, msg = self._do_start_server_listen()
+        self._sync_fence_refresher()
         if ok and msg != "Already server-listening":
             # 联动: 录音开起来即自动开演示模式 (PPT 已打开时; 闩内一次性,
             # 可在「PPT绑定」页手动关闭不被反抢)
-            self._start_fence_refresher()
             self._auto_start_presentation()
         return ok, msg
 
@@ -1454,11 +1479,9 @@ class ListenManager:
 
     def stop_server_listen(self):
         """Stop server-side audio capture."""
-        self._fence_refresher_stop.set()
-        with self._cached_fence_lock:
-            self._cached_fence = None
         with self._server_lock:
             self._server_listening = False
+            self._sync_fence_refresher()
             with self._pres_auto_lock:
                 self._pres_auto_latch = False  # 监听会话结束: 演示联动闩复位, 再开录音重新联动
             self._dispatch_gen += 1  # 作废当代 dispatcher: join 超时残留的旧线程自退

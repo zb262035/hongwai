@@ -16,12 +16,11 @@ struct State {
     total_pages:Option<u64>, state_seq:Option<u64>, last_ack:Option<String>,
     pending:HashMap<String,PendingAction>, next_action:u64,
 }
-type RouterNormalizer = Arc<dyn Fn(Value)->(Value,ReceiptPin)+Send+Sync>;
+pub type RouterNormalizer = Arc<dyn Fn(Value)->(Value,ReceiptPin)+Send+Sync>;
 pub struct DirectorHtmlBridge { state:Mutex<State>, ack_timeout:Duration, router_normalizer:Mutex<Option<RouterNormalizer>> }
 impl Default for DirectorHtmlBridge {fn default()->Self {Self {state:Mutex::new(State::default()),ack_timeout:Duration::from_secs(2),router_normalizer:Mutex::new(None)}}}
-fn wake(s:&mut State, reason:&str) {
-    let observed=value(s);
-    for (_,pending) in s.pending.drain() { let _=pending.tx.send(BridgeAck {status:ActionStatus::Unknown,reason:reason.into(),observed:observed.clone(),public_version:None,_pin:None}); }
+fn drain_pending(s:&mut State, reason:&str)->(Vec<PendingAction>,Value,String) {
+    (s.pending.drain().map(|(_,pending)|pending).collect(),value(s),reason.into())
 }
 fn value(s:&State)->Value { json!({"backend":"html","deck_id":s.deck_id,"bound_deck_id":s.bound_deck_id,
     "obs_seq":s.obs_seq,"connection_epoch":s.connection_epoch,"page":s.page,"step":s.step,
@@ -35,39 +34,67 @@ fn cv(v:Value)->ControlValue {
 }
 impl DirectorHtmlBridge {
     pub fn set_router_normalizer(&self,normalizer:RouterNormalizer) {*self.router_normalizer.lock().unwrap()=Some(normalizer);}
+    fn normalize_with_router(&self,raw:Value)->(Value,Option<(u64,u64)>,Option<ReceiptPin>) {
+        let normalizer=self.router_normalizer.lock().unwrap().clone();
+        match normalizer {
+            Some(f)=>{let (mapped,pin)=f(raw.clone());let version=(mapped["connection_epoch"].as_u64().unwrap(),mapped["obs_seq"].as_u64().unwrap());(raw,Some(version),Some(pin))},
+            None=>(raw,None,None),
+        }
+    }
+    fn notify_pending(&self,drained:Vec<PendingAction>,raw:Value,reason:String) {
+        for pending in drained {
+            let (observed,public_version,_pin)=self.normalize_with_router(raw.clone());
+            let _=pending.tx.send(BridgeAck {status:ActionStatus::Unknown,reason:reason.clone(),observed,public_version,_pin});
+        }
+    }
+    fn receipt(&self,status:ActionStatus,reason:&str,raw:Value)->BridgeAck {
+        let (observed,public_version,_pin)=self.normalize_with_router(raw);
+        BridgeAck {status,reason:reason.into(),observed,public_version,_pin}
+    }
+    fn finish_ack(ack:BridgeAck)->(ActionStatus,String,ControlValue) {
+        let mut observed=ack.observed;
+        if let Some(version)=ack.public_version {observed["_router_public_version"]=json!(version);}
+        (ack.status,ack.reason,cv(observed))
+    }
     pub fn observation(&self)->Value {value(&self.state.lock().unwrap())}
-    pub fn bind_deck(&self,id:&str) {let mut s=self.state.lock().unwrap(); if s.bound_deck_id.as_deref()!=Some(id) {wake(&mut s,"bridge_reconnected");s.bound_deck_id=Some(id.into());s.connection_epoch+=1;s.obs_seq+=1;}}
+    pub fn bind_deck(&self,id:&str) {
+        let drained={let mut s=self.state.lock().unwrap();if s.bound_deck_id.as_deref()==Some(id) {return;}
+            let drained=drain_pending(&mut s,"bridge_reconnected");s.bound_deck_id=Some(id.into());s.connection_epoch+=1;s.obs_seq+=1;drained};
+        self.notify_pending(drained.0,drained.1,drained.2);
+    }
     pub async fn execute(&self,action:&str,page:Option<u64>,click:Option<u64>,timeout:Duration)->(ActionStatus,String,ControlValue) {
         self.execute_until(action,page,click,tokio::time::Instant::now()+timeout).await
     }
     pub async fn execute_until(&self,action:&str,page:Option<u64>,click:Option<u64>,deadline:tokio::time::Instant)->(ActionStatus,String,ControlValue) {
         let effective_deadline=deadline.min(tokio::time::Instant::now()+self.ack_timeout);
-        if tokio::time::Instant::now()>=effective_deadline {return (ActionStatus::Unknown,"ack_timeout".into(),cv(self.observation()));}
+        if tokio::time::Instant::now()>=effective_deadline {return Self::finish_ack(self.receipt(ActionStatus::Unknown,"ack_timeout",self.observation()));}
         let (id,rx)={
             let mut s=self.state.lock().unwrap();
             let fail=if s.outbound.is_none() {Some("bridge_disconnected")} else if s.bound_deck_id.is_none() || s.bound_deck_id!=s.deck_id {Some("deck_mismatch")} else {None};
-            if let Some(reason)=fail {return (ActionStatus::Failed,reason.into(),cv(value(&s)));}
+            if let Some(reason)=fail {let raw=value(&s);drop(s);return Self::finish_ack(self.receipt(ActionStatus::Failed,reason,raw));}
             s.next_action+=1;let id=format!("html-{}",s.next_action);
             let (tx,rx)=oneshot::channel();
-            if tokio::time::Instant::now()>=effective_deadline {return (ActionStatus::Unknown,"ack_timeout".into(),cv(value(&s)));}
+            if tokio::time::Instant::now()>=effective_deadline {let raw=value(&s);drop(s);return Self::finish_ack(self.receipt(ActionStatus::Unknown,"ack_timeout",raw));}
             let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0),"expires_in_ms":effective_deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64});
-            if s.outbound.as_ref().unwrap().try_send(BridgeOutbound {message:Message::Text(cmd.to_string().into()),deadline:Some(effective_deadline)}).is_err() {return (ActionStatus::Failed,"bridge_unavailable".into(),cv(value(&s)));}
+            if s.outbound.as_ref().unwrap().try_send(BridgeOutbound {message:Message::Text(cmd.to_string().into()),deadline:Some(effective_deadline)}).is_err() {let raw=value(&s);drop(s);return Self::finish_ack(self.receipt(ActionStatus::Failed,"bridge_unavailable",raw));}
             let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,tx};
             s.pending.insert(id.clone(),pending);(id,rx)
         };
-        let ack=match tokio::time::timeout_at(effective_deadline,rx).await {Ok(Ok(a))=>a,_=>BridgeAck {status:ActionStatus::Unknown,reason:"ack_timeout".into(),observed:self.observation(),public_version:None,_pin:None}};
-        let mut s=self.state.lock().unwrap();s.pending.remove(&id);
-        let mut observed=ack.observed;
-        if let Some(version)=ack.public_version {observed["_router_public_version"]=json!(version);}
-        (ack.status,ack.reason,cv(observed))
+        let ack=match tokio::time::timeout_at(effective_deadline,rx).await {Ok(Ok(a))=>a,_=>self.receipt(ActionStatus::Unknown,"ack_timeout",self.observation())};
+        self.state.lock().unwrap().pending.remove(&id);
+        Self::finish_ack(ack)
     }
 }
 struct Disconnect<'a> {bridge:&'a DirectorHtmlBridge, epoch:u64}
-impl Drop for Disconnect<'_> {fn drop(&mut self) {let mut s=self.bridge.state.lock().unwrap();if s.socket_epoch==self.epoch {s.outbound=None;s.obs_seq+=1;wake(&mut s,"bridge_disconnected");}}}
+impl Drop for Disconnect<'_> {fn drop(&mut self) {
+    let drained={let mut s=self.bridge.state.lock().unwrap();if s.socket_epoch!=self.epoch {return;}s.outbound=None;s.obs_seq+=1;drain_pending(&mut s,"bridge_disconnected")};
+    self.bridge.notify_pending(drained.0,drained.1,drained.2);
+}}
 impl BridgeHandler for DirectorHtmlBridge {
     fn on_connected(&self,connection:BridgeConnection)->HandlerFuture<'_,()> {Box::pin(async move {
         let BridgeConnection {outbound,mut inbound}=connection;
-        let epoch={let mut s=self.state.lock().unwrap();wake(&mut s,"bridge_reconnected");s.connection_epoch+=1;s.obs_seq+=1;s.state_seq=None;s.deck_id=None;s.outbound=Some(outbound);s.socket_epoch+=1;s.socket_epoch};
+        let (epoch,drained)={let mut s=self.state.lock().unwrap();let drained=drain_pending(&mut s,"bridge_reconnected");s.connection_epoch+=1;s.obs_seq+=1;s.state_seq=None;s.deck_id=None;s.outbound=Some(outbound);s.socket_epoch+=1;(s.socket_epoch,drained)};
+        self.notify_pending(drained.0,drained.1,drained.2);
         let _disconnect=Disconnect {bridge:self,epoch};
         while let Some(Message::Text(text))=inbound.recv().await {
             let v:Value=match serde_json::from_str(&text) {Ok(v)=>v,Err(_)=>continue};
@@ -85,11 +112,9 @@ impl BridgeHandler for DirectorHtmlBridge {
                     if completed {update(&mut s,&v);}
                     s.last_ack=v["action_id"].as_str().map(str::to_owned);
                     let observed=value(&s);
-                    // Capture before delivering the ACK: the waiter may remain unpolled
-                    // while hundreds of newer status observations advance the live head.
-                    let capture=self.router_normalizer.lock().unwrap().as_ref().map(|f|f(observed.clone()));
-                    let (public_version,_pin)=match capture {Some((mapped,pin))=>(Some((mapped["connection_epoch"].as_u64().unwrap(),mapped["obs_seq"].as_u64().unwrap())),Some(pin)),None=>(None,None)};
-                    let _=pending.tx.send(BridgeAck {status:if completed {ActionStatus::Completed} else {ActionStatus::Failed},reason:reason.into(),observed,public_version,_pin});
+                    let reason=reason.to_owned();drop(s);
+                    let ack=self.receipt(if completed {ActionStatus::Completed} else {ActionStatus::Failed},&reason,observed);
+                    let _=pending.tx.send(ack);
                 }
             } else if v["state_seq"].as_u64().map_or(false,|seq|s.state_seq.map_or(true,|old|seq>old)) {
                 update(&mut s,&v);
@@ -97,7 +122,13 @@ impl BridgeHandler for DirectorHtmlBridge {
         }
     })}
 }
+pub struct NativeOutcome {pub status:ActionStatus,pub reason:String,pub observed:ControlValue,pub public_version:Option<(u64,u64)>,pub pin:Option<ReceiptPin>}
 pub trait NativePresentationBackend:Send+Sync {
+    fn set_router_normalizer(&self,_normalizer:RouterNormalizer) {}
+    fn execute_until_pinned(&self,action:&str,desired:&ControlValue,deadline:Instant)->NativeOutcome {
+        let (status,reason,observed)=self.execute_until(action,desired,deadline);
+        NativeOutcome {status,reason,observed,public_version:None,pin:None}
+    }
     fn observation(&self)->Value;
     fn refresh_observation(&self) {}
     fn execute_until(&self,action:&str,desired:&ControlValue,_deadline:Instant)->(ActionStatus,String,ControlValue) {self.execute(action,desired)}
@@ -130,14 +161,17 @@ impl DirectorPresentationRouter {
         let observation_state=Arc::new(Mutex::new(RouterObsState::default()));
         let backend=Arc::new(Mutex::new((PresentationBackend::None,0)));
         let state=observation_state.clone();let selection=backend.clone();
-        html.set_router_normalizer(Arc::new(move |raw|Self::capture_shared(&state,&selection,raw)));
+        let normalizer:RouterNormalizer=Arc::new(move |raw|Self::capture_shared(&state,&selection,raw));
+        html.set_router_normalizer(normalizer.clone());
+        if let Some(n)=&native {n.set_router_normalizer(normalizer);}
         Self {observation_state,html,native,backend,ack_timeout:Duration::from_secs(2)}
     }
     pub fn select_backend(&self,backend:PresentationBackend) {
-        // Match the ACK capture lock order: bridge, selection, observations.
-        let mut s=self.html.state.lock().unwrap();let mut b=self.backend.lock().unwrap();
-        if b.0!=backend {wake(&mut s,"bridge_reconnected");s.obs_seq+=1;b.0=backend;b.1+=1;}
-        drop(b);drop(s);let _=self.observation();
+        let drained={let mut b=self.backend.lock().unwrap();let mut s=self.html.state.lock().unwrap();
+            if b.0==backend {return;}
+            let drained=drain_pending(&mut s,"bridge_reconnected");s.obs_seq+=1;b.0=backend;b.1+=1;drained};
+        self.html.notify_pending(drained.0,drained.1,drained.2);
+        let _=self.observation();
     }
     pub fn bind_deck(&self,id:&str) {self.html.bind_deck(id);}
     #[cfg(test)]
@@ -201,6 +235,14 @@ impl DirectorPresentationRouter {
         mapped.as_object_mut().unwrap().remove("_router_public_version");
         (status,reason,cv(mapped))
     }
+    pub(crate) fn finalize_native(&self,outcome:NativeOutcome)->(ActionStatus,String,ControlValue) {
+        let NativeOutcome {status,reason,observed,public_version,pin:_pin}=outcome;
+        let observed=if let Some(version)=public_version {
+            let mut raw:Value=serde_json::from_str(&observed.to_canonical_json()).expect("native observation");
+            raw["_router_public_version"]=json!(version);cv(raw)
+        } else {observed};
+        self.normalize_outcome((status,reason,observed))
+    }
     fn run(&self,action:&str,desired:&ControlValue)->(ActionStatus,String,ControlValue) {
         self.run_until(action,desired,Instant::now()+self.ack_timeout)
     }
@@ -208,7 +250,10 @@ impl DirectorPresentationRouter {
         let backend=self.backend.lock().unwrap().0;
         let result=match backend {
             PresentationBackend::Html=>{let v:Value=serde_json::from_str(&desired.to_canonical_json()).unwrap();tokio::runtime::Handle::current().block_on(self.html.execute_until(action,v["page"].as_u64(),v["click"].as_u64().or_else(||v["step"].as_u64()),deadline.min(Instant::now()+self.ack_timeout).into()))}
-            PresentationBackend::Native=>self.native.as_ref().map_or((ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null),|n|n.execute_until(action,desired,deadline)),
+            PresentationBackend::Native=>if let Some(n)=&self.native {
+                let outcome=n.execute_until_pinned(action,desired,deadline);
+                return self.finalize_native(outcome);
+            } else {(ActionStatus::Failed,"native_unavailable".into(),ControlValue::Null)},
             PresentationBackend::None=>(ActionStatus::Failed,"presentation_unselected".into(),ControlValue::Null),
         };
         self.normalize_outcome(result)
@@ -256,6 +301,60 @@ mod tests {
         assert_eq!(result.1,"ack_timeout");let out=out.unwrap();assert_eq!(out.deadline,Some(deadline));
         let command:Value=serde_json::from_str(&out.message.into_text().unwrap()).unwrap();assert!(command["expires_in_ms"].as_u64().unwrap()<=30);
         assert!(bridge.state.lock().unwrap().pending.is_empty());
+    }
+    #[tokio::test]
+    async fn wake_disconnect_and_backend_switch_preserve_pinned_version_past_fifo_eviction() {
+        for mode in ["disconnect","switch","bind","reconnect"] {
+            let html=Arc::new(DirectorHtmlBridge::default());
+            let router=DirectorPresentationRouter::new(html.clone(),None);
+            router.select_backend(PresentationBackend::Html);
+            let (outbound,mut commands)=mpsc::channel(16);
+            {let mut s=html.state.lock().unwrap();s.outbound=Some(outbound);s.deck_id=Some("demo".into());s.bound_deck_id=Some("demo".into());s.connection_epoch=1;s.obs_seq+=1;}
+            router.observation();
+            let mut action=Box::pin(html.execute("next",None,None,Duration::from_secs(5)));
+            tokio::select! {_=&mut action=>panic!("premature receipt"),cmd=commands.recv()=>{cmd.unwrap();}}
+            let mut connection=None;
+            match mode {
+                "disconnect"=>drop(Disconnect {bridge:&html,epoch:0}),
+                "switch"=>router.select_backend(PresentationBackend::Native),
+                "bind"=>html.bind_deck("second"),
+                _=>{
+                    let (outbound,_)=mpsc::channel(16);let (input,inbound)=mpsc::channel(16);
+                    let task={let html=html.clone();tokio::spawn(async move {html.on_connected(BridgeConnection {outbound,inbound}).await})};
+                    while !html.state.lock().unwrap().pending.is_empty() {tokio::task::yield_now().await;}
+                    connection=Some((input,task));
+                }
+            }
+            let (key,exact)={let state=router.observation_state.lock().unwrap();assert_eq!(state.pinned.len(),1);let (key,(version,count))=state.pinned.iter().next().unwrap();assert_eq!(*count,1);(*key,*version)};
+            assert_ne!(exact.1,0,"{mode}");
+            let tag=if mode=="switch" {"native"} else {"html"};
+            for seq in 100..400 {router.normalize(json!({"backend":tag,"connection_epoch":10,"obs_seq":seq,"page":9}));}
+            let live={let state=router.observation_state.lock().unwrap();assert!(!state.history.contains_key(&key));(state.public_connection_epoch,state.public_obs_seq,state.last.clone())};
+            let result=router.normalize_outcome(action.await);
+            let receipt:Value=serde_json::from_str(&result.2.to_canonical_json()).unwrap();
+            assert_eq!(result.0,ActionStatus::Unknown);assert_eq!(receipt["connection_epoch"],exact.0,"{mode}");assert_eq!(receipt["obs_seq"],exact.1,"{mode}");
+            {let state=router.observation_state.lock().unwrap();assert_eq!((state.public_connection_epoch,state.public_obs_seq,state.last.clone()),live);assert!(state.pinned.is_empty());}
+            if let Some((input,task))=connection {drop(input);task.await.unwrap();}
+        }
+    }
+    #[tokio::test]
+    async fn native_outcome_preserves_pinned_version_past_fifo_eviction() {
+        use crate::com_worker::{ComWorkerClient,ComWorkerConfig};
+        let native=Arc::new(ComWorkerClient::new(ComWorkerConfig {mode:"mock".into(),..Default::default()}));
+        let router=DirectorPresentationRouter::new(Arc::new(DirectorHtmlBridge::default()),Some(native.clone()));
+        router.select_backend(PresentationBackend::Native);
+        assert_eq!(native.execute_until_pinned("bind_deck",&cv(json!({"deck_id":"demo"})),Instant::now()+Duration::from_secs(2)).status,ActionStatus::Completed);
+        let outcome=native.execute_until_pinned("goto",&cv(json!({"page":3})),Instant::now()+Duration::from_secs(2));
+        assert_eq!(outcome.status,ActionStatus::Completed);
+        let exact=outcome.public_version.unwrap();assert_ne!(exact.1,0);
+        let key=observation_key(&native.observation());
+        for seq in 100..400 {router.normalize(json!({"backend":"native","connection_epoch":10,"obs_seq":seq,"page":9}));}
+        let live={let state=router.observation_state.lock().unwrap();assert!(!state.history.contains_key(&key));assert_eq!(state.pinned[&key].0,exact);(state.public_connection_epoch,state.public_obs_seq,state.last.clone())};
+        let result=router.finalize_native(outcome);
+        let receipt:Value=serde_json::from_str(&result.2.to_canonical_json()).unwrap();
+        assert_eq!(receipt["page"],3);assert_eq!(receipt["connection_epoch"],exact.0);assert_eq!(receipt["obs_seq"],exact.1);
+        assert!(receipt.get("_router_public_version").is_none());
+        let state=router.observation_state.lock().unwrap();assert_eq!((state.public_connection_epoch,state.public_obs_seq,state.last.clone()),live);assert!(state.pinned.is_empty());
     }
     #[test]
     fn delayed_receipt_preserves_exact_mapping_past_fifo_eviction() {

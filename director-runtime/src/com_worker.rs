@@ -2,7 +2,7 @@
 use std::{io::{BufRead, BufReader, Read, Write}, path::PathBuf, process::{Child, Command, Stdio}, sync::{mpsc, Mutex}, time::{Duration,Instant}};
 use hongwai_director::{ActionStatus, ControlValue};
 use serde_json::{json, Value};
-use crate::presentation::NativePresentationBackend;
+use crate::presentation::{NativePresentationBackend,NativeOutcome,RouterNormalizer};
 
 type Outcome = (ActionStatus, String, ControlValue);
 #[derive(Clone, Debug)]
@@ -34,6 +34,7 @@ pub struct ComWorkerClient {
     config: ComWorkerConfig,
     state: tokio::sync::Mutex<State>,
     cached: Mutex<Value>,
+    normalizer:Mutex<Option<RouterNormalizer>>,
     last_status_at:Mutex<Option<Instant>>,
 }
 fn control(v: Value) -> ControlValue {
@@ -41,7 +42,7 @@ fn control(v: Value) -> ControlValue {
 }
 impl ComWorkerClient {
     pub fn new(config: ComWorkerConfig) -> Self {
-        Self { config, last_status_at:Mutex::new(None), state: tokio::sync::Mutex::new(State::default()), cached: Mutex::new(json!({
+        Self { config, normalizer:Mutex::new(None), last_status_at:Mutex::new(None), state: tokio::sync::Mutex::new(State::default()), cached: Mutex::new(json!({
             "backend":"native","connected":false,"obs_seq":0,"connection_epoch":0,
             "deck_id":null,"bound_deck_id":null,"page":null,"step":null,"total_pages":null,"running":false
         })) }
@@ -97,24 +98,39 @@ impl ComWorkerClient {
         let mut state=match tokio::time::timeout_at(deadline,self.state.lock()).await {
             Ok(state)=>state,Err(_)=>return (ActionStatus::Failed,"com_worker_queue_timeout".into(),ControlValue::Null),
         };
+        let outcome=self.request_locked(&mut state,op,params,deadline).await;
+        (outcome.status,outcome.reason,outcome.observed)
+    }
+    fn capture_outcome(&self,status:ActionStatus,reason:String,observed:Value)->NativeOutcome {
+        let normalizer=self.normalizer.lock().unwrap().clone();
+        let (observed,public_version,pin)=match normalizer {
+            Some(f)=>{let (mapped,pin)=f(observed);let version=(mapped["connection_epoch"].as_u64().unwrap(),mapped["obs_seq"].as_u64().unwrap());(mapped,Some(version),Some(pin))},
+            None=>(observed,None,None),
+        };
+        NativeOutcome {status,reason,observed:control(observed),public_version,pin}
+    }
+    pub async fn request_until_pinned(&self,op:&str,params:Value,deadline:tokio::time::Instant)->NativeOutcome {
+        let mut state=match tokio::time::timeout_at(deadline,self.state.lock()).await {
+            Ok(state)=>state,Err(_)=>return self.capture_outcome(ActionStatus::Failed,"com_worker_queue_timeout".into(),self.observation()),
+        };
         self.request_locked(&mut state,op,params,deadline).await
     }
-    async fn request_locked(&self,state:&mut State,op:&str,params:Value,deadline:tokio::time::Instant)->Outcome {
-        if tokio::time::Instant::now()>=deadline {return (ActionStatus::Failed,"com_worker_queue_timeout".into(),ControlValue::Null);}
+    async fn request_locked(&self,state:&mut State,op:&str,params:Value,deadline:tokio::time::Instant)->NativeOutcome {
+        if tokio::time::Instant::now()>=deadline {return self.capture_outcome(ActionStatus::Failed,"com_worker_queue_timeout".into(),self.observation());}
         if state.worker.is_none() {
             let config=self.config.clone();
             match tokio::time::timeout_at(deadline,tokio::task::spawn_blocking(move || Self::spawn(config))).await {
                 Ok(Ok(Ok(w)))=>{state.worker=Some(w);let mut cache=self.cached.lock().unwrap();cache["connection_epoch"]=json!(cache["connection_epoch"].as_u64().unwrap_or(0)+1);}
-                Err(_)=>return (ActionStatus::Failed,"com_worker_spawn_timeout".into(),ControlValue::Null),
-                _=>return (ActionStatus::Failed,"com_worker_spawn_failed".into(),ControlValue::Null),
+                Err(_)=>return self.capture_outcome(ActionStatus::Failed,"com_worker_spawn_timeout".into(),self.observation()),
+                _=>return self.capture_outcome(ActionStatus::Failed,"com_worker_spawn_failed".into(),self.observation()),
             }
         }
         state.next_id += 1;
         let id = format!("com-{}", state.next_id);
         let mut frame = json!({"id":id,"op":op,"params":params}).to_string().into_bytes();
         frame.push(b'\n');
-        if frame.len() > self.config.max_line_bytes { return (ActionStatus::Failed,"com_worker_request_too_large".into(),ControlValue::Null); }
-        if tokio::time::Instant::now()>=deadline {return (ActionStatus::Failed,"com_worker_deadline_exceeded".into(),ControlValue::Null);}
+        if frame.len() > self.config.max_line_bytes { return self.capture_outcome(ActionStatus::Failed,"com_worker_request_too_large".into(),self.observation()); }
+        if tokio::time::Instant::now()>=deadline {return self.capture_outcome(ActionStatus::Failed,"com_worker_deadline_exceeded".into(),self.observation());}
         let worker = state.worker.as_mut().unwrap();
         // Frames are bounded; writing is offloaded so the deadline includes a blocked pipe.
         let mut stdin = worker.child.stdin.take().expect("serialized stdin");
@@ -137,7 +153,7 @@ impl ComWorkerClient {
             error => {
                 let reason = match error { Err(_) => "com_worker_timeout", Ok(Err(reason)) => reason, _ => unreachable!() };
                 state.worker.take(); self.disconnected();
-                return (ActionStatus::Unknown,reason.into(),ControlValue::Null);
+                return self.capture_outcome(ActionStatus::Unknown,reason.into(),self.observation());
             }
         };
         let valid = response.as_ref().filter(|v| v["id"] == id && v["ok"].is_boolean() && v["reason"].is_string()
@@ -145,7 +161,7 @@ impl ComWorkerClient {
             && (v["ok"] == (v["status"] == "completed")));
         let response = match valid {
             Some(v) => v,
-            None => { state.worker.take(); self.disconnected(); return (ActionStatus::Unknown,"com_worker_protocol_error".into(),ControlValue::Null); }
+            None => { state.worker.take(); self.disconnected(); return self.capture_outcome(ActionStatus::Unknown,"com_worker_protocol_error".into(),self.observation()); }
         };
         let status = match response["status"].as_str().unwrap() { "completed" => ActionStatus::Completed, "failed" => ActionStatus::Failed, _ => ActionStatus::Unknown };
         let observed = {
@@ -158,12 +174,21 @@ impl ComWorkerClient {
             cache["obs_seq"] = json!(seq); cache["connection_epoch"] = epoch;
             cache.clone()
         };
+        let outcome=self.capture_outcome(status,response["reason"].as_str().unwrap().into(),observed);
         *self.last_status_at.lock().unwrap()=Some(Instant::now());
         if op == "shutdown" { state.worker.take(); }
-        (status,response["reason"].as_str().unwrap().into(),control(observed))
+        outcome
     }
 }
 impl NativePresentationBackend for ComWorkerClient {
+    fn set_router_normalizer(&self,normalizer:RouterNormalizer) {*self.normalizer.lock().unwrap()=Some(normalizer);}
+    fn execute_until_pinned(&self,action:&str,desired:&ControlValue,deadline:Instant)->NativeOutcome {
+        let deadline=deadline.min(Instant::now()+self.config.request_timeout);
+        std::thread::scope(|scope|scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("RPC runtime")
+                .block_on(self.request_until_pinned(action,serde_json::from_str(&desired.to_canonical_json()).unwrap_or(json!({})),deadline.into()))
+        }).join().expect("RPC thread"))
+    }
     fn refresh_observation(&self) {self.refresh_status_if_stale(Duration::from_millis(300));}
     fn observation(&self) -> Value { self.cached.lock().unwrap().clone() }
     fn execute(&self, action: &str, desired: &ControlValue) -> Outcome { self.execute_until(action,desired,Instant::now()+self.config.request_timeout) }
@@ -183,6 +208,30 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use crate::{presentation::{DirectorHtmlBridge,DirectorPresentationRouter,PresentationBackend},domain_api::PresentationHook};
+    #[tokio::test]
+    async fn native_capture_runs_with_cache_unlocked_before_request_state_release() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let (client,router)=setup();let router=Arc::new(router);
+        let calls=Arc::new(AtomicUsize::new(0));
+        let weak_client=Arc::downgrade(&client);let weak_router=Arc::downgrade(&router);let count=calls.clone();
+        client.set_router_normalizer(Arc::new(move |raw| {
+            let client=weak_client.upgrade().unwrap();
+            assert!(client.cached.try_lock().is_ok(),"cache must be unlocked before normalization");
+            assert!(client.state.try_lock().is_err(),"request must still own serialized state");
+            count.fetch_add(1,Ordering::SeqCst);
+            weak_router.upgrade().unwrap().capture_and_pin_outcome(raw)
+        }));
+        for (op,params,status) in [
+            ("bind_deck",json!({"deck_id":"demo"}),ActionStatus::Completed),
+            ("goto",json!({"page":3}),ActionStatus::Completed),
+            ("crash",json!({}),ActionStatus::Unknown),
+        ] {
+            let outcome=client.request_until_pinned(op,params,tokio::time::Instant::now()+Duration::from_secs(2)).await;
+            assert_eq!(outcome.status,status);assert!(outcome.pin.is_some());assert_ne!(outcome.public_version.unwrap().1,0);
+            router.finalize_native(outcome);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst),3);
+    }
     #[tokio::test]
     async fn queued_deadline_never_spawns_or_dispatches() {
         let client=ComWorkerClient::new(Default::default());

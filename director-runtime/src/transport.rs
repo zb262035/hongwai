@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -100,17 +100,18 @@ pub trait RequestHandler: Send + Sync + 'static {
     fn handle(&self, request: HttpRequest) -> HandlerFuture<'_, HttpResponse>;
 }
 /// Independent bounded directions. Sending never requires polling `inbound`.
-async fn write_bridge<S>(writer:&mut S,outgoing:&mut mpsc::Receiver<BridgeOutbound>,config:&TransportConfig)
+pub(crate) async fn write_bridge<S>(writer:&mut S,outgoing:&mut mpsc::Receiver<BridgeOutbound>,config:&TransportConfig)
 where S:futures_util::Sink<Message>+Unpin {
     while let Some(out)=outgoing.recv().await {
         if out.message.len()>config.max_ws_message_bytes {break;}
-        if out.deadline.map_or(false,|d|tokio::time::Instant::now()>=d) {continue;}
         let deadline=out.deadline.unwrap_or(tokio::time::Instant::now()+config.body_timeout).min(tokio::time::Instant::now()+config.body_timeout);
+        if out.cancelled.as_ref().map_or(false,|c|c.load(Ordering::Acquire))
+            || out.deadline.map_or(false,|d|tokio::time::Instant::now()>=d) {continue;}
         if !matches!(tokio::time::timeout_at(deadline,writer.send(out.message)).await,Ok(Ok(()))) {break;}
     }
 }
-pub struct BridgeOutbound { pub message:Message, pub deadline:Option<tokio::time::Instant> }
-impl From<Message> for BridgeOutbound { fn from(message:Message)->Self {Self {message,deadline:None}} }
+pub struct BridgeOutbound { pub message:Message, pub deadline:Option<tokio::time::Instant>, pub cancelled:Option<Arc<AtomicBool>> }
+impl From<Message> for BridgeOutbound { fn from(message:Message)->Self {Self {message,deadline:None,cancelled:None}} }
 pub struct BridgeConnection {
     pub outbound: mpsc::Sender<BridgeOutbound>,
     pub inbound: mpsc::Receiver<Message>,
@@ -649,12 +650,27 @@ async fn bridge(
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn writer_drops_cancelled_commands_before_socket_write() {
+        let (server,client)=tokio::io::duplex(4096);
+        let mut writer=tokio_tungstenite::WebSocketStream::from_raw_socket(server,tokio_tungstenite::tungstenite::protocol::Role::Server,None).await;
+        let mut reader=tokio_tungstenite::WebSocketStream::from_raw_socket(client,tokio_tungstenite::tungstenite::protocol::Role::Client,None).await;
+        let (tx,mut rx)=mpsc::channel(2);
+        let cancelled=Arc::new(AtomicBool::new(false));
+        tx.send(BridgeOutbound {message:Message::text("cancelled goto"),deadline:Some(tokio::time::Instant::now()+Duration::from_secs(2)),cancelled:Some(cancelled.clone())}).await.unwrap();
+        tx.send(Message::text("live marker").into()).await.unwrap();drop(tx);
+        cancelled.store(true,Ordering::Release);
+        write_bridge(&mut writer,&mut rx,&TransportConfig::default()).await;
+        assert_eq!(reader.next().await.unwrap().unwrap().into_text().unwrap(),"live marker");
+        assert!(timeout(Duration::from_millis(20),reader.next()).await.is_err());
+    }
+
+    #[tokio::test]
     async fn writer_drops_expired_commands_before_socket_write() {
         let (server,client)=tokio::io::duplex(4096);
         let mut writer=tokio_tungstenite::WebSocketStream::from_raw_socket(server,tokio_tungstenite::tungstenite::protocol::Role::Server,None).await;
         let mut reader=tokio_tungstenite::WebSocketStream::from_raw_socket(client,tokio_tungstenite::tungstenite::protocol::Role::Client,None).await;
         let (tx,mut rx)=mpsc::channel(2);
-        tx.send(BridgeOutbound {message:Message::text("expired goto"),deadline:Some(tokio::time::Instant::now()-Duration::from_millis(1))}).await.unwrap();
+        tx.send(BridgeOutbound {message:Message::text("expired goto"),deadline:Some(tokio::time::Instant::now()-Duration::from_millis(1)),cancelled:None}).await.unwrap();
         tx.send(Message::text("live marker").into()).await.unwrap();drop(tx);
         write_bridge(&mut writer,&mut rx,&TransportConfig::default()).await;
         assert_eq!(reader.next().await.unwrap().unwrap().into_text().unwrap(),"live marker");

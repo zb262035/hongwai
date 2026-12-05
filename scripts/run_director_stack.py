@@ -149,7 +149,13 @@ class DirectorStackSupervisor:
         return self._http('/api/control/disarm', 'POST')
 
     def rotate_recognition_session(self):
-        return self._http('/api/control/recognition_session/rotate', 'POST')
+        result = self._http('/api/control/recognition_session/rotate', 'POST')
+        self.config.tokens['recognition'] = result['recognition_token']
+        for handler in self.log.handlers:
+            for redactor in handler.filters:
+                if isinstance(redactor, TokenRedactingFilter):
+                    redactor.tokens.append(result['recognition_token'])
+        return result
 
     def _env(self, recognition=False):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith('HONGWAI_')}

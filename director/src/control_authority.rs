@@ -451,7 +451,11 @@ impl ControlAuthority {
         &self.config.boot_epoch
     }
     pub fn snapshot(&self) -> AuthoritySnapshot {
-        let s = self.lock();
+        self.snapshot_at(self.now_ms())
+    }
+    pub fn snapshot_at(&self, now_ms: i64) -> AuthoritySnapshot {
+        let mut s = self.lock();
+        Self::expire_locked(&mut s, now_ms);
         self.snapshot_locked(&s)
     }
     fn snapshot_locked(&self, s: &State) -> AuthoritySnapshot {
@@ -495,6 +499,7 @@ impl ControlAuthority {
         }
         s.session = Some(session);
         s.fences.clear();
+        s.fence_ids.clear();
         Self::set_armed(&mut s, false);
         Ok(self.snapshot_locked(&s))
     }
@@ -505,6 +510,8 @@ impl ControlAuthority {
         now_ms: i64,
     ) -> Result<FenceRecord, AuthorityError> {
         let mut s = self.lock();
+        Self::prune_fences(&mut s, now_ms);
+        if s.fences.len() >= 4096 { return Err(error("too_many_fences")); }
         let session = s
             .session
             .clone()
@@ -804,7 +811,12 @@ impl ControlAuthority {
     pub fn mark_executing_now(&self, id: &str) -> Result<ActionReceipt, AuthorityError> {
         self.mark_executing(id, self.now_ms())
     }
+    fn prune_fences(s: &mut State, now_ms: i64) {
+        s.fences.retain(|_, f| f.expires_at_ms >= now_ms);
+        s.fence_ids.retain(|id| s.fences.contains_key(id));
+    }
     fn expire_locked(s: &mut State, now_ms: i64) -> Vec<ActionReceipt> {
+        Self::prune_fences(s, now_ms);
         let mut result = Vec::new();
         for r in s.receipts.values_mut() {
             if r.status == ActionStatus::Executing
@@ -901,7 +913,9 @@ impl ControlAuthority {
         if self.config.strict_fencing && !wire_value(&observed) {
             return Err(error("invalid_observed_state"));
         }
-        Self::finish(&mut self.lock(), id, status, reason, observed, now_ms)
+        let mut s = self.lock();
+        Self::expire_locked(&mut s, now_ms);
+        Self::finish(&mut s, id, status, reason, observed, now_ms)
     }
     pub fn update_observed_state(
         &self,
@@ -924,6 +938,25 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Barrier};
 
+    #[test]
+    fn internal_completion_cannot_overwrite_expired_execution() {
+        let authority=ControlAuthority::default();
+        let r=authority.submit(ActionProposal::manual("late",ControlTarget::Presentation,"next",ControlValue::Null),0).unwrap();
+        let r=authority.mark_executing(&r.action_id,0).unwrap();
+        assert!(authority.finish_internal(&r.action_id,"completed","late",ControlValue::Null,r.exec_deadline_ms.unwrap()+1).is_err());
+        let r=authority.get_receipt(&r.action_id).unwrap();
+        assert_eq!(r.status,ActionStatus::Unknown);assert_eq!(r.reason,"execution_timeout");
+    }
+    #[test]
+    fn fence_storage_stays_bounded_with_advancing_clock() {
+        let authority=ControlAuthority::default();authority.rotate_recognition_session(Some("test".into())).unwrap();
+        for now in 0..5000 {
+            authority.issue_fence(1,None,now).unwrap();
+            let state=authority.lock();assert!(state.fences.len()<=2);assert!(state.fence_ids.len()<=2);
+        }
+        authority.expire_inflight(5002);
+        assert!(authority.lock().fences.is_empty());assert!(authority.lock().fence_ids.is_empty());
+    }
     fn object(value: &ControlValue) -> &BTreeMap<String, ControlValue> {
         match value {
             ControlValue::Object(m) => m,

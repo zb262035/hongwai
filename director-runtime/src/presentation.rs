@@ -99,7 +99,7 @@ impl DirectorPresentationRouter {
 }
 impl PresentationHook for DirectorPresentationRouter {
     fn observation(&self)->Value {match *self.backend.lock().unwrap() {PresentationBackend::Html=>self.html.observation(),PresentationBackend::Native=>self.native.as_ref().map_or(json!({"backend":"native","deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false}),|n|n.observation()),PresentationBackend::None=>json!({"backend":null,"deck_id":null,"bound_deck_id":null,"obs_seq":0,"connection_epoch":0,"page":null,"step":null,"total_pages":null,"connected":false})}}
-    fn execute_auto(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {self.run(a,d)}
+    fn execute_auto(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),ControlValue::Null);} self.run(a,d)}
     fn execute_manual(&self,a:&str,d:&ControlValue)->(ActionStatus,String,ControlValue) {
         let v:Value=serde_json::from_str(&d.to_canonical_json()).unwrap();
         match a {"select_backend"=>match v["backend"].as_str() {Some("html")=>self.select_backend(PresentationBackend::Html),Some("native")=>self.select_backend(PresentationBackend::Native),_=>return (ActionStatus::Failed,"invalid_backend".into(),ControlValue::Null)},"bind_deck"=>match v["deck_id"].as_str() {Some(id) if !id.is_empty()=>match *self.backend.lock().unwrap() {
@@ -187,13 +187,13 @@ mod tests {
         let mut router=DirectorPresentationRouter::new(html.clone(),Some(native.clone()));
         router.ack_timeout=Duration::from_millis(80);
         let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),Arc::new(MockReceiverBackend::default()),None));
-        let app=Arc::new(DirectorApp::open(&dir.0,pool,Arc::new(||Ok(vec![])),Arc::new(router)).unwrap());
         let policy=Arc::new(AuthPolicy::new(AuthConfig {
             operator_token:"o".repeat(32),supervisor_token:"s".repeat(32),recognition_token:"r".repeat(32),bridge_token:"b".repeat(32),
             allowed_hosts:["127.0.0.1:35890".into()].into(),
             allowed_console_origins:["http://127.0.0.1:35890".into(),"http://localhost:35890".into()].into(),
             allowed_bridge_origins:["http://localhost:35891".into(),"http://127.0.0.1:35891".into()].into(),..Default::default()
         }).unwrap());
+        let app=Arc::new(DirectorApp::open(&dir.0,pool,Arc::new(||Ok(vec![])),Arc::new(router),policy.clone()).unwrap());
         // Bind the production control port: failure must not silently select another service.
         let mut server=TransportServer::start(TransportConfig::default(),policy,app,html.clone()).await.unwrap();
         let addr=server.addr;

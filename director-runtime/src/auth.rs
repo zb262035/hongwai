@@ -2,6 +2,10 @@
 use http::HeaderMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Mutex;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecognitionPrincipal { pub session_id: String, pub active: bool }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -70,6 +74,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct AuthPolicy {
     config: AuthConfig,
     session_cookie: String,
+    recognition: Mutex<Vec<(String, RecognitionPrincipal)>>,
 }
 impl AuthPolicy {
     pub fn new(config: AuthConfig) -> Result<Self, AuthError> {
@@ -126,7 +131,9 @@ impl AuthPolicy {
         let mut random = [0u8; 32];
         entropy(&mut random)?;
         let session_cookie = random.iter().map(|b| format!("{b:02x}")).collect();
+        let recognition = Mutex::new(vec![(config.recognition_token.clone(), RecognitionPrincipal { session_id: "bootstrap".into(), active: true })]);
         Ok(Self {
+            recognition,
             config,
             session_cookie,
         })
@@ -145,7 +152,24 @@ impl AuthPolicy {
                 || self.config.allowed_console_origins.contains(o)
         })
     }
+    pub fn bind_initial_session(&self, session: &str) {
+        let mut entries = self.recognition.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() == 1 && entries[0].1.session_id == "bootstrap" { entries[0].1.session_id = session.into(); }
+    }
+    pub fn rotate_recognition_token(&self, session: &str) -> String {
+        let mut bytes = [0; 32];
+        entropy(&mut bytes).expect("OS entropy unavailable");
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mut entries = self.recognition.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, p) in entries.iter_mut() { p.active = false; }
+        if entries.len() >= 17 { entries.remove(0); }
+        entries.push((token.clone(), RecognitionPrincipal { session_id: session.into(), active: true }));
+        token
+    }
     pub fn authenticate_http(&self, headers: &HeaderMap) -> Option<Role> {
+        self.authenticate_http_principal(headers).map(|(role, _)| role)
+    }
+    pub fn authenticate_http_principal(&self, headers: &HeaderMap) -> Option<(Role, Option<RecognitionPrincipal>)> {
         // An explicit Authorization header wins. Bad bearer never falls back to a cookie.
         if headers.contains_key(http::header::AUTHORIZATION) {
             if headers.get_all(http::header::AUTHORIZATION).iter().count() != 1 {
@@ -155,13 +179,16 @@ impl AuthPolicy {
             let token = value.strip_prefix("Bearer ")?;
             let operator = ct_eq(token.as_bytes(), self.config.operator_token.as_bytes());
             let supervisor = ct_eq(token.as_bytes(), self.config.supervisor_token.as_bytes());
-            let recognition = ct_eq(token.as_bytes(), self.config.recognition_token.as_bytes());
+            let mut recognition = None;
+            for (credential, principal) in self.recognition.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if ct_eq(token.as_bytes(), credential.as_bytes()) { recognition = Some(principal.clone()); }
+            }
             return if operator {
-                Some(Role::Operator)
+                Some((Role::Operator, None))
             } else if supervisor {
-                Some(Role::Supervisor)
-            } else if recognition {
-                Some(Role::Recognition)
+                Some((Role::Supervisor, None))
+            } else if let Some(principal) = recognition {
+                Some((Role::Recognition, Some(principal)))
             } else {
                 None
             };
@@ -194,7 +221,7 @@ impl AuthPolicy {
         }
         found
             .filter(|v| ct_eq(v.as_bytes(), self.session_cookie.as_bytes()))
-            .map(|_| Role::Operator)
+            .map(|_| (Role::Operator, None))
     }
     pub fn verify_operator_login(&self, token: &str) -> bool {
         ct_eq(token.as_bytes(), self.config.operator_token.as_bytes())
@@ -292,6 +319,19 @@ mod tests {
             AuthPolicy::new(bad),
             Err(AuthError::InvalidTokens)
         ));
+    }
+    #[test]
+    fn recognition_rotation_retains_bounded_session_principals() {
+        let policy=AuthPolicy::new(test_config()).unwrap();
+        policy.bind_initial_session("initial");
+        let mut headers=HeaderMap::new();headers.insert("authorization",format!("Bearer {}","r".repeat(32)).parse().unwrap());
+        let token=policy.rotate_recognition_token("new");
+        assert_eq!(token.len(),64);assert!(token.bytes().all(|b|b.is_ascii_hexdigit()));
+        assert_eq!(policy.authenticate_http_principal(&headers).unwrap().1.unwrap(),RecognitionPrincipal {session_id:"initial".into(),active:false});
+        headers.insert("authorization",format!("Bearer {token}").parse().unwrap());
+        assert!(policy.authenticate_http_principal(&headers).unwrap().1.unwrap().active);
+        for i in 0..50 {policy.rotate_recognition_token(&format!("session-{i}"));}
+        assert_eq!(policy.recognition.lock().unwrap().len(),17);
     }
     #[test]
     fn origins_cookies_and_four_roles() {

@@ -85,7 +85,8 @@ class DualServicePresentationSync(unittest.TestCase):
 
     def arm(self):
         self.post('/api/control/disarm', supervisor=True)
-        self.post('/api/control/recognition_session/rotate', supervisor=True)
+        rotated = self.post('/api/control/recognition_session/rotate', supervisor=True)
+        self.client._token = rotated['recognition_token']
         self.post('/api/control/arm')
         self.post('/api/control/resume', {'target': 'presentation'})
 

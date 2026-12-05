@@ -60,6 +60,7 @@ pub struct HttpRequest {
     pub headers: HeaderMap,
     pub body: Vec<u8>,
     pub role: Option<Role>,
+    pub recognition_principal: Option<crate::auth::RecognitionPrincipal>,
 }
 pub struct HttpResponse {
     pub status: u16,
@@ -272,6 +273,7 @@ async fn read_headers(stream: &mut TcpStream, config: &TransportConfig) -> Resul
                 headers,
                 body: Vec::new(),
                 role: None,
+                recognition_principal: None,
             },
             length,
             prefix: bytes,
@@ -448,7 +450,7 @@ async fn dispatch(
             .push(("Cache-Control".into(), "no-store".into()));
         return response;
     }
-    let role = match policy.authenticate_http(&request.headers) {
+    let (role, principal) = match policy.authenticate_http_principal(&request.headers) {
         Some(role) => role,
         None => return failure(401),
     };
@@ -471,6 +473,9 @@ async fn dispatch(
     if !protocol_scope(role, &request.method, &request.path) {
         return failure(403);
     }
+    if matches!((request.method.as_str(), request.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals"))
+        && !principal.as_ref().map_or(false, |p| p.active) { return failure(403); }
+    request.recognition_principal = principal;
     request.role = Some(role);
     if request.method == "GET" && (request.path == "/health" || request.path == "/ready") {
         return HttpResponse::json(200, serde_json::json!({"ok":true}));

@@ -158,7 +158,7 @@ mod tests {
     async fn mock_router_state_and_shutdown() {
         let (client,router) = setup();
         for (op,p) in [("bind_deck",json!({"deck_id":"demo"})),("goto",json!({"page":3,"step":2})),("next",json!({})),("status",json!({}))] {
-            assert_eq!(router.execute_auto(op,&control(p)).0,ActionStatus::Completed);
+            assert_eq!(router.execute_manual(op,&control(p)).0,ActionStatus::Completed);
         }
         assert_eq!(router.observation()["page"],4);
         assert_eq!(router.observation()["bound_deck_id"],"demo");
@@ -169,15 +169,15 @@ mod tests {
     #[tokio::test]
     async fn timeout_and_crash_restart_without_replay() {
         let (client,router) = setup();
-        assert_eq!(router.execute_auto("bind_deck",&control(json!({"deck_id":"demo"}))).0,ActionStatus::Completed);
-        let result = router.execute_auto("next",&control(json!({"delay_ms":2000})));
+        assert_eq!(router.execute_manual("bind_deck",&control(json!({"deck_id":"demo"}))).0,ActionStatus::Completed);
+        let result = router.execute_manual("next",&control(json!({"delay_ms":2000})));
         assert_eq!(result.0,ActionStatus::Unknown); assert_eq!(result.1,"com_worker_timeout"); assert_eq!(result.2,ControlValue::Null);
-        assert_eq!(router.execute_auto("status",&control(json!({}))).0,ActionStatus::Completed);
+        assert_eq!(router.execute_manual("status",&control(json!({}))).0,ActionStatus::Completed);
         assert_eq!(router.observation()["page"],Value::Null);
         assert_eq!(router.observation()["connection_epoch"],2);
-        let result = router.execute_auto("crash",&control(json!({})));
+        let result = router.execute_manual("crash",&control(json!({})));
         assert_eq!(result.0,ActionStatus::Unknown); assert_eq!(result.1,"com_worker_exited");
-        assert_eq!(router.execute_auto("ping",&control(json!({}))).0,ActionStatus::Completed);
+        assert_eq!(router.execute_manual("ping",&control(json!({}))).0,ActionStatus::Completed);
         assert_eq!(router.observation()["connection_epoch"],3);
         assert_eq!(client.shutdown().await.0,ActionStatus::Completed);
     }

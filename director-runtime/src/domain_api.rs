@@ -1,6 +1,6 @@
 //! Authenticated domain routes. Blocking receivers, persistence and composition
 //! run off the async transport workers; execution grants are never replayed.
-use crate::auth::Role;
+use crate::auth::{Role, AuthPolicy};
 use crate::session_pool::SessionPool;
 use crate::transport::{HandlerFuture, HttpRequest, HttpResponse, RequestHandler};
 use hongwai_director::*;
@@ -34,6 +34,7 @@ pub type OutputEnumerator = Arc<dyn Fn() -> Result<Vec<PhysicalOutput>, OutputEr
 #[derive(Clone)]
 pub struct DirectorApp {
     pub authority: Arc<ControlAuthority>,
+    policy: Arc<AuthPolicy>,
     pub pool: Arc<SessionPool>,
     pub layout_manager: Arc<LayoutManager>,
     pub output_manager: Arc<OutputManager>,
@@ -69,6 +70,24 @@ fn receipt(r: &ActionReceipt) -> Value {
         v["max_send_ms"] = json!(r.exec_deadline_ms.unwrap_or(0).saturating_sub(r.updated_at_ms).max(0));
     }
     v
+}
+fn query_request_id(query: &str) -> Result<String,HttpResponse> {
+    fn decode(s: &str) -> Option<String> {
+        let mut out=Vec::new(); let mut bytes=s.bytes();
+        while let Some(b)=bytes.next() { out.push(match b { b'+' => b' ', b'%' => {
+            let a=(bytes.next()? as char).to_digit(16)?;let b=(bytes.next()? as char).to_digit(16)?;(a*16+b) as u8
+        }, _=>b }); }
+        String::from_utf8(out).ok()
+    }
+    let mut found=None;
+    for part in query.split('&') {
+        let (key,value)=part.split_once('=').unwrap_or((part,""));
+        if decode(key).ok_or_else(||bad("invalid_query"))?=="request_id" {
+            if found.is_some() {return Err(bad("invalid_request_id"));}
+            found=Some(decode(value).filter(|s|!s.is_empty()).ok_or_else(||bad("invalid_request_id"))?);
+        }
+    }
+    found.ok_or_else(||bad("missing_request_id"))
 }
 fn target_state(t: &TargetState) -> Value {
     json!({"generation":t.generation,"locked":t.locked,"suppress_until_ms":t.suppress_until_ms,
@@ -123,7 +142,7 @@ fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
 
 impl DirectorApp {
     pub fn open(state_dir: impl Into<PathBuf>, pool: Arc<SessionPool>,
-        enumerate_outputs: OutputEnumerator, presentation_hook: Arc<dyn PresentationHook>) -> io::Result<Self> {
+        enumerate_outputs: OutputEnumerator, presentation_hook: Arc<dyn PresentationHook>, policy: Arc<AuthPolicy>) -> io::Result<Self> {
         let state_dir=state_dir.into();std::fs::create_dir_all(&state_dir)?;
         let layout_manager=Arc::new(LayoutManager::new(LayoutSpec {name:"empty".into(),regions:vec![]}).map_err(io::Error::other)?);
         let output_manager=Arc::new(OutputManager::default());
@@ -141,8 +160,15 @@ impl DirectorApp {
             if !pool.inner.registry.list_snapshots(Instant::now()).is_empty() {return Err(io::Error::other("pool_not_empty"));}
             for c in configs {pool.inner.registry.register(c).map_err(io::Error::other)?;}
         }
-        Ok(Self {authority:Arc::new(ControlAuthority::default()),pool,layout_manager,output_manager,
+        let authority = Arc::new(ControlAuthority::default());
+        authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
+        policy.bind_initial_session("bootstrap");
+        Ok(Self {authority,policy,pool,layout_manager,output_manager,
             state_dir,enumerate_outputs,presentation_hook,previews:Arc::new(Semaphore::new(2)),operations:Arc::new(Mutex::new(()))})
+    }
+    pub async fn run_expiry(authority: Arc<ControlAuthority>, mut shutdown: tokio::sync::oneshot::Receiver<()>) {
+        let mut interval=tokio::time::interval(Duration::from_millis(200));
+        loop {tokio::select! { _=interval.tick()=>{authority.expire_inflight_now();}, _=&mut shutdown=>break }}
     }
     fn sources(&self) -> Vec<Value> {
         self.pool.inner.registry.list_snapshots(Instant::now()).iter().map(source_value).collect()
@@ -153,6 +179,19 @@ impl DirectorApp {
     }
     fn execute(&self,p: ActionProposal) -> ApiResult {
         // Validate executor support before consuming arbitration state.
+        let desired = wire(&p.desired_state);
+        if p.target == ControlTarget::Presentation {
+            if p.source == ActionSource::Auto && !matches!(p.action_kind.as_str(), "goto"|"next"|"prev") { return Err(HttpResponse::empty(403)); }
+            if matches!(p.action_kind.as_str(), "goto"|"next"|"prev") {
+                let obj = desired.as_object().ok_or_else(||bad("invalid_payload"))?;
+                let valid = if p.action_kind == "goto" {
+                    obj.keys().all(|k| matches!(k.as_str(), "page"|"click"|"step")) && desired["page"].as_u64().map_or(false, |n| n >= 1)
+                        && ["click","step"].iter().all(|k| obj.get(*k).map_or(true, |n| n.as_u64().is_some()))
+                } else { obj.is_empty() };
+                if !valid { return Err(bad("invalid_payload")); }
+            }
+        }
+        if p.target == ControlTarget::Ir && (p.action_kind != "send_ir" || desired.as_object().map_or(true, |o| o.len()!=1) || desired["ir_code"].as_str().map_or(true, |s|s.trim().is_empty())) { return Err(bad("invalid_ir_payload")); }
         let selected=if p.target==ControlTarget::Program {
             if p.action_kind!="select_source" {return Err(bad("invalid_action_kind"));}
             let v=wire(&p.desired_state);
@@ -162,7 +201,8 @@ impl DirectorApp {
         } else {None};
         if !matches!(p.target,ControlTarget::Program|ControlTarget::Ir|ControlTarget::Presentation) {return Err(bad("unsupported_target"));}
         let prior=self.authority.get_receipt_by_request_id(&p.request_id);
-        let r=self.authority.submit_now(p.clone()).map_err(|e|bad(&e.0))?;
+        let r=self.authority.submit_now(p.clone()).map_err(|e|if e.0=="request_id_conflict" {HttpResponse::json(409,json!({"error":e.0}))} else {bad(&e.0)})?;
+        if r.status==ActionStatus::Rejected && r.reason=="request_id_conflict" {return Err(HttpResponse::json(409,receipt(&r)));}
         // A repeated request can return its receipt, never its IR send grant.
         if prior.is_some() || r.status!=ActionStatus::Accepted {
             let mut v=receipt(&r);v.as_object_mut().unwrap().remove("max_send_ms");return Ok(v);
@@ -183,8 +223,11 @@ impl DirectorApp {
         if !req.role.map_or(false,|r|allowed.contains(&r)) {return HttpResponse::empty(403);}
         if req.method=="GET" && req.path.starts_with("/api/preview/") {return self.preview(&req.path);}
         let _guard=if req.path.starts_with("/api/presentation/") || req.path=="/api/observations/presentation" || req.path=="/api/proposals" {None} else {Some(self.operations.lock().unwrap_or_else(|e|e.into_inner()))};
+        if matches!((req.method.as_str(), req.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals")) && !req.recognition_principal.as_ref().map_or(false, |p|p.active) {return HttpResponse::empty(403);}
         let result=self.route(&req);
-        match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r}
+        let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
+        if req.path=="/api/control/recognition_session/rotate" {response.headers.push(("Cache-Control".into(),"no-store".into()));}
+        response
     }
     fn route(&self, req: &HttpRequest) -> ApiResult {
         let v:Value=if req.body.is_empty() {json!({})} else {serde_json::from_slice(&req.body).map_err(|_|bad("invalid_json"))?};
@@ -196,12 +239,23 @@ impl DirectorApp {
                 if action=="goto" && (v["page"].as_u64().filter(|n|*n>0).is_none() || v.get("click").map_or(false,|n|n.as_u64().is_none())) {return Err(bad("invalid_position"));}
                 static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
                 let id=v["request_id"].as_str().map(str::to_owned).unwrap_or_else(||format!("presentation-manual-{}",NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
-                self.execute(ActionProposal::manual(id,ControlTarget::Presentation,action,cv(&v)?))
+                let mut payload=v.clone();payload.as_object_mut().ok_or_else(||bad("invalid_payload"))?.remove("request_id");
+                self.execute(ActionProposal::manual(id,ControlTarget::Presentation,action,cv(&payload)?))
             }
             ("GET","/api/control/status")=>Ok(snapshot(self.authority.snapshot())),
             ("POST","/api/control/arm")=>Ok(snapshot(self.authority.arm())),
             ("POST","/api/control/disarm")=>Ok(snapshot(self.authority.disarm())),
-            ("POST","/api/control/recognition_session/rotate")=>self.authority.rotate_recognition_session(None).map(snapshot).map_err(|e|bad(&e.0)),
+            ("POST","/api/control/recognition_session/rotate")=>{
+                let state=self.authority.rotate_recognition_session(None).map_err(|e|bad(&e.0))?;
+                let token=self.policy.rotate_recognition_token(state.recognition_session_id.as_deref().unwrap());
+                let mut value=snapshot(state);value["recognition_token"]=json!(token);Ok(value)
+            }
+            ("GET","/api/actions")=>{
+                let request_id=query_request_id(req.query.as_deref().unwrap_or(""))?;
+                self.authority.expire_inflight_now();
+                let r=self.authority.get_receipt_by_request_id(&request_id).ok_or_else(||HttpResponse::empty(404))?;
+                let mut value=receipt(&r);value.as_object_mut().unwrap().remove("max_send_ms");Ok(value)
+            }
             ("POST","/api/control/lock"|"/api/control/resume"|"/api/control/override")=>{
                 let target=ControlTarget::parse(field(&v,"target")?).map_err(|e|bad(&e.0))?;
                 let state=match path {
@@ -296,7 +350,7 @@ impl DirectorApp {
                 if req.method=="POST" {
                     // The authenticated Recognition role maps to the active session;
                     // a caller's reporter_session_id never supplies this identity.
-                    let session=self.authority.snapshot().recognition_session_id.ok_or_else(||HttpResponse::empty(403))?;
+                    let session=req.recognition_principal.as_ref().ok_or_else(||HttpResponse::empty(403))?.session_id.clone();
                     let r=self.authority.get_receipt(id).ok_or_else(||HttpResponse::empty(404))?;
                     if r.target!=ControlTarget::Ir {return Err(HttpResponse::empty(403));}
                     return self.authority.report_result_now(id,&session,field(v,"outcome")?,v["reason"].as_str().unwrap_or(""),cv(v.get("observed_state").unwrap_or(&Value::Null))?)
@@ -338,7 +392,7 @@ impl RequestHandler for DirectorApp {
             ("POST","/api/control/recognition_session/rotate")=>&[Supervisor],
             ("POST","/api/control/disarm")=>&[Operator,Supervisor],
             ("GET","/api/control/fence")|("POST","/api/proposals")=>&[Recognition],
-            ("GET","/api/observations/presentation")=>&[Operator,Recognition],
+            ("GET","/api/observations/presentation"|"/api/actions")=>&[Operator,Recognition],
             ("GET","/api/control/status"|"/api/sources"|"/api/layout"|"/api/outputs/physical"|"/api/outputs/bindings"|"/api/preview/tv1.bmp"|"/api/preview/tv2.bmp")|
             ("POST","/api/control/arm"|"/api/control/lock"|"/api/control/resume"|"/api/control/override"|"/api/sources"|"/api/layout/apply"|"/api/layout/discard"|"/api/program/select"|"/api/outputs/bind")|
             ("PUT","/api/layout/draft")=>&[Operator],
@@ -398,7 +452,16 @@ mod tests {
     impl Drop for StateDir {
         fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
     }
+    #[derive(Default)]
+    struct HookSpy(AtomicU64);
+    impl PresentationHook for HookSpy {
+        fn execute_auto(&self, _: &str, _: &ControlValue) -> (ActionStatus,String,ControlValue) {
+            self.0.fetch_add(1,Ordering::SeqCst);
+            (ActionStatus::Failed,"unselected".into(),ControlValue::Null)
+        }
+    }
     struct Fixture {
+        hook: Arc<HookSpy>,
         server: RunningServer,
         app: Arc<DirectorApp>,
         backend: Arc<MockReceiverBackend>,
@@ -414,17 +477,19 @@ mod tests {
                 edid_manufacture_id: 1, edid_product_code_id: n as u16,
                 bounds: OutputRect { x: 0, y: 0, width: 1920, height: 1080 }, is_primary: false,
             }).collect()));
-            let app = Arc::new(DirectorApp::open(path, pool, outputs, Arc::new(UnselectedPresentationHook)).unwrap());
+            let policy=Arc::new(AuthPolicy::new(test_config()).unwrap());
+            let hook=Arc::new(HookSpy::default());
+            let app = Arc::new(DirectorApp::open(path, pool, outputs, hook.clone(), policy.clone()).unwrap());
             let server = TransportServer::start(TransportConfig {
                 bind_addr: ([127, 0, 0, 1], 0).into(), ..Default::default()
-            }, Arc::new(AuthPolicy::new(test_config()).unwrap()), app.clone(), Arc::new(NoBridge)).await.unwrap();
-            Self { server, app, backend }
+            }, policy, app.clone(), Arc::new(NoBridge)).await.unwrap();
+            Self { server, app, backend, hook }
         }
         async fn request(&self, role: &str, method: &str, path: &str, body: Value) -> (u16, String, Vec<u8>) {
             timeout(Duration::from_secs(5), async {
                 let body = serde_json::to_vec(&body).unwrap();
                 let mut stream = TcpStream::connect(self.server.addr).await.unwrap();
-                let headers = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", role.repeat(32), body.len());
+                let headers = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", if role.len()==1 {role.repeat(32)} else {role.to_owned()}, body.len());
                 stream.write_all(headers.as_bytes()).await.unwrap();
                 stream.write_all(&body).await.unwrap();
                 let mut bytes = Vec::new();
@@ -443,10 +508,59 @@ mod tests {
     }
     fn proposal(fence: &Value, target: &str, request_id: &str, desired: Value) -> Value {
         json!({"request_id":request_id,"target":target,"source":"auto",
-            "action_kind":if target == "program" {"select_source"} else {"send"},
+            "action_kind":if target == "program" {"select_source"} else {"send_ir"},
             "desired_state":desired,"boot_epoch":fence["boot_epoch"],
             "recognition_session_id":fence["recognition_session_id"],"fence_id":fence["fence_id"],
             "expected_generation":fence["target_generations"][target],"ttl_ms":5000,"capture_age_ms":0})
+    }
+
+    #[tokio::test]
+    async fn session_bound_results_whitelist_and_receipt_recovery() {
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;
+        f.json("o","POST","/api/control/arm",json!({})).await;
+        let old_fence=f.json("r","GET","/api/control/fence",json!({})).await;
+        let old=f.json("r","POST","/api/proposals",proposal(&old_fence,"ir","old ir",json!({"ir_code":"AA"}))).await;
+        let rotated=f.json("s","POST","/api/control/recognition_session/rotate",json!({})).await;
+        let token=rotated["recognition_token"].as_str().unwrap();
+        assert_eq!(f.request("r","GET","/api/control/fence",json!({})).await.0,403);
+        assert_eq!(f.request("r","POST","/api/proposals",json!({})).await.0,403);
+        f.json("o","POST","/api/control/arm",json!({})).await;
+        let fence=f.json(token,"GET","/api/control/fence",json!({})).await;
+        let new=f.json(token,"POST","/api/proposals",proposal(&fence,"ir","new-ir",json!({"ir_code":"BB"}))).await;
+        let old_path=format!("/api/actions/{}/result",old["action_id"].as_str().unwrap());
+        let new_path=format!("/api/actions/{}/result",new["action_id"].as_str().unwrap());
+        assert_eq!(f.request(token,"POST",&old_path,json!({"outcome":"completed"})).await.0,403);
+        assert_eq!(f.request("r","POST",&new_path,json!({"outcome":"completed"})).await.0,403);
+        assert_eq!(f.json("r","POST",&old_path,json!({"outcome":"completed"})).await["status"],"completed");
+        let recovered=f.json(token,"GET","/api/actions?request_id=old%20ir",json!({})).await;
+        assert_eq!(recovered["action_id"],old["action_id"]);assert!(recovered.get("max_send_ms").is_none());
+        assert_eq!(f.request(token,"POST","/api/proposals",proposal(&fence,"ir","new-ir",json!({"ir_code":"CC"}))).await.0,409);
+        for action in ["bind_deck","place","shutdown"] {
+            let mut p=proposal(&fence,"presentation",action,json!({}));p["action_kind"]=json!(action);
+            let before=f.app.authority.snapshot().receipts.len();
+            assert_eq!(f.request(token,"POST","/api/proposals",p).await.0,403);
+            assert_eq!(f.app.authority.snapshot().receipts.len(),before);
+        }
+        assert_eq!(f.hook.0.load(Ordering::SeqCst),0);
+        for query in ["", "?request_id=", "?request_id=%GG"] {assert_eq!(f.request(token,"GET",&format!("/api/actions{query}"),json!({})).await.0,400);}
+        assert_eq!(f.request(token,"GET","/api/actions?request_id=absent",json!({})).await.0,404);
+        for (action,payload) in [("goto",json!({"page":0})),("goto",json!({"page":1,"step":-1})),("next",json!({"delay_ms":1})),("prev",json!(null))] {
+            let mut p=proposal(&fence,"presentation","invalid",payload);p["action_kind"]=json!(action);
+            assert_eq!(f.request(token,"POST","/api/proposals",p).await.0,400);
+        }
+        f.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn periodic_expiry_without_polling_and_clean_shutdown() {
+        let authority=Arc::new(ControlAuthority::new(AuthorityConfig {exec_timeout_ms:1,..Default::default()}).unwrap());
+        let r=authority.submit_now(ActionProposal::manual("expiry",ControlTarget::Ir,"send_ir",ControlValue::Null)).unwrap();
+        authority.mark_executing_now(&r.action_id).unwrap();
+        let (tx,rx)=tokio::sync::oneshot::channel();
+        let task=tokio::spawn(DirectorApp::run_expiry(authority.clone(),rx));
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let receipt=authority.get_receipt(&r.action_id).unwrap();
+        assert_eq!(receipt.status,ActionStatus::Unknown);assert_eq!(receipt.reason,"execution_timeout");
+        tx.send(()).unwrap();timeout(Duration::from_secs(1),task).await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -469,6 +583,7 @@ mod tests {
             assert_eq!(f.request(role, "POST", path, body).await.0, 403);
         }
         let after = f.json("o", "GET", "/api/control/status", json!({})).await;
+        let mut rotated=rotated;rotated.as_object_mut().unwrap().remove("recognition_token");
         assert_eq!(after, rotated, "forbidden requests must not mutate authority");
         f.server.shutdown().await.unwrap();
     }
@@ -517,25 +632,26 @@ mod tests {
             assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 640);
             assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()).abs(), 360);
         }
-        f.json("s", "POST", "/api/control/recognition_session/rotate", json!({})).await;
+        let rotated=f.json("s", "POST", "/api/control/recognition_session/rotate", json!({})).await;
+        let recognition=rotated["recognition_token"].as_str().unwrap();
         let armed = f.json("o", "POST", "/api/control/arm", json!({})).await;
         assert_eq!(armed["armed"], true);
-        let fence = f.json("r", "GET", "/api/control/fence", json!({})).await;
-        let switched = f.json("r", "POST", "/api/proposals", proposal(&fence,"program","auto-program",json!({"source_id":"source-3"}))).await;
+        let fence = f.json(recognition, "GET", "/api/control/fence", json!({})).await;
+        let switched = f.json(recognition, "POST", "/api/proposals", proposal(&fence,"program","auto-program",json!({"source_id":"source-3"}))).await;
         assert_eq!(switched["status"], "completed");
         assert_eq!(f.app.output_manager.tv2_source().as_deref(), Some("source-3"));
         assert_eq!(f.backend.start_count(), 4);
-        let grant = f.json("r", "POST", "/api/proposals", proposal(&fence,"ir","auto-ir",json!({"code":"synthetic"}))).await;
+        let grant = f.json(recognition, "POST", "/api/proposals", proposal(&fence,"ir","auto-ir",json!({"ir_code":"synthetic"}))).await;
         assert_eq!(grant["status"], "executing");
         assert!(grant["max_send_ms"].as_i64().unwrap() > 0);
         let action = format!("/api/actions/{}", grant["action_id"].as_str().unwrap());
-        let pending = f.json("r", "GET", &action, json!({})).await;
+        let pending = f.json(recognition, "GET", &action, json!({})).await;
         assert_eq!(pending["status"], "executing");
         assert!(pending.get("max_send_ms").is_none());
-        let result = f.json("r", "POST", &format!("{action}/result"), json!({"outcome":"completed","reason":"sent","observed_state":{"sent":true}})).await;
+        let result = f.json(recognition, "POST", &format!("{action}/result"), json!({"outcome":"completed","reason":"sent","observed_state":{"sent":true}})).await;
         assert_eq!(result["status"], "completed");
         assert_eq!(result["observed_state"], json!({"sent":true}));
-        for role in ["o","r"] { assert_eq!(f.json(role,"GET",&action,json!({})).await, result); }
+        for role in ["o",recognition] { assert_eq!(f.json(role,"GET",&action,json!({})).await, result); }
         f.server.shutdown().await.unwrap();
         drop(f);
         let mut reopened = Fixture::open(&dir.0).await;

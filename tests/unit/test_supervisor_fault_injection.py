@@ -143,6 +143,7 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
         self.assertNotEqual(state['recognition_session_id'], old_fence['recognition_session_id'])
         self.assertEqual(self.operator.get_action_receipt(prior['action_id']), prior)
         self.call('/api/control/arm', {})
+        self.recognition._token = self.config.tokens['recognition']
         rejected = self.recognition.submit_proposal(self.proposal(old_fence, 'old-session'))
         self.assertEqual(rejected['status'], 'rejected')
         self.assertIn(rejected['reason'], ('session_mismatch', 'stale_generation', 'stale_recognition_session'))

@@ -44,15 +44,19 @@ mod entry {
         let com=if config["com-mode"]=="disabled" {None} else {Some(Arc::new(ComWorkerClient::new(ComWorkerConfig {python_exe:config["python-exe"].clone().into(),mode:config["com-mode"].clone(),request_timeout:com_timeout,..Default::default()})))};
         let native=com.as_ref().map(|c|c.clone() as Arc<dyn NativePresentationBackend>);
         let mut router=DirectorPresentationRouter::new(html.clone(),native);router.ack_timeout=ack_timeout;
-        let app=Arc::new(DirectorApp::open(&config["state-dir"],pool,Arc::new(||Ok(hongwai_director::enumerate_windows_outputs().unwrap_or_default())),Arc::new(router)).map_err(|_|())?);
+        let app=Arc::new(DirectorApp::open(&config["state-dir"],pool,Arc::new(||Ok(hongwai_director::enumerate_windows_outputs().unwrap_or_default())),Arc::new(router),policy.clone()).map_err(|_|())?);
         std::fs::create_dir_all(&config["deck-root"]).map_err(|_|())?;
         let mut decks=DeckServer::start(&config["deck-root"],deck).await.map_err(|_|())?;
+        let (expiry_tx,expiry_rx)=tokio::sync::oneshot::channel();
+        let expiry=tokio::spawn(DirectorApp::run_expiry(app.authority.clone(),expiry_rx));
         let mut server=TransportServer::start(TransportConfig {bind_addr:bind,..Default::default()},policy,app,html).await.map_err(|_|())?;
         println!("{}",serde_json::json!({"ready":true,"control_addr":server.addr.to_string(),"deck_addr":decks.addr.to_string(),"receiver_backend":config["receiver-backend"],"com_mode":config["com-mode"]}));
         std::io::stdout().flush().map_err(|_|())?;
         let (tx,rx)=tokio::sync::oneshot::channel::<()>();
         if eof {std::thread::spawn(move || {let mut buf=[0;1024];while matches!(std::io::stdin().read(&mut buf),Ok(n) if n>0) {}let _=tx.send(());});} else {std::mem::forget(tx);}
         tokio::select! {_=tokio::signal::ctrl_c()=>{},_=rx=>{}}
+        let _=expiry_tx.send(());
+        let _=expiry.await;
         let transport_result=server.shutdown().await;
         let deck_result=decks.shutdown().await;
         if let Some(com)=com {let _=com.shutdown().await;}

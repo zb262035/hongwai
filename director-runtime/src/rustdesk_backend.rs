@@ -50,6 +50,20 @@ struct CallbackContext { sink: FrameSink, expected_remote_display: u32 }
 enum SessionEntry { Active(Session), Destroying(Arc<AtomicBool>) }
 struct Session { handle: usize, context: Box<CallbackContext> }
 
+// The ABI caller owns valid allocations for non-null, in-range buffers and user.
+// Length checks reject malformed buffers before constructing any slices.
+extern "C" fn on_status(user: *mut c_void, kind_ptr: *const u8, kind_len: usize, text_ptr: *const u8, text_len: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if user.is_null() || kind_len == 0 || kind_ptr.is_null() || kind_len > 64 { return; }
+        let kind = match std::str::from_utf8(unsafe {std::slice::from_raw_parts(kind_ptr, kind_len)}) {Ok(s)=>s, Err(_)=>return};
+        let text = if text_len == 0 || text_ptr.is_null() || text_len > 512 { "" } else {
+            std::str::from_utf8(unsafe {std::slice::from_raw_parts(text_ptr, text_len)}).unwrap_or("")
+        };
+        let context = unsafe { &*user.cast::<CallbackContext>() };
+        context.sink.report_status(kind, text, Instant::now());
+    }));
+}
+
 extern "C" fn on_frame(user: *mut c_void, frame: *const HongwaiVideoFrameV1) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if user.is_null() || frame.is_null() { return; }
@@ -154,7 +168,7 @@ impl ReceiverBackend for RustDeskDllBackend {
             peer_id_ptr: config.source_id.as_ptr(), peer_id_len: config.source_id.len(),
             host_ptr: config.endpoint.host.as_ptr(), host_len: config.endpoint.host.len(),
             password_ptr: password.as_ptr(), password_len: password.len(),
-            user_data: (&mut *context as *mut CallbackContext).cast(), on_frame: Some(on_frame), on_status: None,
+            user_data: (&mut *context as *mut CallbackContext).cast(), on_frame: Some(on_frame), on_status: Some(on_status),
         };
         let mut handle = std::ptr::null_mut();
         let result = unsafe { (self.create)(&cfg, &mut handle) };
@@ -205,6 +219,37 @@ mod tests {
     fn config() -> SourceConfig {
         SourceConfig {source_id:"offline-probe".into(), alias:"probe".into(),
             endpoint:SourceEndpoint {host:"127.0.0.1".into(), remote_display:2, ..Default::default()}}
+    }
+    #[test]
+    fn status_callback_rejects_malformed_input_and_sanitizes_errors() {
+        let registry=Arc::new(SourceRegistry::default());registry.register(config()).unwrap();
+        let backend=Arc::new(MockReceiverBackend::default());
+        let pool=SessionPool::new(registry.clone(),Arc::new(FrameDistributor::new()),backend.clone(),None);
+        let (id,_)=pool.connect("offline-probe").unwrap();
+        let mut context=Box::new(CallbackContext {sink:backend.sink(id).unwrap(),expected_remote_display:2});
+        let user=(&mut *context as *mut CallbackContext).cast();let kind=b"error";let bad=[0xff];
+        on_status(std::ptr::null_mut(),kind.as_ptr(),5,bad.as_ptr(),1);
+        on_status(user,std::ptr::null(),5,bad.as_ptr(),1);
+        on_status(user,kind.as_ptr(),65,bad.as_ptr(),1);
+        on_status(user,bad.as_ptr(),1,std::ptr::null(),0);
+        on_status(user,kind.as_ptr(),0,bad.as_ptr(),1);
+        assert_eq!(registry.snapshot("offline-probe",Instant::now()).unwrap().status,hongwai_director::SourceStatus::Connected);
+        // Oversized diagnostics must not be read, even from this one-byte allocation.
+        for (text_ptr,text_len) in [(bad.as_ptr(),513),(std::ptr::null(),1),(bad.as_ptr(),1),(std::ptr::null(),0)] {
+            on_status(user,kind.as_ptr(),kind.len(),text_ptr,text_len);
+            let snapshot=registry.snapshot("offline-probe",Instant::now()).unwrap();
+            assert_eq!(snapshot.status,hongwai_director::SourceStatus::Disconnected);
+            assert_eq!(snapshot.last_error.as_deref(),Some("receiver_error"));
+            let (id,_)=pool.connect("offline-probe").unwrap();
+            context.sink=backend.sink(id).unwrap();
+            assert_eq!(registry.snapshot("offline-probe",Instant::now()).unwrap().status,hongwai_director::SourceStatus::Connected);
+        }
+        let stops=backend.stop_count();
+        let text=b"password fake-secret-do-not-log";
+        on_status(user,kind.as_ptr(),5,text.as_ptr(),text.len());
+        let snapshot=registry.snapshot("offline-probe",Instant::now()).unwrap();
+        assert_eq!(snapshot.status,hongwai_director::SourceStatus::Disconnected);
+        assert_eq!(snapshot.last_error.as_deref(),Some("auth_failed"));assert_eq!(backend.stop_count(),stops);
     }
     #[test]
     fn timed_out_destroy_stays_pending_until_cleanup_returns() {

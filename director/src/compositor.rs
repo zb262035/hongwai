@@ -28,10 +28,12 @@ pub enum RegionRenderStatus {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositeReport {pub canvas:CanvasBuffer,pub layout_revision:u64,pub regions:Vec<(String,RegionRenderStatus)>}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScaleMode { #[default] Nearest, Bilinear }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompositorConfig {pub background_bgra:[u8;4],pub waiting_bgra:[u8;4],pub stale_bgra:[u8;4]}
+pub struct CompositorConfig {pub scale_mode:ScaleMode,pub background_bgra:[u8;4],pub waiting_bgra:[u8;4],pub stale_bgra:[u8;4]}
 impl Default for CompositorConfig {
-    fn default()->Self {Self {background_bgra:[24,18,15,255],waiting_bgra:[96,48,24,255],stale_bgra:[24,64,160,255]}}
+    fn default()->Self {Self {scale_mode:ScaleMode::Nearest,background_bgra:[24,18,15,255],waiting_bgra:[96,48,24,255],stale_bgra:[24,64,160,255]}}
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompositorError {
@@ -104,7 +106,7 @@ impl Compositor {
                         placeholder(&mut canvas,rect,config.stale_bgra);
                         RegionRenderStatus::UnsupportedFormat {source_id:region.source_id.clone(),format:frame.format}
                     } else {
-                        render(&mut canvas,rect,frame,region.fit,config.background_bgra)?;
+                        render(&mut canvas,rect,frame,region.fit,config.background_bgra,config.scale_mode)?;
                         RegionRenderStatus::Rendered {source_id:region.source_id.clone(),frame_seq:frame.frame_seq}
                     }
                 },
@@ -125,11 +127,30 @@ impl Compositor {
         Self::compose_layout(canvas_w,canvas_h,&layout,0,&BTreeMap::from([(source_id.into(),owned)]),config)
     }
 }
-fn render(canvas:&mut CanvasBuffer,mut dst:Rect,frame:&VideoFrameBuffer,fit:FitMode,background:[u8;4])->Result<(),CompositorError> {
+// Each axis represents the source pixel-edge coordinate as
+// (origin_numerator + (2*i+1)*span) / denominator. Cover retains its
+// fractional centered crop rather than rounding a source viewport to pixels.
+#[derive(Clone,Copy)]
+struct SampleAxis {origin_numerator:u64,span:u64,denominator:u64,limit:u64}
+impl SampleAxis {
+    fn numerator(self,i:u32)->u64 {self.origin_numerator+(2*i as u64+1)*self.span}
+    fn nearest(self,i:u32)->usize {(self.numerator(i)/self.denominator).min(self.limit-1) as usize}
+    fn bilinear(self,i:u32)->(usize,usize,u32) {
+        // Round to Q8 before subtracting half a pixel; clamp at image edges.
+        // u64 safely holds these products even for u32 source dimensions and
+        // the maximum 7680x4320 canvas. Blends total at most 255*65536.
+        let fixed=((self.numerator(i)*256+self.denominator/2)/self.denominator)
+            .saturating_sub(128).min((self.limit-1)*256);
+        let low=(fixed/256) as usize;
+        (low,(low+1).min(self.limit as usize-1),(fixed%256) as u32)
+    }
+}
+fn render(canvas:&mut CanvasBuffer,mut dst:Rect,frame:&VideoFrameBuffer,fit:FitMode,background:[u8;4],scale_mode:ScaleMode)->Result<(),CompositorError> {
+    if frame.format==PixelFormat::Nv12 {return Err(CompositorError::UnsupportedPixelFormat(frame.format))}
     let minimum=frame.format.min_buffer_len(frame.width,frame.height,frame.stride).map_err(CompositorError::InvalidFrame)?;
     if frame.bytes.len()<minimum {return Err(CompositorError::InvalidFrame(FrameError::BufferTooSmall))}
     if dst.w==0 || dst.h==0 {return Ok(())}
-    fill(canvas,dst,background);
+    let region=dst;
     let (sw,sh)=(frame.width as u64,frame.height as u64);
     if fit==FitMode::Contain {
         let (w,h)=if dst.w as u64*sh<=dst.h as u64*sw {
@@ -137,19 +158,59 @@ fn render(canvas:&mut CanvasBuffer,mut dst:Rect,frame:&VideoFrameBuffer,fit:FitM
         } else {(((dst.h as u64*sw/sh) as u32).max(1),dst.h)};
         dst.x+=(dst.w-w)/2;dst.y+=(dst.h-h)/2;dst.w=w;dst.h=h;
     }
+    // Clear only bars, including when this region overlays another source.
+    if dst.h<region.h {
+        fill(canvas,Rect {h:dst.y-region.y,..region},background);
+        fill(canvas,Rect {y:dst.y+dst.h,h:region.y+region.h-dst.y-dst.h,..region},background);
+    }
+    if dst.w<region.w {
+        fill(canvas,Rect {y:dst.y,h:dst.h,w:dst.x-region.x,..region},background);
+        fill(canvas,Rect {x:dst.x+dst.w,y:dst.y,h:dst.h,w:region.x+region.w-dst.x-dst.w},background);
+    }
     let (dw,dh)=(dst.w as u64,dst.h as u64);
-    for y in 0..dst.h {for x in 0..dst.w {
-        let (x,y)=(x as u64,y as u64);
-        // Pixel-center nearest-neighbor sampling, entirely integer/rational.
-        let (sx,sy)=if fit==FitMode::Cover && sw*dh>sh*dw {
-            ((sw*dh-sh*dw+(2*x+1)*sh)/(2*dh),(2*y+1)*sh/(2*dh))
-        } else if fit==FitMode::Cover && sw*dh<sh*dw {
-            ((2*x+1)*sw/(2*dw),(sh*dw-sw*dh+(2*y+1)*sw)/(2*dw))
-        } else {((2*x+1)*sw/(2*dw),(2*y+1)*sh/(2*dh))};
-        let offset=sy.min(sh-1) as usize*frame.stride as usize+sx.min(sw-1) as usize*4;
-        let pixel=frame.bytes[offset..offset+4].try_into().expect("validated four-byte pixel");
-        put(canvas,dst.x+x as u32,dst.y+y as u32,pixel_to_bgra(frame.format,pixel)?);
-    }}Ok(())
+    let mut ax=SampleAxis {origin_numerator:0,span:sw,denominator:2*dw,limit:sw};
+    let mut ay=SampleAxis {origin_numerator:0,span:sh,denominator:2*dh,limit:sh};
+    if fit==FitMode::Cover && sw*dh>sh*dw {
+        ax=SampleAxis {origin_numerator:sw*dh-sh*dw,span:sh,denominator:2*dh,limit:sw};
+    } else if fit==FitMode::Cover && sw*dh<sh*dw {
+        ay=SampleAxis {origin_numerator:sh*dw-sw*dh,span:sw,denominator:2*dw,limit:sh};
+    }
+    let swap_rb=matches!(frame.format,PixelFormat::Rgba8|PixelFormat::Abgr8);
+    let channels=if swap_rb {[2,1,0]} else {[0,1,2]};
+    let stride=frame.stride as usize;
+    match scale_mode {
+        ScaleMode::Nearest=>{
+            let columns:Vec<usize>=(0..dst.w).map(|x|ax.nearest(x)*4).collect();
+            for y in 0..dst.h {
+                let row=ay.nearest(y)*stride;
+                let start=((dst.y+y) as usize*canvas.width as usize+dst.x as usize)*4;
+                for (out,&x) in canvas.bgra[start..start+dst.w as usize*4].chunks_exact_mut(4).zip(&columns) {
+                    let p=&frame.bytes[row+x..row+x+4];
+                    out.copy_from_slice(&[p[channels[0]],p[1],p[channels[2]],255]);
+                }
+            }
+        },
+        ScaleMode::Bilinear=>{
+            let columns:Vec<_>=(0..dst.w).map(|x| {let (a,b,w)=ax.bilinear(x);(a*4,b*4,w)}).collect();
+            for y in 0..dst.h {
+                let (y0,y1,wy)=ay.bilinear(y);
+                let (row0,row1)=(y0*stride,y1*stride);
+                let start=((dst.y+y) as usize*canvas.width as usize+dst.x as usize)*4;
+                for (out,&(x0,x1,wx)) in canvas.bgra[start..start+dst.w as usize*4].chunks_exact_mut(4).zip(&columns) {
+                    let weights=[(256-wx)*(256-wy),wx*(256-wy),(256-wx)*wy,wx*wy];
+                    for (c,&channel) in channels.iter().enumerate() {
+                        let sum=frame.bytes[row0+x0+channel] as u32*weights[0]
+                            +frame.bytes[row0+x1+channel] as u32*weights[1]
+                            +frame.bytes[row1+x0+channel] as u32*weights[2]
+                            +frame.bytes[row1+x1+channel] as u32*weights[3];
+                        out[c]=((sum+32768)>>16) as u8;
+                    }
+                    out[3]=255;
+                }
+            }
+        },
+    }
+    Ok(())
 }
 
 /// Windows 32-bit BI_RGB BMP, top-down BGRA rows (no row padding required).
@@ -181,6 +242,83 @@ mod tests {
     fn state(frame:Arc<VideoFrameBuffer>)->ConsumerFrameState {ConsumerFrameState::Fresh {frame,skipped:0}}
     fn single(w:u32,h:u32,frame:Arc<VideoFrameBuffer>,fit:FitMode)->CanvasBuffer {
         Compositor::compose_single(w,h,&frame.source_id,&state(frame.clone()),fit,&CompositorConfig::default()).unwrap().canvas
+    }
+    fn bilinear(w:u32,h:u32,f:Arc<VideoFrameBuffer>,fit:FitMode)->CanvasBuffer {
+        let config=CompositorConfig {scale_mode:ScaleMode::Bilinear,..Default::default()};
+        Compositor::compose_single(w,h,&f.source_id,&state(f.clone()),fit,&config).unwrap().canvas
+    }
+    #[test]
+    fn bilinear_exact_stretch_and_rgb_formats() {
+        let expected=[RED,[64,0,191,255],[191,0,64,255],BLUE];
+        for format in [PixelFormat::Bgra8,PixelFormat::Rgba8,PixelFormat::Abgr8,PixelFormat::Argb8] {
+            let mut f=frame("s",2,1,&[RED,BLUE]);
+            let m=Arc::get_mut(&mut f).unwrap();m.format=format;m.stride=12;
+            if matches!(format,PixelFormat::Rgba8|PixelFormat::Abgr8) {
+                for p in m.bytes.chunks_exact_mut(4) {p.swap(0,2);}
+            }
+            m.bytes[3]=0;m.bytes[7]=17;m.bytes.extend_from_slice(&[99;4]);
+            let canvas=bilinear(4,2,f,FitMode::Stretch);
+            for y in 0..2 {for x in 0..4 {assert_eq!(canvas.pixel_at(x,y),expected[x as usize],"{format:?}");}}
+        }
+        let mut f=frame("s",2,2,&[]);let m=Arc::get_mut(&mut f).unwrap();
+        m.format=PixelFormat::Nv12;m.stride=2;m.bytes=vec![0;6];
+        let config=CompositorConfig {scale_mode:ScaleMode::Bilinear,..Default::default()};
+        let report=Compositor::compose_single(4,4,"s",&state(f.clone()),FitMode::Stretch,&config).unwrap();
+        assert!(matches!(report.regions[0].1,RegionRenderStatus::UnsupportedFormat {format:PixelFormat::Nv12,..}));
+        let mut canvas=CanvasBuffer {width:4,height:4,bgra:vec![0;64]};
+        assert_eq!(render(&mut canvas,Rect {x:0,y:0,w:4,h:4},&f,FitMode::Stretch,[0;4],ScaleMode::Bilinear),Err(CompositorError::UnsupportedPixelFormat(PixelFormat::Nv12)));
+    }
+    #[test]
+    fn bilinear_uniform_and_single_pixel_invariance() {
+        let color=[17,103,239,255];
+        for (sw,sh,dw,dh) in [(1,1,9,7),(3,2,11,9),(7,9,3,2)] {
+            for fit in [FitMode::Stretch,FitMode::Contain,FitMode::Cover] {
+                let canvas=bilinear(dw,dh,frame("s",sw,sh,&vec![color;(sw*sh) as usize]),fit);
+                for p in canvas.bgra.chunks_exact(4) {
+                    assert!(p==color || (fit==FitMode::Contain && p==CompositorConfig::default().background_bgra));
+                }
+                assert_eq!(canvas.pixel_at(dw/2,dh/2),color);
+            }
+        }
+    }
+    #[test]
+    fn bilinear_downscale_averages_both_axes() {
+        let pixels:Vec<_>=(0..16).map(|i|[i*10,i*6,i*2,0]).collect();
+        let canvas=bilinear(2,2,frame("s",4,4,&pixels),FitMode::Stretch);
+        for (x,y,value) in [(0,0,25),(1,0,45),(0,1,105),(1,1,125)] {
+            assert_eq!(canvas.pixel_at(x,y),[value,(value as u16*3/5) as u8,value/5,255]);
+        }
+    }
+    #[test]
+    fn bilinear_contain_bars_and_cover_center_crop() {
+        let expected=[RED,[64,0,191,255],[191,0,64,255],BLUE];
+        let bg=CompositorConfig::default().background_bgra;
+        let horizontal=bilinear(4,4,frame("s",2,1,&[RED,BLUE]),FitMode::Contain);
+        let vertical=bilinear(4,4,frame("s",1,2,&[RED,BLUE]),FitMode::Contain);
+        for y in 0..4 {for x in 0..4 {
+            assert_eq!(horizontal.pixel_at(x,y),if y==0 || y==3 {bg} else {expected[x as usize]});
+            assert_eq!(vertical.pixel_at(x,y),if x==0 || x==3 {bg} else {expected[y as usize]});
+        }}
+        // Exercise fractional centered crops in both orientations.
+        let colors=[[0,0,0,255],[40,80,20,255],[80,160,40,255],[120,240,60,255]];
+        let horizontal=bilinear(3,2,frame("s",4,1,&colors),FitMode::Cover);
+        let vertical=bilinear(2,3,frame("s",1,4,&colors),FitMode::Cover);
+        // Visible source span is 1.5, centered at 2: centers 1.0,1.5,2.0.
+        for i in 0..3 {
+            let expected=[40+i as u8*20,80+i as u8*40,20+i as u8*10,255];
+            for j in 0..2 {assert_eq!(horizontal.pixel_at(i,j),expected);assert_eq!(vertical.pixel_at(j,i),expected);}
+        }
+    }
+    #[test]
+    fn bilinear_q8_rounding_and_large_axis_bounds() {
+        let axis=SampleAxis {origin_numerator:0,span:2,denominator:6,limit:2};
+        assert_eq!(axis.bilinear(0),(0,1,0));
+        assert_eq!(axis.bilinear(1),(0,1,128));
+        assert_eq!(axis.bilinear(2),(1,1,0));
+        let axis=SampleAxis {origin_numerator:0,span:7680,denominator:8640,limit:7680};
+        assert!(axis.bilinear(4319).1<7680);
+        let canvas=bilinear(3,1,frame("s",2,1,&[RED,BLUE]),FitMode::Stretch);
+        assert_eq!(canvas.pixel_at(1,0),[128,0,128,255]);
     }
     #[test]
     fn exact_rgb_byte_orders_alpha_and_padded_stride() {

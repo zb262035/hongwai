@@ -17,6 +17,7 @@
   };
   let authenticated = false, refreshing = false, sources = [], draft = null;
   const previews = new Map();
+  let previewFps = 5, previewTimer = null;
   const pretty = value => JSON.stringify(value, null, 2);
   const requestId = () => crypto.randomUUID();
   function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
@@ -128,7 +129,7 @@
       if (signature !== outputSignature) {renderOutputs(physical, bindings); outputSignature = signature;}
       $('presentation').textContent = pretty(observation);
       $('output-status').textContent = pretty(outputStatus);
-      $('credential-refs').replaceChildren(el('p', credentials.available ? 'DPAPI Vault ??' : 'Vault ???'));
+      $('credential-refs').replaceChildren(el('p', credentials.available ? 'DPAPI 凭据库已就绪' : 'DPAPI 凭据库不可用'));
       for (const ref of credentials.refs) { const row = el('div', undefined, 'row'); row.append(el('span', ref), button('Delete', () => mutate('deleteCredential', undefined, ref))); $('credential-refs').append(row); }
     } finally { refreshing = false; }
   }
@@ -166,11 +167,19 @@
       const r = await response(routes[id][1], {signal:state.controller.signal}); const blob = await r.blob();
       if (!authenticated || document.hidden) return;
       const url = URL.createObjectURL(blob); const old = state.url; state.url = url; $(id).src = url; if (old) URL.revokeObjectURL(old);
-      $(`${id}-status`).textContent = '活动画面 · 1 FPS';
+      $(`${id}-status`).textContent = `活动画面 · ${previewFps} FPS（960×540 网页预览）`;
     } catch (_) { $(`${id}-status`).textContent = '预览不可用'; }
     finally {state.busy = false; state.controller = null;}
   }
-  setInterval(() => {preview('tv1'); preview('tv2');}, 1000);
+  function startPreviewTimer() {
+    clearInterval(previewTimer);
+    const value = $('preview-fps').value;
+    previewFps = ['1', '5', '10'].includes(value) ? Number(value) : 5;
+    $('preview-fps').value = String(previewFps);
+    previewTimer = setInterval(() => {preview('tv1'); preview('tv2');}, Math.round(1000 / previewFps));
+  }
+  $('preview-fps').addEventListener('change', startPreviewTimer);
+  startPreviewTimer();
   setInterval(() => {if (authenticated && !document.hidden) run(refresh);}, 3000);
   document.addEventListener('visibilitychange', () => {if (document.hidden) clearPreviews();});
   window.addEventListener('pagehide', clearPreviews);

@@ -464,11 +464,9 @@ impl DirectorApp {
         };
         let mut sources=BTreeMap::new();
         for region in &spec.regions {
-            if let Ok(mut sub)=self.pool.inner.frames.subscribe(&region.source_id,"http-preview") {
-                sources.insert(region.source_id.clone(),sub.poll_latest(Instant::now(),Duration::from_secs(2)));
-            }
+            sources.insert(region.source_id.clone(),self.pool.inner.poll_source_for_render(&region.source_id,"http-preview",Instant::now()));
         }
-        match Compositor::compose_layout(640,360,&spec,0,&sources,&CompositorConfig::default()) {
+        match Compositor::compose_layout(960,540,&spec,0,&sources,&CompositorConfig { scale_mode: hongwai_director::ScaleMode::Bilinear, ..Default::default() }) {
             Ok(report)=>HttpResponse {status:200,headers:vec![("Content-Type".into(),"image/bmp".into())],body:encode_bmp_bgra(&report.canvas)},
             Err(_)=>internal(),
         }
@@ -859,8 +857,10 @@ mod tests {
             assert!(headers.to_lowercase().contains("content-type: image/bmp"));
             assert_eq!(&bmp[..2], b"BM");
             assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()) as usize, bmp.len());
-            assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 640);
-            assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()).abs(), 360);
+            assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 960);
+            assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), -540);
+            assert_eq!(u16::from_le_bytes(bmp[26..28].try_into().unwrap()), 1);
+            assert_eq!(u16::from_le_bytes(bmp[28..30].try_into().unwrap()), 32);
         }
         let rotated=f.json("s", "POST", "/api/control/recognition_session/rotate", json!({})).await;
         let recognition=rotated["recognition_token"].as_str().unwrap();

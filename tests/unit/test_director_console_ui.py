@@ -48,7 +48,7 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         parser = ShellParser()
         parser.feed(html)
-        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205b'])
+        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205c'])
         self.assertEqual(parser.inline, [])
         for forbidden in ['localStorage', 'sessionStorage', 'innerHTML', 'console.log', 'console.debug']:
             self.assertNotIn(forbidden, js)
@@ -60,7 +60,14 @@ class DirectorConsoleUI(unittest.TestCase):
         self.assertIn('document.hidden', js)
         self.assertIn('state.busy', js)
         self.assertIn("cache: 'no-store'", js)
-        self.assertIn("}, 1000)", js)
+        self.assertIn('id="preview-fps"', html)
+        self.assertIn("['1', '5', '10'].includes(value) ? Number(value) : 5", js)
+        self.assertIn("clearInterval(previewTimer)", js)
+        self.assertIn("previewTimer = setInterval(", js)
+        self.assertIn("Math.round(1000 / previewFps)", js)
+        self.assertIn("$('preview-fps').addEventListener('change', startPreviewTimer)", js)
+        self.assertIn('DPAPI 凭据库已就绪', js)
+        self.assertNotIn('DPAPI Vault ??', js)
 
     def test_dom_ids_and_js_boot_without_error(self):
         html = (ROOT / 'templates/director.html').read_text(encoding='utf-8-sig')
@@ -80,6 +87,7 @@ const elements = new Map([...ids].map(id => [id, element()]));
 global.document = {getElementById:id => elements.get(id) || null, createElement:element, addEventListener(){}, hidden:true};
 global.window = {addEventListener(){}};
 global.setInterval = () => 0;
+global.clearInterval = () => {};
 global.fetch = async () => ({status:401, ok:false});
 vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
 """
@@ -124,7 +132,9 @@ vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
                     self.assertIn('method=="DELETE" && path.strip_prefix("/api/outputs/bind/")', allowed)
 
     def test_live_binary_cookie_session(self):
-        binary = ROOT / 'director-runtime/target/debug/hongwai-director.exe'
+        binary = ROOT / 'director-runtime/target/release/hongwai-director.exe'
+        if not binary.exists():
+            binary = ROOT / 'director-runtime/target/debug/hongwai-director.exe'
         if not binary.exists():
             self.skipTest('Director has not been built')
         def port():
@@ -159,7 +169,7 @@ vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
                         if proc.poll() is not None or time.monotonic() > deadline:
                             self.fail('Director failed to start')
                         time.sleep(.1)
-                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205b', 'application/javascript')]:
+                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205c', 'application/javascript')]:
                     status, headers, body = request('GET', path)
                     self.assertEqual(status, 200)
                     self.assertEqual(headers['cache-control'], 'no-store')

@@ -1,0 +1,385 @@
+# -*- coding: utf-8 -*-
+"""ASR 引擎：模型装载/切换/转写的唯一实现 (从 listen_manager 提取)。
+
+ListenManager 通过 facade 属性与方法委托使用本引擎, 对外契约不变。
+含后端自适应: CUDA EP 可用 -> fp32 最快; 加载失败 -> 自动切 int8 (CPU 快约 2 倍)。
+"""
+import logging
+import os
+import re
+import threading
+
+from app.config import (
+    SENSEVOICE_MODEL_DIR, SENSEVOICE_FILES, SENSEVOICE_INT8_ENCODER,
+    VOSK_MODEL_DIR, VOSK_FULL_MODEL_DIR,
+)
+
+logger = logging.getLogger(__name__)
+
+# Lazy imports (重库延后到首次实例化)
+torch = None
+np = None
+SenseVoiceSmall = None
+VoskModel = None
+VoskRecognizer = None
+
+
+def _init_imports():
+    global torch, np, SenseVoiceSmall, VoskModel, VoskRecognizer
+    if torch is not None:
+        return
+    import torch as _torch
+    import numpy as _np
+    torch = _torch
+    np = _np
+    try:
+        from sensevoice.onnx.sense_voice_ort_session import SenseVoiceInferenceSession
+        SenseVoiceSmall = SenseVoiceInferenceSession
+        logger.info("SenseVoice ONNX import OK")
+    except Exception as e:
+        logger.warning(f"sensevoice-onnx not available: {e}")
+    try:
+        from vosk import Model as VM, KaldiRecognizer as KR
+        VoskModel = VM
+        VoskRecognizer = KR
+        logger.info("Vosk import OK")
+    except Exception as e:
+        logger.warning(f"Vosk not available: {e}")
+
+
+def _register_nvidia_pip_dll_dirs():
+    """pip 安装的 nvidia-*-cu12 包把 CUDA/cuDNN DLL 放在
+    site-packages/nvidia/*/bin，不在默认搜索路径——不注册的话
+    onnxruntime CUDA EP 会静默回退 CPU (缺 cudnn64_9.dll 等)。"""
+    if not hasattr(os, 'add_dll_dir'):
+        return
+    try:
+        import site
+        for sp in site.getsitepackages():
+            for sub in ('cudnn/bin', 'cublas/bin', 'cuda_runtime/bin',
+                        'cufft/bin', 'cuda_nvrtc/bin'):
+                d = os.path.join(sp, 'nvidia', *sub.split('/'))
+                if os.path.isdir(d):
+                    try:
+                        os.add_dll_dir(d)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+# Lazy imports
+torch = None
+np = None
+SenseVoiceSmall = None
+VoskModel = None
+VoskRecognizer = None
+
+
+
+class ASREngine:
+    AVAILABLE_MODELS = {
+        # speed 标注基于 2026-09 基准 (RTX 3060 Laptop): GPU 上 fp32 最快(~35ms),
+        # int8 量化算子不走 CUDA EP 高效内核反而慢 4 倍; int8 价值在 CPU (快约 2 倍),
+        # CUDA 加载失败时自动切换 int8 兜底
+        "sensevoice": {"name": "SenseVoice (ONNX FP32)", "version": "FP32",
+                       "speed": "Fastest (GPU)", "accuracy": "High"},
+        "sensevoice-int8": {"name": "SenseVoice (int8 量化)", "version": "INT8",
+                            "speed": "Fast (CPU)", "accuracy": "High"},
+        "vosk": {"name": "Vosk", "version": "0.22",
+                 "speed": "Fast", "accuracy": "Medium"},
+    }
+
+    def __init__(self):
+        _init_imports()
+        # 恢复上次的模型选择（引擎在 init_db 前实例化，首次运行表不存在需容错）
+        try:
+            from app import storage as _storage
+            persisted = _storage.get_setting('asr_model')
+        except Exception:
+            persisted = None
+        # 缺省 fp32: CUDA EP 可用时最快 (实测 GPU fp32≈35ms < int8-CPU≈78ms)。
+        # CUDA 加载失败时 _load_sensevoice_model 会自动切换 int8 (CPU 上快约 2 倍)
+        self.current_model = persisted if persisted in self.AVAILABLE_MODELS else "sensevoice"
+        self.asr_model = None
+        self.asr_frontend = None
+        self.vosk_model = None
+        self.vosk_recognizer = None
+
+        self._model_loaded = {}
+        # 手动卸载状态：卸载后切换模型/识别都不自动加载，
+        # 只有显式 load（装载按钮/注册动作）才恢复
+        self._manual_unloaded = False
+        self._gpu_available = self._check_gpu_support()
+        self._model_lock = threading.Lock()
+
+    def gpu_status(self):
+        return self._gpu_available
+
+
+    def _check_gpu_support(self):
+        info = {"cuda": False, "directml": False, "onnx_gpu": False, "onnx_providers": []}
+        if torch is not None:
+            try:
+                info["cuda"] = torch.cuda.is_available()
+                if info["cuda"]:
+                    info["cuda_device"] = torch.cuda.get_device_name(0)
+            except Exception:
+                pass
+        try:
+            import onnxruntime as ort
+            providers = ort.get_available_providers()
+            info["onnx_providers"] = providers
+            if 'CUDAExecutionProvider' in providers:
+                info["onnx_gpu"] = True
+                info["onnx_provider"] = "CUDAExecutionProvider"
+                info["onnx_provider_name"] = "CUDA"
+            elif 'DmlExecutionProvider' in providers:
+                info["onnx_gpu"] = True
+                info["onnx_provider"] = "DmlExecutionProvider"
+                info["onnx_provider_name"] = "DirectML"
+            else:
+                info["onnx_provider"] = "CPUExecutionProvider"
+                info["onnx_provider_name"] = "CPU"
+        except Exception:
+            pass
+        return info
+
+    def _detect_onnx_gpu(self):
+        if self._gpu_available.get("onnx_gpu"):
+            return 0
+        return -1
+
+
+    def _resolve_vosk_dir(self):
+        """Prefer the full Vosk model when downloaded; fall back to small."""
+        for d in (VOSK_FULL_MODEL_DIR, VOSK_MODEL_DIR):
+            if os.path.exists(d):
+                return d
+        return None
+
+    def get_available_models(self):
+        available = {}
+        if SenseVoiceSmall is not None:
+            base = [f for f in SENSEVOICE_FILES if f != "sense-voice-encoder.onnx"]
+            if all(os.path.exists(os.path.join(SENSEVOICE_MODEL_DIR, f)) for f in base):
+                available["sensevoice"] = self.AVAILABLE_MODELS["sensevoice"]
+                if os.path.exists(os.path.join(SENSEVOICE_MODEL_DIR, SENSEVOICE_INT8_ENCODER)):
+                    available["sensevoice-int8"] = self.AVAILABLE_MODELS["sensevoice-int8"]
+        if VoskModel is not None:
+            if self._resolve_vosk_dir():
+                available["vosk"] = self.AVAILABLE_MODELS["vosk"]
+        return available
+
+    def get_current_model(self):
+        return self.current_model
+
+    def set_model(self, model_id):
+        if model_id in self.AVAILABLE_MODELS:
+            with self._model_lock:
+                old = self.current_model
+                if old != model_id:
+                    # 切换时卸载旧模型：Vosk 全量 ~1.5GB 内存 / ONNX 会话占显存
+                    self._unload_asr_family(old)
+                self.current_model = model_id
+            try:
+                from app import storage as _storage
+                _storage.set_setting('asr_model', model_id)  # 重启后保持选择
+            except Exception:
+                pass
+            if self._manual_unloaded:
+                # 手动卸载状态下只切换选择，不自动装载
+                logger.info(f"ASR model switched to {model_id} (stays unloaded, manual mode)")
+                return True, f"Model set to {model_id}（当前处于卸载状态，需手动装载）"
+            self.load_asr_model()
+            return True, f"Model set to {model_id}"
+        return False, f"Unknown model: {model_id}"
+
+    def unload_asr_model(self):
+        """Unload all ASR models to free memory. Enters manual mode: nothing
+        auto-loads afterwards — only explicit load (button / registration)."""
+        with self._model_lock:
+            self._unload_asr_family(None)
+            self._manual_unloaded = True  # M6: 锁内置位, 消除卸载后自动复活的竞态窗口
+        # 主动归还显存（torch 缓存池 + ONNX Runtime arena 依赖对象销毁）
+        try:
+            import gc
+            gc.collect()
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        logger.info("ASR models unloaded (manual mode: no auto reload)")
+        return True, "ASR model unloaded"
+
+    def _unload_asr_family(self, model_id):
+        """Free memory of one ASR model family (None = all)."""
+        if model_id in (None, "sensevoice", "sensevoice-int8"):
+            self.asr_model = None
+            self.asr_frontend = None
+            self._model_loaded.pop("sensevoice", None)
+            self._model_loaded.pop("sensevoice-int8", None)
+        if model_id in (None, "vosk"):
+            self.vosk_model = None
+            self._model_loaded.pop("vosk", None)
+
+    def load_asr_model(self):
+        self._manual_unloaded = False  # 显式装载退出手动模式
+        if self._model_loaded.get(self.current_model):
+            return
+        with self._model_lock:
+            if self.current_model in ("sensevoice", "sensevoice-int8"):
+                self._load_sensevoice_model()
+            elif self.current_model == "vosk":
+                self._load_vosk_model()
+
+    def _load_sensevoice_model(self):
+        model_id = self.current_model  # "sensevoice" (FP32) or "sensevoice-int8" (量化)
+        if self._model_loaded.get(model_id):
+            logger.debug(f"{model_id} already loaded, skipping")
+            return
+        if SenseVoiceSmall is None:
+            logger.warning("SenseVoice not available")
+            return
+        try:
+            local_path = SENSEVOICE_MODEL_DIR
+            encoder = (SENSEVOICE_INT8_ENCODER if model_id == "sensevoice-int8"
+                       else "sense-voice-encoder.onnx")
+            required = [f for f in SENSEVOICE_FILES if f != "sense-voice-encoder.onnx"] + [encoder]
+            if not all(os.path.exists(os.path.join(local_path, f)) for f in required):
+                logger.error(f"SenseVoice model files missing (encoder={encoder})")
+                return
+
+            from sensevoice.onnx.sense_voice_ort_session import SenseVoiceInferenceSession
+            from sensevoice.utils.frontend import WavFrontend
+            self.asr_frontend = WavFrontend(os.path.join(local_path, 'am.mvn'))
+
+            gpu_id = self._detect_onnx_gpu()
+            # CUDA EP 依赖的 cuDNN/cuBLAS DLL 需先注册才能加载 (否则静默回退 CPU)
+            if gpu_id == 0:
+                _register_nvidia_pip_dll_dirs()
+            import multiprocessing
+            optimal_threads = max(1, min(multiprocessing.cpu_count(), 4))
+
+            self.asr_model = SenseVoiceSmall(
+                os.path.join(local_path, "embedding.npy"),
+                os.path.join(local_path, encoder),
+                os.path.join(local_path, "chn_jpn_yue_eng_ko_spectok.bpe.model"),
+                gpu_id,
+                optimal_threads
+            )
+            self._model_loaded[model_id] = True
+            # 诚实监控: 读实际会话的 provider (编译期列表含 CUDA 不代表加载成功,
+            # cuDNN 缺失时会静默回退 CPU, 之前的 gpu_debug 一直在误导)
+            try:
+                actual = list(self.asr_model.encoder.session.get_providers())
+            except Exception:
+                actual = []
+            if actual:
+                self._gpu_available['onnx_actual_providers'] = actual
+                if any('CUDA' in p for p in actual):
+                    self._gpu_available['onnx_gpu'] = True
+                    self._gpu_available['onnx_provider'] = actual[0]
+                    self._gpu_available['onnx_provider_name'] = 'CUDA'
+                elif any('Dml' in p for p in actual):
+                    self._gpu_available['onnx_gpu'] = True
+                    self._gpu_available['onnx_provider'] = 'DmlExecutionProvider'
+                    self._gpu_available['onnx_provider_name'] = 'DirectML'
+                else:
+                    self._gpu_available['onnx_gpu'] = False
+                    self._gpu_available['onnx_provider'] = 'CPUExecutionProvider'
+                    self._gpu_available['onnx_provider_name'] = 'CPU'
+            backend = self._gpu_available.get('onnx_provider_name', '未知')
+            logger.info(f"SenseVoice model loaded (encoder={encoder}, 实际后端={backend}, "
+                        f"providers={actual or '?'})")
+            if backend == 'CPU' and gpu_id == 0:
+                # CPU 兜底自适应: fp32 在 CPU 上比 int8 慢约 2 倍, 自动切换
+                # (仅本次运行时切换, 不覆盖用户的持久化模型选择)
+                if (model_id == "sensevoice"
+                        and os.path.exists(os.path.join(
+                            local_path, SENSEVOICE_INT8_ENCODER))):
+                    logger.warning("CUDA EP 加载失败, ASR 运行在 CPU 上 —— "
+                                   "已自动切换到 int8 编码器 (CPU 上快约 2 倍)")
+                    self._unload_asr_family('sensevoice')
+                    self.current_model = 'sensevoice-int8'
+                    self._load_sensevoice_model()
+                    return
+                logger.warning("ASR 运行在 CPU 上：CUDA EP 加载失败 (通常是 cuDNN 9 / "
+                               "CUDA 12 DLL 缺失, pip 安装 nvidia-cudnn-cu12 等可修复)")
+        except Exception as e:
+            logger.error(f"SenseVoice load error: {e}")
+            import traceback; traceback.print_exc()
+
+    def _load_vosk_model(self):
+        if self._model_loaded.get("vosk"):
+            return
+        if VoskModel is None:
+            return
+        try:
+            model_dir = self._resolve_vosk_dir()
+            if model_dir:
+                # 抑制 Kaldi 内部 LOG 刷屏（模型加载时会打几十行技术细节）
+                try:
+                    import vosk as _vosk
+                    if hasattr(_vosk, 'SetLogLevel'):
+                        _vosk.SetLogLevel(-1)
+                except Exception:
+                    pass
+                self.vosk_model = VoskModel(model_dir)
+                self._model_loaded["vosk"] = True
+                logger.info(f"Vosk model loaded from {model_dir}")
+        except Exception as e:
+            logger.error(f"Vosk load error: {e}")
+
+
+    def transcribe(self, audio_bytes, waveform=None):
+        # M7: 锁内快照引擎选择, 防切换瞬间在途推理引用 None
+        with self._model_lock:
+            model_id = self.current_model
+        if model_id in ("sensevoice", "sensevoice-int8"):
+            return self._transcribe_sensevoice(audio_bytes, waveform)
+        elif model_id == "vosk":
+            return self._transcribe_vosk(audio_bytes, waveform)
+        return ""
+
+    def _transcribe_sensevoice(self, audio_bytes, waveform=None):
+        if not (self.asr_model and self.asr_frontend):
+            return ""
+        try:
+            if waveform is None:
+                waveform = self._preprocess_audio(audio_bytes)
+                if waveform is None:
+                    return ""
+            feats = self.asr_frontend.get_features(waveform)
+            result = self.asr_model(feats[None, ...], language=3, use_itn=False)
+            if isinstance(result, str):
+                text = result
+            elif isinstance(result, (list, tuple)) and len(result) > 0:
+                text = str(result[0]) if result[0] else ""
+            else:
+                text = str(result) if result else ""
+            return self._clean_asr_text(text)
+        except Exception as e:
+            logger.error(f"SenseVoice error: {e}")
+            return ""
+
+    def _transcribe_vosk(self, audio_bytes, waveform=None):
+        if not self._model_loaded.get("vosk") or not self.vosk_model:
+            return ""
+        try:
+            if waveform is None:
+                waveform = self._preprocess_audio(audio_bytes)
+                if waveform is None:
+                    return ""
+            audio_int16 = (waveform * 32767).astype(np.int16)
+            rec = VoskRecognizer(self.vosk_model, TARGET_SAMPLE_RATE)
+            rec.SetWords(False)
+            rec.AcceptWaveform(audio_int16.tobytes())
+            return json.loads(rec.FinalResult()).get("text", "").strip()
+        except Exception as e:
+            logger.error(f"Vosk error: {e}")
+            return ""
+
+    def _clean_asr_text(self, text):
+        text = re.sub(r'<\|[^|]+\|>', '', text)
+        return text.replace(' ', '').strip()
+

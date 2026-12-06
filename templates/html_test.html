@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>HTML 演示桥测试页</title>
+<style>
+    body { margin:0; font-family:'HarmonyOS Sans SC','Microsoft YaHei',sans-serif;
+           background:#0F172A; color:#F1F5F9; }
+    .slide { display:none; height:100vh; flex-direction:column;
+             align-items:center; justify-content:center; gap:24px; }
+    .slide.active { display:flex; }
+    h1 { font-size:3.2rem; margin:0; }
+    h2 { font-size:2.4rem; margin:0; color:#60A5FA; }
+    .step-el { font-size:1.6rem; opacity:0; transform:translateY(16px);
+               transition:all .4s ease; padding:10px 28px;
+               background:#1E293B; border-radius:12px; }
+    .step-el.shown { opacity:1; transform:none; }
+    .badge { position:fixed; top:16px; left:16px; font-size:0.9rem; color:#94A3B8; }
+    .hint { color:#64748B; font-size:0.95rem; }
+</style>
+</head>
+<body>
+<div class="badge">测试演示页 · 3 页 × 每页 2 步动画</div>
+
+<div class="slide" data-page="1">
+    <h1>第一页 · 开场</h1>
+    <div class="step-el">步骤 1：问候评委</div>
+    <div class="step-el">步骤 2：介绍作品名称</div>
+</div>
+<div class="slide" data-page="2">
+    <h2>第二页 · 系统架构</h2>
+    <div class="step-el">步骤 1：语音采集层</div>
+    <div class="step-el">步骤 2：算法执行层</div>
+</div>
+<div class="slide" data-page="3">
+    <h2>第三页 · 效果演示</h2>
+    <div class="step-el">步骤 1：请看大屏幕（切分屏器）</div>
+    <div class="step-el">步骤 2：总结收尾</div>
+</div>
+
+<script>
+    // ==== 极简"页+步"演示引擎, 演示通用契约的接入方式 ====
+    var cur = { page: 1, step: 0 };
+    var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+
+    function render() {
+        slides.forEach(function (s) {
+            s.classList.toggle('active', +s.dataset.page === cur.page);
+            if (+s.dataset.page === cur.page) {
+                var els = s.querySelectorAll('.step-el');
+                for (var i = 0; i < els.length; i++) els[i].classList.toggle('shown', i < cur.step);
+            }
+        });
+    }
+    function totalSteps(p) {
+        var s = slides[p - 1];
+        return s ? s.querySelectorAll('.step-el').length : 0;
+    }
+
+    // 通用契约: 供 ppt-bridge.js 调用 (任何自写演示照此暴露即可)
+    window.__pptGoto = function (page, step) {
+        page = Math.min(Math.max(1, page), slides.length);
+        if (page !== cur.page) cur.step = 0;               // 换页重置动画
+        cur.page = page;
+        cur.step = Math.min(Math.max(0, step || 0), totalSteps(page));
+        render();
+    };
+    window.__pptStatus = function () {
+        return { page: cur.page, step: cur.step, total: slides.length };
+    };
+    window.__pptStep = function (dir) {
+        var t = totalSteps(cur.page);
+        if (dir > 0) {
+            if (cur.step < t) cur.step++;
+            else if (cur.page < slides.length) { cur.page++; cur.step = 0; }
+        } else {
+            if (cur.step > 0) cur.step--;
+            else if (cur.page > 1) { cur.page--; cur.step = totalSteps(cur.page); }
+        }
+        render();
+    };
+
+    // 键盘也可操作 (桥的键盘兜底同样生效)
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowRight' || e.key === ' ') window.__pptStep(1);
+        if (e.key === 'ArrowLeft') window.__pptStep(-1);
+    });
+
+    render();
+</script>
+<script src="/static/ppt-bridge.js?v=20260830a"></script>
+</body>
+</html>

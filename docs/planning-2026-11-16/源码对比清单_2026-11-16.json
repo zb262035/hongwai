@@ -1,0 +1,137 @@
+[
+  {
+    "file": "AGENTS.md",
+    "desktop_sha256": "7df73cfbe38582a3cd1b9d6660d4483eab3aaccf869e5c730a2a6c37fcb8f640",
+    "local_sha256": "c6e9b7599857407d3021cafd2cf6eea3edba29902e3cffad5f9247f4ea817d99"
+  },
+  {
+    "file": "app/api/routes.py",
+    "desktop_sha256": "c4cd2c514bf95eeaf971349e0cc55c76c0520bf72cd33cd583c5b76061b96e03",
+    "local_sha256": "b7b9e280addb8b964fb6639b7bd80f2d1be4e2d5cd5366eaeb578039a2906f7c"
+  },
+  {
+    "file": "app/asr_stream.py",
+    "desktop_sha256": "7bc33c30b96c0b38a556e9a2a94ed78bbb8f8029e9306f461d5b9f84da2a508e",
+    "local_sha256": "4c886c50b05bc09f4bbba4a4b516507b3e7c535e9af2573e452d17539a1d338f"
+  },
+  {
+    "file": "app/config.py",
+    "desktop_sha256": "390b7351faac3a1ea09be6a28c7d10432cce67b3148e716fa78023a677129094",
+    "local_sha256": "51821b4ae34495d9f050df86ffa2eac76215f79e9879c79cd96ed51dc1d632a9"
+  },
+  {
+    "file": "app/kws_sherpa.py",
+    "desktop_sha256": "f491e3835f6791f4b3a49ade29dd32d161bfd8d3a5ce60c1c1a23a31014ae448",
+    "local_sha256": "470ee67734e8a80d5725240f80171efa9941fded164cf3d089ad9627bedc6e89"
+  },
+  {
+    "file": "app/main.py",
+    "desktop_sha256": "07a52083a7a157f61015c54d824209f913e578b02bd0b63b04a744aae30ee7d2",
+    "local_sha256": "9f5146f67204c982eb552871fb79d4b2b0cf38693cd40dd49d323808d34e0781"
+  },
+  {
+    "file": "app/managers/asr_engine.py",
+    "desktop_sha256": "87da7a8e9335519f1effcea76ccc1a8c2eb378dfdc52bd78971cdb7ffd162c29",
+    "local_sha256": "5d26f05082014f33e153847734381d1b51bbb14e5a73d071c659ed44a33e4caa"
+  },
+  {
+    "file": "app/managers/html_ppt_manager.py",
+    "desktop_sha256": "a9aeda88fc796f3c72da21c889e883ccda91c287f284c7cc6d4b2fd10f192720",
+    "local_sha256": "36c6ec17d3edb05baddc2fb4ecbc73dd59f8c704357c9b07ad5667c739136d1f"
+  },
+  {
+    "file": "app/managers/listen_manager.py",
+    "desktop_sha256": "bee6e642866f115cf0978531fd30da9c6c45ccd72cf636098b2b80e5ab2a9959",
+    "local_sha256": "2b3d8bceaf8fc9188fa1633cd4d00809967574cc9bb8ab597c443ddc789fdb61"
+  },
+  {
+    "file": "app/managers/ppt_manager.py",
+    "desktop_sha256": "9b1c0e9495375e6b9c197f82adfd45848a8f291d67523b48177a095906a06f46",
+    "local_sha256": "06f521c92f68443631cd0b6178b7290519dd7c2d9258c17e0525394aa00b1fae"
+  },
+  {
+    "file": "app/managers/presentation_manager.py",
+    "desktop_sha256": "b5029ad685478c66ffa0c6a456ec1c8b4d0c7c401b14e82a3ddcb966e6e75701",
+    "local_sha256": "06ff05e8da1c6a4c4eefca5d4deb06a9b782754e23b842c982ce314cb7f250c2"
+  },
+  {
+    "file": "app/managers/serial_manager.py",
+    "desktop_sha256": "113b8c8b35076a3cffb2a9ac2b0fca7cff973a859f965735ab6068e89f9a5117",
+    "local_sha256": "aad899332de03e39576896cdfa8fa392333b134bff7945c8e85facc6d14e9505"
+  },
+  {
+    "file": "app/managers/voiceprint_manager.py",
+    "desktop_sha256": "8da8ec60736419750b54de7c92b9f6c00460e22088c917a5145b6cdad371b0e8",
+    "local_sha256": "80252ee6b857fe352e9dc7fc8d44963a0a84ee1c3d1d6c606c216d476fc9ad05"
+  },
+  {
+    "file": "app/storage.py",
+    "desktop_sha256": "34ee0902f40043f79b17da2b323bf5e71d097ee0d077bce3af4fac062b2098a9",
+    "local_sha256": "13417da0e9aa2a18ed15bcef01cc2155cd52d0244de148d4d3e00b035ea6affb"
+  },
+  {
+    "file": "app/vad.py",
+    "desktop_sha256": "007384a2fbfe015050b507b76004b7c90ef02e441ff1e3661e35461a435caa45",
+    "local_sha256": "62da15f1a07f576d4d073809f25268627bfdfa99747a0a8f9cccbbc004e0a792"
+  },
+  {
+    "file": "docs/ppt-control.md",
+    "desktop_sha256": "c633d321c7f958bac83fa0325688ec184b0c051b356522aafc41cf234558353f",
+    "local_sha256": "a3cbe8e39d3280976b2fe1bfce2f54586883516f7f198645f279adab3beae6f4"
+  },
+  {
+    "file": "requirements.txt",
+    "desktop_sha256": "7f8a6fcf1c4b596b1aedccf997bc09e815bc3bb75154b8a6e0547a9085c0e882",
+    "local_sha256": "18dda6c64de89216efc02e38cfa1218a17c7deb9b8fb4056a0eba83f2236a38f"
+  },
+  {
+    "file": "scripts/enhance_training.py",
+    "desktop_sha256": "597eb497825f59569c528f208c560efd42866199349ca1d4c25939c1a1c09ba3",
+    "local_sha256": "361eb034c3ef5057b0bb3217dfd07fc7117af38b1ddf176baa298554f65acd9f"
+  },
+  {
+    "file": "static/css/style.css",
+    "desktop_sha256": "552b21790e2489371e93d5c72c940842a49d028387bc4fdae96c902027037302",
+    "local_sha256": "79f3dfcea7829c462d9999f6cff929d256b9aacc1f241e5347d540be35f1ece5"
+  },
+  {
+    "file": "static/js/modules/app-core.js",
+    "desktop_sha256": "5e927b9793724ba3de1fa1b99f0f678dd8dc0bad6db586e0c0faf8bfa3fc2422",
+    "local_sha256": "c375fd4d936060a24037bbe07f0bbcbdf32df008afb6bb005c9205c569ddb1f1"
+  },
+  {
+    "file": "static/js/modules/app-listen.js",
+    "desktop_sha256": "0b787de647392be6d29fad09a4b3762edca2724096f50db41ca066b153d03f26",
+    "local_sha256": "b626f3168ec426baccc15ae4c626e71b73408e08c68a37ff927c83421f83f7ee"
+  },
+  {
+    "file": "static/js/modules/app-manage.js",
+    "desktop_sha256": "a2497040f933247dea672e879c51fee506751eaf29b5de10761a00d90d912a8b",
+    "local_sha256": "7fadda087e548fbfded0f26b78d89a0f8e15249c1568643d343a8f5f1e2afd45"
+  },
+  {
+    "file": "static/js/modules/app-utils.js",
+    "desktop_sha256": "01b7fe14e64609928069c35b5ab554c9460f5940ba4a75246891be1d9e10c6e9",
+    "local_sha256": "e3c3c7f6ae0df8e24b66ff21cbc345bc46783bd578da775ad144ceb61387add0"
+  },
+  {
+    "file": "static/js/modules/app-voiceprint.js",
+    "desktop_sha256": "bb4acee7486c6a4dce8d6153fbf90b8fc5f10850a9c6f775ef00c3bd1532f7ac",
+    "local_sha256": "d93ba5698b1b2d1f4013b9e8316610d8932885e4fa927406212a8176734c0d15"
+  },
+  {
+    "file": "templates/console.html",
+    "desktop_sha256": "4114e6e9cca22a5e44e3cb32b0bd563583bc90d1d7f4c34d730bae87ec14e850",
+    "local_sha256": "2bc44097c0864eb672ef024052e99ec90334357497ca3297bdf60f4fb6caa360"
+  },
+  {
+    "file": "templates/index.html",
+    "desktop_sha256": "7d99114454751190f5496865f174bc3a764665666625e7f7ece80df7cf0c6053",
+    "local_sha256": "535327b53781caabd298a47db663c9928e78d0ef105c350b2470be3f1a49c5a5"
+  },
+  {
+    "file": "templates/manual.html",
+    "desktop_sha256": "626cdc79492e7e950119b58b2e23a7f7896ed0ba5a6496957291fcc6860a3787",
+    "local_sha256": "1c9b52f5acbcc7b93c0e1f1621db9cfcc0dd6579d8ac8099c9829359354b645e"
+  }
+]

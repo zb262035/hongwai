@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>语音控制红外发射系统</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=20260830a">
+    <script>
+        // Apply theme immediately to prevent flash
+        (function() {
+            var saved = localStorage.getItem('theme');
+            var preferDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            var theme = saved || (preferDark ? 'dark' : 'light');
+            document.documentElement.setAttribute('data-theme', theme);
+        })();
+    </script>
+</head>
+
+<body>
+    <div id="app">
+        <header>
+            <h1>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+                语音控制红外发射系统
+            </h1>
+            <nav>
+                <button onclick="showPage('main', event)" class="nav-btn active">主控制台</button>
+                <button onclick="showPage('usermanage', event)" class="nav-btn">用户管理</button>
+                <button onclick="showPage('voiceprint', event)" class="nav-btn">声纹管理</button>
+                <button onclick="showPage('ppt', event)" class="nav-btn">PPT绑定</button>
+                <button onclick="showPage('htmlctrl', event)" class="nav-btn">HTML播放</button>
+                <button onclick="window.open('/gpu_debug.html', '_blank')" class="nav-btn">GPU调试</button>
+                <button onclick="window.open('/log_monitor.html', '_blank')" class="nav-btn">日志监控</button>
+                <button class="theme-toggle" onclick="toggleTheme()" title="切换主题" aria-label="切换明暗主题">
+                    <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+                    <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                </button>
+            </nav>
+        </header>
+
+        <main id="main-page" class="container">
+            <div class="grid">
+                <!-- COM口设置 -->
+                <section class="card">
+                    <h2>COM口设置</h2>
+                    <div class="control-group">
+                        <select id="com-select"></select>
+                        <button onclick="refreshComPorts(false)">刷新</button>
+                        <button onclick="refreshComPorts(true)" class="secondary" title="显示蓝牙等所有端口">全部</button>
+                    </div>
+                    <div class="control-group">
+                        <button onclick="bindCom()" class="primary">绑定</button>
+                        <button onclick="unbindCom()" class="danger">解绑</button>
+                    </div>
+                    <div id="com-status" class="status-text">未连接</div>
+                </section>
+
+                <!-- 用户/提示词/红外管理已移至「用户管理」页 -->
+
+                <!-- 录音设备 -->
+                <section class="card">
+                    <h2>录音设备</h2>
+                    <div class="control-group control-compact" style="flex-wrap:wrap">
+                        <label>浏览器麦克风：</label>
+                        <select id="browser-mic-select" onchange="saveBrowserMic(this.value)" style="max-width:170px"></select>
+                        <button onclick="refreshBrowserMics()" class="secondary" title="刷新设备列表">↻</button>
+                        <button onclick="testBrowserMic()" id="mic-test-btn" class="secondary">试音</button>
+                    </div>
+                    <div class="status-text" style="display:flex;align-items:center;gap:8px;margin:2px 0 10px;flex-wrap:wrap">
+                        <span class="live-meter" style="display:none;width:90px" id="mic-test-meter-wrap">
+                            <span id="mic-test-meter" class="live-meter-fill" style="display:block;transition:none"></span>
+                        </span>
+                        <span id="mic-test-result"></span>
+                    </div>
+                    <div class="control-group control-compact" style="flex-wrap:wrap">
+                        <label>服务器麦克风：</label>
+                        <select id="server-mic-select" style="max-width:180px"></select>
+                        <button onclick="refreshServerMics(true)" id="server-mic-refresh-btn" class="secondary" title="重新扫描录音设备（新插入的麦克风无需重启）">🔄 刷新</button>
+                        <button onclick="toggleAllServerMics()" id="server-mic-all-btn" class="secondary">全部</button>
+                        <button onclick="bindServerMic()" class="primary">绑定</button>
+                        <button onclick="unbindServerMic()" class="secondary">解绑</button>
+                    </div>
+                    <div id="server-mic-status" class="status-text">加载中...</div>
+                </section>
+
+                <!-- 声纹测试 -->
+                <section class="card">
+                    <h2>声纹测试</h2>
+                    <div class="status-text">点击后<b>直接说话</b>，说完自动识别身份。<b>不会触发任何红外/PPT动作</b>。</div>
+                    <div class="control-group">
+                        <button onclick="testVoiceprint()" id="vp-test-btn">开始测试</button>
+                    </div>
+                    <div class="live-meter" style="margin:4px 0">
+                        <div id="vp-test-meter" class="live-meter-fill"></div>
+                    </div>
+                    <div id="vp-test-result" class="status-text"></div>
+                </section>
+            </div>
+
+            <!-- 语音监听 -->
+            <section class="card full-width">
+                <h2>语音监听与控制</h2>
+                <div class="control-group">
+                    <button onclick="toggleListen()" id="listen-btn" class="large-btn">开始监听</button>
+                    <button onclick="toggleServerListen()" id="server-listen-btn" class="large-btn" style="background: #2563eb;">服务器录音</button>
+                </div>
+
+                <!-- ASR 模型选择器 -->
+                <div class="model-selector-bar">
+                    <div class="model-selector-group">
+                        <label>转录模型：</label>
+                        <select id="asr-model-select" onchange="switchASRModel(this.value)">
+                            <option value="sensevoice">加载中...</option>
+                        </select>
+                        <span id="model-version" class="model-version-badge">--</span>
+                        <span id="model-device" class="model-device-badge">--</span>
+                    </div>
+
+                    <div class="model-selector-group">
+                        <label>声纹模型：</label>
+                        <select id="voiceprint-model-select" onchange="switchVoiceprintModel(this.value)">
+                            <option value="campplus">CAM++ (3D-Speaker)</option>
+                            <option value="wespeaker">WeSpeaker</option>
+                        </select>
+                        <span id="vp-device" class="model-device-badge">--</span>
+                    </div>
+
+                    <div class="model-selector-group">
+                        <label>模型内存：</label>
+                        <button onclick="toggleAsrMemory()" id="asr-mem-btn" class="secondary">卸载 ASR</button>
+                        <button onclick="toggleVpMemory()" id="vp-mem-btn" class="secondary">卸载声纹</button>
+                    </div>
+                </div>
+
+                <div class="status-bar">
+                    <div class="slider-group">
+                        <label>VAD阈值 <span class="slider-value" id="vad-value">50</span>%</label>
+                        <input type="range" class="slider-filled" id="vad-slider" min="0" max="100" value="50"
+                            oninput="updateSliderFill(this); updateVad(this.value)">
+                    </div>
+                    <div class="slider-group">
+                        <label>相似度阈值 <span class="slider-value" id="similarity-value">80</span>%</label>
+                        <input type="range" class="slider-filled" id="similarity-slider" min="0" max="100" value="80"
+                            oninput="updateSliderFill(this); updateSimilarity(this.value)">
+                    </div>
+                    <div class="slider-group">
+                        <label>匹配阈值 <span class="slider-value" id="fuzzy-value">70</span>%</label>
+                        <input type="range" class="slider-filled" id="fuzzy-slider" min="0" max="100" value="70"
+                            oninput="updateSliderFill(this); updateFuzzyMatch(this.value)">
+                    </div>
+                    <div class="meter-container">
+                        <span>音量</span>
+                        <div class="meter-bar" id="mic-meter-bar">
+                            <div id="mic-meter" style="width: 0%"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="log-container triple">
+                    <div class="log-box" id="transcript-box">
+                        <div class="log-header">
+                            实时转录
+                            <button onclick="clearTranscript()" class="small-btn">清空</button>
+                        </div>
+                        <div id="live-caption" style="display:none;padding:6px 12px;color:var(--text-secondary,#9aa5b1);font-style:italic;border-bottom:1px dashed var(--border,#333);min-height:1.2em"></div>
+                        <div class="log-content auto-scroll" id="transcript-content"></div>
+                    </div>
+                    <div class="log-box" id="emit-log">
+                        <div class="log-header">
+                            发射日志
+                            <button onclick="clearEmitLog()" class="small-btn">清空</button>
+                        </div>
+                        <div class="log-content auto-scroll" id="emit-log-content"></div>
+                    </div>
+                    <div class="log-box" id="system-log">
+                        <div class="log-header">
+                            系统日志
+                            <span class="log-header-label">推理设备 <span id="gpu-status" class="model-device-badge loading">--</span></span>
+                        </div>
+                        <div class="log-content auto-scroll" id="log-content"></div>
+                    </div>
+                </div>
+            </section>
+        </main>
+
+        <!-- 用户管理页 -->
+        <main id="usermanage-page" class="container" style="display:none;">
+            <section class="card full-width">
+                <h2>用户</h2>
+                <div class="control-group">
+                    <input type="text" id="new-username" placeholder="新用户名">
+                    <button onclick="addUser()">添加</button>
+                </div>
+                <div class="control-group">
+                    <label>当前用户：</label>
+                    <select id="user-select" onchange="loadUserContext()"></select>
+                    <button onclick="renameUser()" class="secondary">✏️ 改名</button>
+                    <button onclick="deleteUser()" class="danger">删除用户</button>
+                </div>
+            </section>
+
+            <section class="card full-width">
+                <h2>提示词与红外编码</h2>
+                <div id="current-user-display" class="info-text">请先选择用户</div>
+                <div class="control-group">
+                    <input type="text" id="new-prompt" placeholder="新提示词（如：看大屏幕）">
+                    <button onclick="addPrompt()">添加提示词</button>
+                </div>
+                <table id="prompt-ir-table">
+                    <thead>
+                        <tr>
+                            <th>提示词</th>
+                            <th>红外编码 (HEX)</th>
+                            <th style="width:190px">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+                <div class="status-text">红外编码可直接修改后点「保存」，无需删除重新绑定。</div>
+            </section>
+        </main>
+
+        <!-- 声纹管理页 -->
+        <main id="voiceprint-page" class="container" style="display:none;">
+            <!-- 统计条 -->
+            <section class="card full-width">
+                <h2>声纹总览</h2>
+                <div class="control-group" id="vp-stats"
+                     style="gap:24px;flex-wrap:wrap;font-size:0.95rem;">
+                    <span>用户数: <strong id="vp-stat-users">-</strong></span>
+                    <span>已注册声纹: <strong id="vp-stat-total">-</strong></span>
+                    <span>当前识别模型: <strong id="vp-stat-model">-</strong></span>
+                </div>
+                <table id="vp-matrix">
+                    <thead>
+                        <tr>
+                            <th>用户</th>
+                            <th>ERes2NetV2</th>
+                            <th>CAM++</th>
+                            <th>WeSpeaker</th>
+                            <th>操作</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </section>
+
+            <!-- 模型训练（自主控制台迁移） -->
+            <section class="card">
+                <h2>声纹注册与增强</h2>
+                <div class="control-group">
+                    <label>选择用户：</label>
+                    <select id="vp-user-select" onchange="vpUserChanged(this.value)">
+                        <option value="">请选择用户...</option>
+                    </select>
+                </div>
+                <p>状态: <span id="voiceprint-status">未知</span></p>
+                <div id="vp-model-chips" class="control-group"></div>
+                <div class="control-group">
+                    <label for="vp-register-model">注册到模型：</label>
+                    <select id="vp-register-model"></select>
+                </div>
+                <div class="control-group">
+                    <button onclick="startRecordingSamples()" id="record-btn">录制样本 (0/6)</button>
+                    <button onclick="document.getElementById('sample-upload').click()" id="sample-upload-btn" class="secondary">上传样本 (0/6)</button>
+                    <input type="file" id="sample-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                           multiple hidden onchange="uploadSamples(this)">
+                    <button onclick="registerVoiceprint()" id="train-btn" disabled>注册声纹</button>
+                </div>
+                <div class="control-group">
+                    <button onclick="captureAmbientNoise()" id="ambient-btn" class="secondary">🔊 采集环境噪声 (5s)</button>
+                    <button onclick="captureServerAmbient()" id="server-ambient-btn" class="secondary">🔊 服务端采底噪 (5s)</button>
+                    <button onclick="document.getElementById('ambient-upload').click()" id="ambient-upload-btn" class="secondary">上传环境音</button>
+                    <input type="file" id="ambient-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                           hidden onchange="uploadAmbientNoise(this)">
+                    <button onclick="deleteAmbientNoise()" id="ambient-delete-btn" class="secondary">删除环境音</button>
+                    <span class="status-text" style="margin:0" id="ambient-status">环境音: 检测中…</span>
+                </div>
+                <div class="status-text">环境音用于注册/增强的数据增强（合成带真实底噪的样本）；上传文件建议 5~30 秒纯底噪，超过 30 秒自动截取中段</div>
+                <div class="control-group">
+                    <button onclick="document.getElementById('register-manuscript-upload').click()" id="register-manuscript-btn" class="secondary">📄 长录音导入注册</button>
+                    <input type="file" id="register-manuscript-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                           hidden onchange="uploadManuscriptRegister(this)">
+                    <span class="status-text" style="margin:0">上传一整段录音（≤17分钟），服务器自动切分为训练样本并注册（仅限未注册用户）</span>
+                </div>
+                <div class="control-group">
+                    <button onclick="startEnhancementRecording()" id="enhance-record-btn" class="secondary">增强录制
+                        (0/6)</button>
+                    <button onclick="document.getElementById('enhance-upload').click()" id="enhance-upload-btn" class="secondary">上传增强 (0/6)</button>
+                    <input type="file" id="enhance-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                           multiple hidden onchange="uploadEnhanceSamples(this)">
+                    <button onclick="enhanceVoiceprint()" id="enhance-btn" disabled class="secondary">二次增强</button>
+                    <span class="status-text" style="margin:0">录实际口令短句，每条 ≤4 秒归入「短指令域」（≥4 秒会归入长段域）</span>
+                </div>
+                <div class="control-group">
+                    <button onclick="document.getElementById('manuscript-upload').click()" id="manuscript-btn" class="secondary">📄 完整稿件增强</button>
+                    <input type="file" id="manuscript-upload" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm"
+                           hidden onchange="uploadManuscriptEnhance(this)">
+                    <span class="status-text" style="margin:0">上传一整段录音（≤19分钟），服务器自动切分训练并留档</span>
+                </div>
+                <div id="recording-status" class="status-text"></div>
+            </section>
+        </main>
+
+        <!-- HTML 播放控制页 -->
+        <main id="htmlctrl-page" class="container" style="display:none;">
+            <section class="card full-width">
+                <h2>HTML 演示播放控制</h2>
+                <div class="ppt-status-bar" style="margin-bottom:12px">
+                    <span id="hctrl-dot" class="status-dot offline"></span>
+                    <span id="hctrl-text">演示页未连接</span>
+                    <span style="flex:1"></span>
+                    <span id="hctrl-pos" style="color:var(--text-secondary)"></span>
+                </div>
+                <div class="control-group">
+                    <button onclick="hctrlStep(-1)" class="secondary">◀ 上一步</button>
+                    <button onclick="hctrlStep(1)" class="primary">下一步 ▶</button>
+                    <label>跳转到</label>
+                    <input type="number" id="hctrl-page" placeholder="页" min="1" style="max-width:80px">
+                    <input type="number" id="hctrl-click" placeholder="步" min="0" style="max-width:80px" title="动画步数，0=到页即止">
+                    <button onclick="hctrlGoto()" class="secondary">跳转</button>
+                </div>
+                <div class="status-text" style="margin-top:8px">
+                    语音控制的台词绑定在「PPT绑定」页配置——演示页连接后，台词命中会自动转发到这里（HTML 优先，离线回退 PowerPoint）。
+                </div>
+            </section>
+
+            <section class="card full-width">
+                <h2>接入演示页</h2>
+                <div class="status-text">在演示 HTML 的 <b>&lt;/body&gt; 前加一行即可接入</b>（支持 reveal.js / 自定义页面，接入后右下角自动显示桥状态，详见 docs/html-presentation-guide.md）：</div>
+                <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+                    <code id="hctrl-snippet" style="flex:1;padding:10px 14px;background:var(--bg-base);border:1px solid var(--border);border-radius:8px;font-size:0.85rem;user-select:all">&lt;script src="http://localhost:35789/static/ppt-bridge.js?v=20260830a"&gt;&lt;/script&gt;</code>
+                    <button onclick="hctrlCopySnippet()" class="secondary">复制</button>
+                </div>
+                <div class="control-group" style="margin-top:10px">
+                    <a href="/html_test.html" target="_blank" class="nav-btn" style="text-decoration:none">打开测试演示页 ↗</a>
+                    <span class="status-text" style="margin:0">3 页 × 每页 2 步动画，用于验证桥链路</span>
+                </div>
+            </section>
+        </main>
+
+        <!-- PPT绑定页面 -->
+        <main id="ppt-page" class="container" style="display:none;">
+            <!-- 顶部状态条 -->
+            <section class="card full-width" style="padding:12px 20px">
+                <div class="ppt-status-bar" style="margin:0">
+                    <span id="ppt-status-indicator" class="status-dot offline"></span>
+                    <span id="ppt-status-text">PPT 未运行</span>
+                    <button onclick="refreshPPTStatus()" class="small-btn">刷新</button>
+                    <span style="flex:1"></span>
+                    <span style="font-size:0.9em;color:var(--text-secondary)">
+                        手动：<button onclick="pptStep(-1)" class="small-btn">◀ 上一步</button>
+                        <button onclick="pptStep(1)" class="small-btn">下一步 ▶</button>
+                    </span>
+                </div>
+            </section>
+
+            <!-- 统一的台词/绑定管理 -->
+            <section class="card full-width">
+                <h2>PPT 台词绑定与演示</h2>
+                <div class="status-text" style="margin-bottom:10px">
+                    每行一段台词：说出命中即跳转到对应<b>页码+动画步</b>。识别<b>只认关键词、不区分说话人</b>，
+                    <b>严格逐段推进</b>：每个关键词只生效一次，页码只向前一步步走。每段的<b>阈值</b>统一控制容错预算：
+                    可错字数 = 可漏字数 = 字数 × (1−阈值)（漏字仅 ≥6 字锚点启用）。
+                </div>
+                <div class="control-group" style="margin-bottom:10px">
+                    <label>用户：</label>
+                    <select id="ppt-user-select" onchange="onPPTUserChanged()">
+                        <option value="">多角色：全员按声纹各讲各的</option>
+                    </select>
+                    <span class="status-text" style="margin:0">编辑/保存某人的脚本需先选中该用户；开启总开关时留空 = 多角色</span>
+                </div>
+                <details style="margin-bottom:10px">
+                    <summary style="cursor:pointer;color:var(--accent-blue,#3B82F6)">📥 导入完整台词（每行一段，可带页码）</summary>
+                    <textarea id="pres-import" rows="5"
+                        placeholder="每行一段台词，两种写法：&#10;各位评委好我是队长&#10;系统架构分为三层, 2&#10;（不带页码则自动接在最后一页之后连续编号；导入后可再逐行修改页码/步数/阈值）"
+                        style="width:100%;margin-top:8px"></textarea>
+                    <div class="control-group" style="margin-top:6px">
+                        <button onclick="importPresLines()" class="primary">导入为新增段落</button>
+                        <span class="status-text" style="margin:0">导入后记得点「保存」</span>
+                    </div>
+                </details>
+                <details style="margin-bottom:10px">
+                    <summary style="cursor:pointer;color:var(--success,#34D399)">🎙 排练生成脚本（正常讲一遍，自动建段落）</summary>
+                    <div class="status-text" style="margin:8px 0">
+                        点「开始排练」后对着 PPT <b>正常讲一遍、用鼠标/翻页器手动翻页</b>；系统记录你说的话与每次翻页，
+                        结束后自动生成 段落/页码/动画步 并优选高区分度锚点，填入下方表格——检查补填后保存。
+                    </div>
+                    <div class="control-group">
+                        <button onclick="rehearsalStart()" id="rehearsal-start-btn" class="primary">开始排练</button>
+                        <button onclick="rehearsalStop()" id="rehearsal-stop-btn" class="secondary" disabled>结束并生成脚本</button>
+                        <span id="rehearsal-status" class="status-text" style="margin:0">未在排练</span>
+                    </div>
+                </details>
+                <table id="pres-script-table">
+                    <thead>
+                        <tr>
+                            <th>台词（建议每段 6-12 字独有片段）</th>
+                            <th style="width:70px">页码</th>
+                            <th style="width:64px">动画步</th>
+                            <th style="width:86px">阈值</th>
+                            <th style="width:40px"></th>
+                        </tr>
+                    </thead>
+                    <tbody id="pres-script-body"></tbody>
+                </table>
+                <div class="control-group control-compact" style="margin-top:8px">
+                    <button onclick="addPresRow()" class="secondary">+ 添加一段</button>
+                    <span style="flex:1"></span>
+                    <button onclick="savePresentationScript()" class="primary">保存</button>
+                    <button onclick="loadPresentationScript()" class="secondary">重新载入</button>
+                    <button onclick="loadAllPresScript()" class="secondary"
+                        title="合并所有讲者的台词为一张表, 按页码排序, 每行可在「角色」列改归属后批量保存">📋 全部显示</button>
+                    <label style="white-space:nowrap">进度</label>
+                    <select id="pres-window" title="严格逐段推进: 只识别未用过的关键词, 且目标页须在当前页前方 N 页以内 (第一步到第二步, 不跨页); 不限制: 全量匹配+只前进约束">
+                        <option value="1" selected>前进1页</option>
+                        <option value="2">前进2页</option>
+                        <option value="3">前进3页</option>
+                        <option value="0">不限制</option>
+                    </select>
+                    <label style="white-space:nowrap;display:flex;align-items:center;gap:4px" title="开启后进度只向前推进，说回旧台词不会跳转">
+                        <input type="checkbox" id="pres-forward" checked>只前进
+                    </label>
+                    <button onclick="startPresentation()" id="pres-start-btn">开启总开关</button>
+                    <button onclick="stopPresentation()" id="pres-stop-btn" class="secondary" disabled>关闭</button>
+                </div>
+                <div id="pres-deck-bar" style="margin-top:10px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.85rem;margin-bottom:4px">
+                        <span>📈 PPT 总进度（按实际页码）
+                            <button onclick="presManualSync()" class="small-btn" title="改完提示词保存后点一下: 重载脚本并按实际页码重导进度, 无需关闭重开演示">🔄 手动同步</button>
+                        </span>
+                        <span id="pres-deck-text" style="color:var(--text-secondary)">检测中…</span>
+                    </div>
+                    <div style="height:12px;background:rgba(128,128,128,.2);border-radius:6px;overflow:hidden">
+                        <div id="pres-deck-fill" style="height:100%;width:0%;background:var(--accent-blue,#3B82F6);transition:width .3s"></div>
+                    </div>
+                </div>
+                <div id="pres-mode-hint" class="status-text" style="margin-top:6px"></div>
+                <div id="pres-status" class="status-text">未激活</div>
+                <div id="pres-users-progress" style="margin-top:10px"></div>
+            </section>
+        </main>
+    </div>
+    <script>
+    function getSliderTrackColor() {
+        return document.documentElement.getAttribute('data-theme') === 'light' ? '#CBD5E1' : '#334155';
+    }
+    function updateSliderFill(el) {
+        var min = parseFloat(el.min) || 0;
+        var max = parseFloat(el.max) || 100;
+        var val = parseFloat(el.value) || 0;
+        var pct = ((val - min) / (max - min)) * 100;
+        var track = getSliderTrackColor();
+        el.style.background = 'linear-gradient(to right, #3B82F6 0%, #3B82F6 ' + pct + '%, ' + track + ' ' + pct + '%, ' + track + ' 100%)';
+    }
+    </script>
+    <script src="/static/js/modules/app-core.js?v=20260918f"></script>
+    <script src="/static/js/modules/app-manage.js?v=20260918i"></script>
+    <script src="/static/js/modules/app-voiceprint.js?v=20260912d"></script>
+    <script src="/static/js/modules/app-listen.js?v=20260918g"></script>
+    <script src="/static/js/modules/app-utils.js?v=20260918a"></script>
+    <script>
+    function toggleTheme() {
+        var html = document.documentElement;
+        var current = html.getAttribute('data-theme') || 'dark';
+        var next = current === 'dark' ? 'light' : 'dark';
+        html.setAttribute('data-theme', next);
+        localStorage.setItem('theme', next);
+        updateThemeIcon(next);
+        document.querySelectorAll('.slider-filled').forEach(updateSliderFill);
+    }
+    function updateThemeIcon(theme) {
+        var sun = document.getElementById('theme-icon-sun');
+        var moon = document.getElementById('theme-icon-moon');
+        if (sun && moon) {
+            sun.style.display = theme === 'light' ? 'none' : 'block';
+            moon.style.display = theme === 'light' ? 'block' : 'none';
+        }
+    }
+    document.addEventListener('DOMContentLoaded', function() {
+        var theme = document.documentElement.getAttribute('data-theme') || 'dark';
+        updateThemeIcon(theme);
+        document.querySelectorAll('.slider-filled').forEach(updateSliderFill);
+        // PPT 总进度条/演示状态首刷 (之后由 refreshPresStatus 内部 2s 持续轮询)
+        if (typeof refreshPresStatus === 'function') refreshPresStatus();
+    });
+    </script>
+
+    <!-- 声纹样本录制弹窗: 15s/段可提前结束, 随时"录制完成"保留已录样本 -->
+    <div id="vp-rec-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;align-items:center;justify-content:center">
+        <div style="background:var(--card-bg,#1e293b);border:1px solid var(--border-color,#334155);border-radius:14px;padding:26px 30px;min-width:420px;max-width:92vw;box-shadow:0 12px 40px rgba(0,0,0,.4)">
+            <h3 id="vp-rec-title" style="margin:0 0 6px">录制声纹样本</h3>
+            <div id="vp-rec-hint" style="color:var(--text-secondary,#94a3b8);font-size:.9rem;margin-bottom:14px">
+                每段最长 15 秒（可提前结束）。建议前几段念自然长句，再录 1~2 段日常会说的<b>短指令</b>（提前结束即可）。
+            </div>
+            <div style="font-size:2rem;font-weight:700;text-align:center;margin:10px 0 6px" id="vp-rec-timer">00.0s / 15s</div>
+            <div style="height:10px;background:rgba(128,128,128,.25);border-radius:5px;overflow:hidden;margin-bottom:16px">
+                <div id="vp-rec-bar" style="height:100%;width:0%;background:var(--success,#34D399);transition:width .1s"></div>
+            </div>
+            <div id="vp-rec-count" style="text-align:center;color:var(--text-secondary,#94a3b8);margin-bottom:14px">已录 0 段（最少 3 段，上限 8 段）</div>
+            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+                <button id="vp-rec-seg-btn" onclick="vpRecSegmentBtn()" class="primary">🎙 开始第 1 段</button>
+                <button id="vp-rec-done-btn" onclick="vpRecFinish()" class="primary" disabled>✅ 录制完成</button>
+                <button id="vp-rec-abort-btn" onclick="vpRecAbort()" class="danger">放弃全部</button>
+            </div>
+        </div>
+    </div>
+</body>
+
+</html>

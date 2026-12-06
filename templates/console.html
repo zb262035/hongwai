@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>导播台 · 演示模式</title>
+<style>
+    :root {
+        --bg: #0B1220; --card: #121A2B; --line: #24324A;
+        --text: #E7EEF8; --muted: #8CA0BC;
+        --green: #34D399; --yellow: #FBBF24; --red: #F87171; --blue: #60A5FA;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+        background: var(--bg); color: var(--text);
+        font-family: "Microsoft YaHei", system-ui, sans-serif;
+        min-height: 100vh; padding: 20px;
+    }
+    .topbar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; }
+    .chip {
+        padding: 5px 14px; border-radius: 999px; font-size: 0.95rem;
+        background: var(--card); border: 1px solid var(--line); color: var(--muted);
+    }
+    .chip.on { color: #052E1B; background: var(--green); border-color: var(--green); font-weight: 700; }
+    .chip.warn { color: #3B2A00; background: var(--yellow); border-color: var(--yellow); font-weight: 700; }
+    .chip.err { color: #3B0000; background: var(--red); border-color: var(--red); font-weight: 700; }
+    .card {
+        background: var(--card); border: 1px solid var(--line);
+        border-radius: 14px; padding: 20px; margin-bottom: 16px;
+    }
+    .label { color: var(--muted); font-size: 0.9rem; margin-bottom: 8px; }
+    #anchor-main { font-size: 2.4rem; line-height: 1.35; font-weight: 700; min-height: 1.4em; }
+    #anchor-sub { margin-top: 10px; color: var(--muted); font-size: 1.1rem; }
+    #anchor-sub b { color: var(--blue); }
+    .progress-line { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+    .bar { flex: 1; height: 12px; background: #1B2540; border-radius: 6px; overflow: hidden; }
+    .bar > div { height: 100%; background: var(--green); transition: width .3s; }
+    .nm { border-color: var(--yellow); display: none; }
+    .nm .score { color: var(--yellow); font-weight: 700; }
+    button {
+        background: #1D2A44; color: var(--text); border: 1px solid var(--line);
+        border-radius: 10px; padding: 10px 18px; font-size: 1rem; cursor: pointer;
+    }
+    button:hover { border-color: var(--blue); }
+    button.primary { background: var(--blue); color: #06203A; font-weight: 700; border: none; }
+    button.danger { background: var(--red); color: #3B0000; font-weight: 700; border: none; }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input[type=number] {
+        width: 90px; padding: 9px 10px; border-radius: 10px; border: 1px solid var(--line);
+        background: #0E1626; color: var(--text); font-size: 1rem;
+    }
+    .user-row { display: flex; align-items: center; gap: 12px; margin: 10px 0; }
+    .user-row .name { min-width: 100px; }
+    .user-row .next { color: var(--muted); font-size: 0.92rem; min-width: 200px;
+                      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #report pre { white-space: pre-wrap; font-size: 0.9rem; color: var(--muted); margin-top: 10px; }
+    a { color: var(--blue); }
+</style>
+</head>
+<body>
+    <div class="topbar">
+        <span class="chip" id="chip-active">演示未开启</span>
+        <span class="chip" id="chip-mode">正式模式</span>
+        <span class="chip" id="chip-voice">语音跟页中</span>
+        <span class="chip" id="chip-ppt">PPT: —</span>
+        <span class="chip" id="chip-page">页 — / 步 —</span>
+        <a href="/" style="margin-left:auto;font-size:0.9rem">← 主控制台</a>
+    </div>
+
+    <div class="card">
+        <div class="label">下一段台词（说出即可自动翻页）</div>
+        <div id="anchor-main">—</div>
+        <div id="anchor-sub">目标: —</div>
+        <div class="progress-line">
+            <span id="progress-text" style="color:var(--muted)">0 / 0 段</span>
+            <div class="bar"><div id="progress-bar" style="width:0%"></div></div>
+        </div>
+        <div id="deck-line" style="margin-top:10px">
+            <div style="display:flex;justify-content:space-between;font-size:0.8rem;color:var(--muted)">
+                <span>📈 PPT 总进度（按页码）</span><span id="deck-text">—</span>
+            </div>
+            <div class="bar"><div id="deck-bar" style="width:0%;background:#3B82F6"></div></div>
+        </div>
+    </div>
+
+    <div class="card nm" id="nm-card">
+        <div class="label">⚠ 近似命中（得分略低于阈值，未自动翻页）</div>
+        <div id="nm-text" style="font-size:1.3rem;margin-bottom:10px"></div>
+        <button class="primary" onclick="confirmNM()">确认翻页</button>
+        <span style="color:var(--muted);font-size:0.85rem;margin-left:10px" id="nm-meta"></span>
+    </div>
+
+    <div class="card">
+        <div class="label">现场控制</div>
+        <div class="btn-row">
+            <button onclick="resync(-1)">↩ 重同步: 上一段</button>
+            <button onclick="resync(1)">↪ 重同步: 下一段</button>
+            <button id="voice-btn" onclick="toggleVoice()">暂停语音跟页</button>
+            <button onclick="step(-1)">◀ 上一步</button>
+            <button onclick="step(1)">▶ 下一步</button>
+            <input type="number" id="jump-page" min="1" placeholder="页码">
+            <button onclick="jump()">跳页</button>
+            <button onclick="showReport()">排练评分报表</button>
+        </div>
+        <div id="report"></div>
+    </div>
+
+    <div class="card">
+        <div class="label">各角色进度 / 接力提示</div>
+        <div id="users-box">—</div>
+    </div>
+
+<script>
+let lastPaused = false;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g,
+    c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, body) {
+    const opt = body !== undefined
+        ? { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) }
+        : {};
+    const r = await fetch(path, opt);
+    return r.json();
+}
+
+function chip(el, text, cls) {
+    el.innerText = text;
+    el.className = 'chip' + (cls ? ' ' + cls : '');
+}
+
+let _tickBusy = false;
+async function tick() {
+    if (_tickBusy) return;  // in-flight 守卫: 导播台常开时防慢响应堆叠/乱序刷新
+    _tickBusy = true;
+    try { await tickOnce(); } finally { _tickBusy = false; }
+}
+
+async function tickOnce() {
+    let d;
+    try { d = await api('/api/presentation/status'); } catch (e) { return; }
+
+    chip($('chip-active'), d.active ? ('演示中 · ' + (d.user || '多角色')) : '演示未开启',
+         d.active ? 'on' : '');
+    chip($('chip-mode'), d.dry_run ? '排练评分(不跳转)' : '正式模式',
+         d.dry_run ? 'warn' : '');
+    lastPaused = !!d.voice_paused;
+    chip($('chip-voice'), lastPaused ? '语音跟页已暂停' : '语音跟页中',
+         lastPaused ? 'err' : 'on');
+    $('voice-btn').innerText = lastPaused ? '恢复语音跟页' : '暂停语音跟页';
+
+    const b = d.bridge;
+    if (b && b.connected) chip($('chip-ppt'), 'HTML 演示桥已连接' + (d.bridge_sticky ? '(粘性)' : ''), 'on');
+    else if (d.bridge_sticky) chip($('chip-ppt'), '桥断开·跳转冻结', 'err');
+    else chip($('chip-ppt'), 'PPT: COM/未连接');
+
+    chip($('chip-page'), `页 ${d.current_page ?? '—'} / 步 ${d.current_click ?? '—'}`);
+
+    const nu = d.next_up;
+    $('anchor-main').innerText = d.active
+        ? (nu ? `「${nu.anchor}」` : '（全部台词已播完）')
+        : '演示未开启';
+    $('anchor-sub').innerHTML = d.active
+        ? (nu
+            ? `角色: <b>${esc(nu.username || '?')}</b> · 目标: <b>第 ${nu.page} 页</b>${nu.click ? ' · 第 ' + nu.click + ' 步' : ''}` +
+              ` · 全局进度: 第 ${d.deck_page ?? '—'} 页 · 窗口 ±${d.window} 页`
+            : '')
+        : '在主控制台开启演示总开关后，这里实时显示待说台词';
+    const done = Math.min(d.current + 1, d.total);
+    $('progress-text').innerText = `${done} / ${d.total} 段`;
+    $('progress-bar').style.width = (d.total ? done / d.total * 100 : 0) + '%';
+
+    // PPT 页码总进度条 (实际文稿页; 放映或 WPS 编辑模式均可)
+    try {
+        const p = await api('/api/ppt_status');
+        if (p && p.running && p.current_slide && p.total_slides) {
+            $('deck-line').style.display = '';
+            $('deck-bar').style.width = Math.round(p.current_slide / p.total_slides * 100) + '%';
+            $('deck-text').textContent =
+                `第 ${p.current_slide} / ${p.total_slides} 页 · ${p.slideshow_active ? '放映中' : '编辑模式'}`;
+        } else { $('deck-line').style.display = 'none'; }
+    } catch (e) { $('deck-line').style.display = 'none'; }
+
+    const nm = d.near_miss;
+    if (d.active && nm) {
+        $('nm-card').style.display = 'block';
+        $('nm-text').textContent = `「${nm.anchor}」→ 第${nm.page}页第${nm.click}步`;
+        $('nm-meta').innerText = `得分 ${nm.score}（15 秒内有效）`;
+    } else {
+        $('nm-card').style.display = 'none';
+    }
+
+    const box = $('users-box');
+    const users = d.users || [];
+    box.innerHTML = users.length ? '' : '（无台词脚本）';
+    users.forEach(u => {
+        const pct = u.total ? Math.round(u.done / u.total * 100) : 0;
+        const row = document.createElement('div');
+        row.className = 'user-row';
+        row.innerHTML =
+            `<span class="name">${esc(u.username)}</span>` +
+            `<div class="bar"><div style="width:${pct}%"></div></div>` +
+            `<span style="min-width:70px;color:var(--muted)">${u.done}/${u.total}</span>` +
+            `<span class="next">${u.waiting_anchor ? '下一段: ' + esc(u.waiting_anchor) + ' → 第' + u.waiting_page + '页' : '✓ 已完成'}</span>`;
+        box.appendChild(row);
+    });
+}
+
+async function resync(delta) {
+    const d = await api('/api/presentation/status');
+    // -1: 退回等待"上一段"(已到达段); +1: 跳过当前等待段, 等待再下一段
+    const pos = delta > 0 ? (d.current + 2) : Math.max(0, d.current);
+    await api('/api/presentation/resync', { position: pos });
+    tick();
+}
+
+async function toggleVoice() {
+    await api('/api/presentation/voice_follow', { paused: !lastPaused });
+    tick();
+}
+
+async function step(dir) {
+    try {
+        const r = await api(dir > 0 ? '/api/ppt/next_step' : '/api/ppt/prev_step', {});
+        if (r && r.status === 'error') chip($('chip-page'), r.message || '操作失败', 'err');
+    } catch (e) { chip($('chip-page'), '操作失败', 'err'); }
+    tick();
+}
+
+async function jump() {
+    const p = parseInt($('jump-page').value);
+    if (!p || p < 1) return;
+    try {
+        const r = await api('/api/ppt/jump', { page: p });
+        if (r && r.status === 'error') chip($('chip-page'), r.message || '跳页失败', 'err');
+    } catch (e) { chip($('chip-page'), '跳页失败', 'err'); }
+    tick();
+}
+
+async function confirmNM() {
+    const r = await api('/api/presentation/confirm_near_miss', {});
+    if (r.status !== 'success') console.warn(r.message || r.detail);
+    tick();
+}
+
+async function showReport() {
+    const d = await api('/api/presentation/dryrun_report');
+    const el = $('report');
+    if (!d.active) { el.innerHTML = '<pre>当前不在排练评分模式</pre>'; return; }
+    const total = (d.hits ? Object.keys(d.hits).length : 0);
+    let lines = [`排练评分进行中 ${d.elapsed_s}s · 命中 ${total} 段 · 抑制跳转 ${d.suppressed} 次`];
+    const ids = new Set([...Object.keys(d.hits || {}), ...Object.keys(d.near || {})]);
+    [...ids].map(Number).sort((a, b) => a - b).forEach(i => {
+        const h = (d.hits && d.hits[i]) || 0, n = (d.near && d.near[i]) || 0;
+        const s = (d.scores && d.scores[i]) || 0;
+        lines.push(`第${i + 1}段: 命中×${h}${n ? ` · 险过×${n}` : ''} · 最高分 ${s}`);
+    });
+    el.innerHTML = '<pre>' + lines.join('\n') + '</pre>';
+}
+
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>自检控制台 — 语音控制红外发射系统</title>
+<style>
+  :root {
+    --bg-base: #0F172A; --bg-surface: #1E293B; --bg-elevated: #334155; --bg-hover: #475569;
+    --border: #334155; --text: #E2E8F0; --text-dim: #94A3B8;
+    --accent: #3B82F6; --accent-hover: #2563EB; --success: #22C55E; --danger: #EF4444; --warn: #F59E0B;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: var(--bg-base); color: var(--text);
+         font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; min-height: 100vh; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 16px 24px;
+           background: var(--bg-surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+  header h1 { font-size: 18px; font-weight: 600; }
+  header .sub { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+  header a { color: var(--accent); text-decoration: none; font-size: 13px; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 24px 60px; }
+  .card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px;
+          padding: 18px 20px; margin-bottom: 18px; }
+  .card h2 { font-size: 14px; font-weight: 600; color: var(--text-dim); margin-bottom: 14px;
+             display: flex; align-items: center; gap: 8px; }
+  .card h2 .tag { font-size: 11px; color: var(--accent); background: rgba(59,130,246,.12);
+                  padding: 2px 8px; border-radius: 999px; font-weight: 500; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+  .badge { border: 1px solid var(--border); background: var(--bg-base); border-radius: 10px;
+           padding: 10px 14px; font-size: 13px; line-height: 1.5; }
+  .badge .k { color: var(--text-dim); font-size: 11px; }
+  .badge .v { font-weight: 600; }
+  .badge.ok .v { color: var(--success); }
+  .badge.warn .v { color: var(--danger); }
+  select, input[type=text] { background: var(--bg-base); color: var(--text); border: 1px solid var(--border);
+           border-radius: 8px; padding: 9px 12px; font-size: 14px; outline: none;
+           font-family: Consolas, monospace; }
+  select:focus, input:focus { border-color: var(--accent); }
+  button { background: var(--bg-elevated); color: var(--text); border: 1px solid var(--border);
+           border-radius: 8px; padding: 9px 16px; font-size: 14px; cursor: pointer;
+           transition: background .15s, transform .05s; }
+  button:hover { background: var(--bg-hover); }
+  button:active { transform: scale(.97); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+  .result { font-size: 13px; margin-top: 10px; line-height: 1.6; }
+  .result.ok { color: var(--success); } .result.bad { color: var(--danger); } .result.info { color: var(--text-dim); }
+  /* 音量条 */
+  .meter-container { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+  .meter-container span { font-size: 13px; color: var(--text-dim); white-space: nowrap; }
+  .meter-bar { flex: 1; height: 18px; background: var(--bg-base); border: 1px solid var(--border);
+               border-radius: 9px; overflow: hidden; }
+  #vol-meter { height: 100%; width: 0%; background: linear-gradient(90deg, var(--success), var(--warn));
+               transition: width .12s; }
+  /* 红外自检按钮网格 */
+  .ir-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .ir-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+            padding: 12px 14px; text-align: left;
+            border-color: rgba(34,197,94,.35); background: rgba(34,197,94,.06); }
+  .ir-btn:hover { background: rgba(34,197,94,.16); border-color: var(--success); }
+  .ir-btn .prompt { font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+  .ir-btn .meta { font-size: 11px; color: var(--text-dim); font-family: Consolas, monospace; }
+  .ir-btn.sending { opacity: .5; pointer-events: none; }
+  .transcript { margin-top: 12px; border-top: 1px dashed var(--border); padding-top: 10px;
+                font-size: 13px; line-height: 1.7; min-height: 40px; }
+  .transcript .t { color: var(--text-dim); font-size: 11px; }
+  .transcript .u { color: var(--accent); font-weight: 600; }
+  .hint { font-size: 12px; color: var(--text-dim); margin-top: 10px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>自检控制台</h1>
+    <div class="sub">绑定红外与麦克风后的逐项自检：红外发射 · 麦克风音量 · ASR 转写 · 声纹归属</div>
+  </div>
+  <a href="/manual.html">返回手动控制台</a>
+</header>
+
+<main>
+  <!-- 状态总览 -->
+  <section class="card">
+    <h2>状态总览 <span class="tag">打开页面自动检测</span>
+        <button style="margin-left:auto" onclick="loadInfo()">重新检测</button></h2>
+    <div class="grid4">
+      <div class="badge" id="b-serial"><div class="k">串口 / 红外发射器</div><div class="v">检测中…</div></div>
+      <div class="badge" id="b-mic"><div class="k">绑定的录音设备</div><div class="v">检测中…</div></div>
+      <div class="badge" id="b-asr"><div class="k">ASR 语音识别模型</div><div class="v">检测中…</div></div>
+      <div class="badge" id="b-vp"><div class="k">声纹模型</div><div class="v">检测中…</div></div>
+    </div>
+  </section>
+
+  <!-- 红外自检 -->
+  <section class="card">
+    <h2>① 红外自检 <span class="tag">独立码表 · 界面内设置</span>
+        <button style="margin-left:auto" id="ir-edit-btn" onclick="toggleIrEdit()">管理码表</button></h2>
+    <div class="ir-grid" id="ir-grid"><span class="empty" style="color:var(--text-dim);font-size:13px">加载自检码…</span></div>
+    <!-- 码表管理面板 (默认收起) -->
+    <div id="ir-editor" style="display:none;margin-top:14px;border-top:1px dashed var(--border);padding-top:14px">
+      <div class="hint" style="margin:0 0 10px">此码表为本自检页独立维护（保存于服务器 data/selfcheck_ir.json），与主控台的提示词绑定互不影响。每行 = 按钮名 + 红外码(hex)。</div>
+      <div id="ir-edit-rows"></div>
+      <div class="row" style="margin-top:10px">
+        <button onclick="addIrRow()">+ 添加一条</button>
+        <button class="primary" onclick="saveIrCodes()">保存码表</button>
+        <span class="result info" id="ir-save-result" style="margin:0"></span>
+      </div>
+    </div>
+    <div class="result info" id="ir-result" style="margin-top:10px">点击上方按钮发射对应红外码，<b>目视确认</b>电器/屏幕是否实际动作——串口层面成功不代表电器已响应。</div>
+  </section>
+
+  <!-- 麦克风自检 -->
+  <section class="card">
+    <h2>② 麦克风自检 <span class="tag">调用绑定的录音设备</span></h2>
+    <div class="row">
+      <button class="primary" id="mic-btn" onclick="toggleMic()">开始服务器监听</button>
+    </div>
+    <div class="meter-container">
+      <span>音量</span>
+      <div class="meter-bar"><div id="vol-meter"></div></div>
+    </div>
+    <div class="hint">开始后对着麦克风正常说话，音量条应随说话明显起伏；无起伏说明录音设备绑定有误。</div>
+  </section>
+
+  <!-- ASR + 声纹自检 -->
+  <section class="card">
+    <h2>③ ASR + 声纹自检 <span class="tag">服务器监听下端到端</span></h2>
+    <div class="hint" style="margin:0 0 4px">在上方<b>「开始服务器监听」</b>之后，对着麦克风<b>说一句你的口令</b>（如“请看大屏幕”）。
+       下面应实时出现转写文本和你的用户名；若该口令已绑定红外，会真实发射——这即是从麦克风到红外的全链路自检。
+       注意：监听期间口令命中绑定会真发射，不想触发电器时可先只测本步转写与归属。</div>
+    <div class="transcript" id="asr-result">等待语音…（先点击上方「开始服务器监听」）</div>
+  </section>
+</main>
+
+<script>
+'use strict';
+let micOn = false, volTimer = null, asrTimer = null;
+
+async function api(path, opts = {}) {
+  const resp = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' }, ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || data.message || `HTTP ${resp.status}`);
+  return data;
+}
+function setBadge(id, ok, text) {
+  const el = document.getElementById(id);
+  el.classList.toggle('ok', ok); el.classList.toggle('warn', !ok);
+  el.querySelector('.v').textContent = text;
+}
+
+async function loadInfo() {
+  const get = p => fetch(p).then(r => r.json()).catch(() => null);
+  const [com, models, gpu, dev, info] = await Promise.all([
+    get('/api/com_ports'), get('/api/model_states'), get('/api/gpu_status'),
+    get('/api/audio_devices'), get('/api/selfcheck_info')]);
+  // 串口
+  if (com && com.status) {
+    setBadge('b-serial', com.status.is_bound,
+             com.status.is_bound ? `已绑定 ${com.status.current_port}` : '未绑定 —— 请先在手动控制台绑定');
+  } else setBadge('b-serial', false, '查询失败');
+  // 麦克风
+  if (dev) {
+    setBadge('b-mic', dev.current != null,
+             dev.current != null ? `${dev.current_name || '设备 ' + dev.current}` : '未绑定（系统默认）');
+  } else setBadge('b-mic', false, '查询失败');
+  // ASR / 声纹
+  const vpDev = gpu && gpu.voiceprint_device ? ` (${gpu.voiceprint_device})` : '';
+  if (models && models.asr) {
+    setBadge('b-asr', models.asr.loaded,
+             models.asr.loaded ? `已加载 · ${models.asr.current}` : '未加载 —— 主控制台点击装载');
+  } else setBadge('b-asr', false, '查询失败');
+  if (models && models.voiceprint) {
+    setBadge('b-vp', models.voiceprint.loaded,
+             models.voiceprint.loaded ? `已加载 · ${models.voiceprint.current}${vpDev}` : '未加载');
+  } else setBadge('b-vp', false, '查询失败');
+  // 自检红外码表 (独立于主系统): 渲染发射按钮 + 管理面板
+  irCodes = (info && info.ir_codes) || [];
+  renderIrGrid();
+  renderIrEditor();
+}
+
+let irCodes = [];
+
+function renderIrGrid() {
+  const grid = document.getElementById('ir-grid');
+  grid.innerHTML = '';
+  if (!irCodes.length) {
+    grid.innerHTML = '<span class="empty" style="color:var(--text-dim);font-size:13px">码表为空——点右上「管理码表」添加自检红外码</span>';
+    return;
+  }
+  irCodes.forEach((b, i) => {
+    const btn = document.createElement('button');
+    btn.className = 'ir-btn';
+    const label = document.createElement('span');
+    label.className = 'prompt'; label.textContent = b.label;
+    const meta = document.createElement('span');
+    meta.className = 'meta'; meta.textContent = b.code.slice(0, 16) + (b.code.length > 16 ? '…' : '');
+    btn.appendChild(label); btn.appendChild(meta);
+    btn.onclick = () => irSelfCheck(btn, b);
+    grid.appendChild(btn);
+  });
+}
+
+function toggleIrEdit() {
+  const panel = document.getElementById('ir-editor');
+  const show = panel.style.display === 'none';
+  panel.style.display = show ? 'block' : 'none';
+  document.getElementById('ir-edit-btn').textContent = show ? '收起管理' : '管理码表';
+  if (show) renderIrEditor();
+}
+
+function renderIrEditor() {
+  const box = document.getElementById('ir-edit-rows');
+  box.innerHTML = '';
+  irCodes.forEach((b, i) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.marginBottom = '8px';
+    const name = document.createElement('input');
+    name.type = 'text'; name.value = b.label; name.placeholder = '按钮名';
+    name.style.flex = '0 0 160px';
+    name.oninput = e => irCodes[i].label = e.target.value;
+    const code = document.createElement('input');
+    code.type = 'text'; code.value = b.code; code.placeholder = '红外码 hex';
+    code.style.flex = '1'; code.style.minWidth = '220px';
+    code.oninput = e => irCodes[i].code = e.target.value;
+    const del = document.createElement('button');
+    del.className = 'danger'; del.textContent = '删除';
+    del.onclick = () => { irCodes.splice(i, 1); renderIrEditor(); renderIrGrid(); };
+    row.appendChild(name); row.appendChild(code); row.appendChild(del);
+    box.appendChild(row);
+  });
+  if (!irCodes.length) {
+    box.innerHTML = '<div class="hint" style="margin:0">暂无自检码，点「添加一条」开始。</div>';
+  }
+}
+
+function addIrRow() {
+  irCodes.push({ label: `自检码 ${irCodes.length + 1}`, code: '' });
+  renderIrEditor();
+}
+
+async function saveIrCodes() {
+  const el = document.getElementById('ir-save-result');
+  try {
+    const r = await api('/api/selfcheck_ir', {
+      method: 'POST',
+      body: { codes: irCodes.filter(c => c.code.trim()) }
+    });
+    el.className = 'result ok'; el.textContent = r.message || '已保存';
+    const d = await api('/api/selfcheck_info');
+    irCodes = d.ir_codes || [];
+    renderIrGrid(); renderIrEditor();
+  } catch (e) {
+    el.className = 'result bad'; el.textContent = '保存失败: ' + e.message;
+  }
+}
+
+// --- 红外自检 ---
+async function irSelfCheck(btn, item) {
+  const el = document.getElementById('ir-result');
+  btn.classList.add('sending');
+  el.className = 'result info';
+  el.innerHTML = `发射中: <b>${item.label}</b> …`;
+  const t0 = performance.now();
+  try {
+    const r = await api('/api/test_ir', { method: 'POST', body: { ir_code: item.code } });
+    el.className = 'result ok';
+    el.innerHTML = `✅ 「${item.label}」串口发射成功（${(performance.now() - t0).toFixed(0)}ms）<br>请目视确认设备是否实际动作：动作 = 自检通过；无动作 = 检查发射器供电/对准。`;
+  } catch (e) {
+    el.className = 'result bad';
+    el.innerHTML = `❌ 「${item.label}」发射失败（${(performance.now() - t0).toFixed(0)}ms）：${e.message}<br>常见原因：串口未绑定、被其它程序占用、设备断电。`;
+  } finally { btn.classList.remove('sending'); }
+}
+
+// --- 麦克风自检 ---
+async function toggleMic() {
+  const btn = document.getElementById('mic-btn');
+  if (!micOn) {
+    btn.disabled = true;
+    try {
+      await api('/api/start_server_listen', { method: 'POST', body: {} });
+      micOn = true; btn.innerText = '停止麦克风监听'; btn.classList.add('danger');
+      volTimer = setInterval(async () => {
+        try {
+          const d = await (await fetch('/api/server_volume')).json();
+          document.getElementById('vol-meter').style.width = Math.min(100, d.volume) + '%';
+        } catch (e) {}
+      }, 150);
+      asrTimer = setInterval(pollTranscript, 800);
+      pollTranscript();
+    } catch (e) {
+      alertErr(e);
+    } finally { btn.disabled = false; }
+  } else {
+    btn.disabled = true;
+    try {
+      await api('/api/stop_server_listen', { method: 'POST', body: {} });
+    } catch (e) {}
+    micOn = false; btn.innerText = '开始服务器监听'; btn.classList.remove('danger');
+    clearInterval(volTimer); clearInterval(asrTimer);
+    document.getElementById('vol-meter').style.width = '0%';
+    btn.disabled = false;
+  }
+}
+function alertErr(e) { const el = document.getElementById('asr-result'); el.innerHTML = `<span style="color:var(--danger)">操作失败: ${e.message}</span>`; }
+
+// --- ASR + 声纹 ---
+let lastShow = '';
+async function pollTranscript() {
+  try {
+    const d = await (await fetch('/api/get_transcript')).json();
+    const t = (d.transcript || [])[0];
+    const el = document.getElementById('asr-result');
+    if (!t) { el.innerHTML = '<span class="t">等待语音…</span>'; return; }
+    const sig = `${t.time}|${t.text}`;
+    if (sig === lastShow) return;
+    lastShow = sig;
+    const speaker = t.user ? ` <span class="u">声纹归属: ${t.user}</span>` : ' <span class="t">(声纹未归属)</span>';
+    const status = t.status === 'executed' ? ' <span style="color:var(--success)">✓ 指令已执行(全链路通)</span>'
+                 : t.status === 'no_binding' ? ' <span style="color:var(--warn)">未绑定动作</span>' : '';
+    el.innerHTML = `<div><span class="t">[${t.time}]</span> ${t.text}${speaker}${status}</div>`;
+  } catch (e) {}
+}
+
+loadInfo();
+</script>
+</body>
+</html>

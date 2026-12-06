@@ -1,0 +1,17 @@
+{
+  "passed": true,
+  "checks": {
+    "35989:/auth:auth=False": 200,
+    "35989:/api/users:auth=False": 401,
+    "35989:/api/users:auth=True": 200,
+    "35989:/api/listening_status:auth=True": 200,
+    "35988:/auth:auth=False": 200,
+    "35988:/api/users:auth=False": 401,
+    "35988:/api/users:auth=True": 200,
+    "35988:/api/listening_status:auth=True": 200
+  },
+  "listening": false,
+  "serial_bound": false,
+  "models_loaded": false,
+  "scope": "Real app lifespan and HTTP auth only; no device or inference calls"
+}

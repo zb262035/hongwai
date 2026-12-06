@@ -1,0 +1,527 @@
+{
+  "schema_version": 1,
+  "workspace": {
+    "path": "C:/hongwai-next",
+    "branch": "develop/h0-isolated",
+    "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
+    "protocol_commit": "586691acadf342269f615038ad719b2d39bcc740",
+    "source_file_count": 198,
+    "source_tree_sha256": "d20b015e14630cdb0693c63203429c817afac393bb595912f2ae781dd8fd34f4",
+    "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
+    "sha256": {
+      "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",
+      "docs/contracts/PROTOCOL_V1.md": "dc68dead5a9ab0c2ecc80cad1d2d88e31ff5fc083a1c60e37bc3b0806b24a781",
+      "docs/contracts/control_authority_vectors.json": "e0c0d6c7dc9f1908f25092890780609039517ef3ce5ea34a6f3a2318f85ebddc"
+    }
+  },
+  "rustdesk_p0": {
+    "source_file_count": 1140,
+    "source_tree_sha256": "e237cfc682db2f3bcf5e79774301c064bb7a4249114ab0d76ac12c7e625178d0",
+    "dirty": false,
+    "branch": "infrared/p0-isolated-ui",
+    "head_commit": "392fd487672c10f44936a5b99223e079dd6ccb9f",
+    "license": "AGPL-3.0",
+    "license_sha256": {
+      "LICENCE": "6f1e622c82a380075843bb084a7ec3b1f1d12a4a02526d75e78b0924a860aa75"
+    },
+    "hbb_common_source_file_count": 33,
+    "hbb_common_source_tree_sha256": "8f7833b58b1d418f12788c57bb539bf7588c5c443819d01a608384ddb9368a41",
+    "hbb_common_dirty": false,
+    "hbb_common_commit": "1352cf241fffa55ba5a36062c6db42238a9f4ae3",
+    "diff_base_commit": "95cca3f661f635b3cc85c04935fe8d96d8f432ef",
+    "modified_file_count": 16,
+    "modified_files": [
+      "Cargo.toml",
+      "libs/hbb_common",
+      "src/bin/hongwai-sender.rs",
+      "src/client.rs",
+      "src/client/io_loop.rs",
+      "src/core_main.rs",
+      "src/director_bridge.rs",
+      "src/flutter.rs",
+      "src/lib.rs",
+      "src/p0_receiver.rs",
+      "src/p0_sender.rs",
+      "src/p0_video_metrics.rs",
+      "src/server.rs",
+      "src/server/connection.rs",
+      "src/ui_interface.rs",
+      "src/ui_session_interface.rs"
+    ],
+    "diff_scope": "tracked working tree versus base; untracked files excluded; not a source archive",
+    "distribution_obligations": "AGPL-3.0: dynamic loading of librustdesk.dll does NOT avoid AGPL-3.0 obligations; full rustdesk-p0 + libs/hbb_common + director + director-runtime source, patches, and build instructions must accompany distribution. Preserve copyright and license notices, provide corresponding source and required source offers, including network interaction source access where applicable."
+  },
+  "director": {
+    "pure_std": true,
+    "external_crate_count": 0,
+    "cargo_toml_sha256": "b41d86f2ef2b85b602925649762a04b9443c07116dd86e9a5b80794dea4459bc"
+  },
+  "director_runtime": {
+    "cargo_toml_sha256": "0ed79dfff68fd7e726fd569e3f788278363ace7f43eaa432d67aaca85b9a093b",
+    "cargo_lock_sha256": "0ac7a4c4526ae95828588943ef5f4632da2c0c227fb9d1d22fb52125f36c7e7a",
+    "locked_crates": [
+      {
+        "name": "addr2line",
+        "version": "0.22.0",
+        "kind": "external"
+      },
+      {
+        "name": "adler",
+        "version": "1.0.2",
+        "kind": "external"
+      },
+      {
+        "name": "autocfg",
+        "version": "1.3.0",
+        "kind": "external"
+      },
+      {
+        "name": "backtrace",
+        "version": "0.3.73",
+        "kind": "external"
+      },
+      {
+        "name": "bitflags",
+        "version": "2.9.1",
+        "kind": "external"
+      },
+      {
+        "name": "block-buffer",
+        "version": "0.10.4",
+        "kind": "external"
+      },
+      {
+        "name": "bytes",
+        "version": "1.11.1",
+        "kind": "external"
+      },
+      {
+        "name": "cc",
+        "version": "1.2.13",
+        "kind": "external"
+      },
+      {
+        "name": "cfg-if",
+        "version": "1.0.0",
+        "kind": "external"
+      },
+      {
+        "name": "cpufeatures",
+        "version": "0.2.12",
+        "kind": "external"
+      },
+      {
+        "name": "crypto-common",
+        "version": "0.1.6",
+        "kind": "external"
+      },
+      {
+        "name": "data-encoding",
+        "version": "2.9.0",
+        "kind": "external"
+      },
+      {
+        "name": "digest",
+        "version": "0.10.7",
+        "kind": "external"
+      },
+      {
+        "name": "fnv",
+        "version": "1.0.7",
+        "kind": "external"
+      },
+      {
+        "name": "futures-core",
+        "version": "0.3.31",
+        "kind": "external"
+      },
+      {
+        "name": "futures-macro",
+        "version": "0.3.31",
+        "kind": "external"
+      },
+      {
+        "name": "futures-sink",
+        "version": "0.3.31",
+        "kind": "external"
+      },
+      {
+        "name": "futures-task",
+        "version": "0.3.31",
+        "kind": "external"
+      },
+      {
+        "name": "futures-util",
+        "version": "0.3.31",
+        "kind": "external"
+      },
+      {
+        "name": "generic-array",
+        "version": "0.14.7",
+        "kind": "external"
+      },
+      {
+        "name": "getrandom",
+        "version": "0.3.2",
+        "kind": "external"
+      },
+      {
+        "name": "gimli",
+        "version": "0.29.0",
+        "kind": "external"
+      },
+      {
+        "name": "hongwai-director",
+        "version": "0.1.0",
+        "kind": "workspace"
+      },
+      {
+        "name": "hongwai-director-runtime",
+        "version": "0.1.0",
+        "kind": "workspace"
+      },
+      {
+        "name": "http",
+        "version": "1.3.1",
+        "kind": "external"
+      },
+      {
+        "name": "httparse",
+        "version": "1.10.1",
+        "kind": "external"
+      },
+      {
+        "name": "itoa",
+        "version": "1.0.11",
+        "kind": "external"
+      },
+      {
+        "name": "libc",
+        "version": "0.2.171",
+        "kind": "external"
+      },
+      {
+        "name": "log",
+        "version": "0.4.22",
+        "kind": "external"
+      },
+      {
+        "name": "memchr",
+        "version": "2.7.4",
+        "kind": "external"
+      },
+      {
+        "name": "miniz_oxide",
+        "version": "0.7.4",
+        "kind": "external"
+      },
+      {
+        "name": "mio",
+        "version": "1.0.3",
+        "kind": "external"
+      },
+      {
+        "name": "object",
+        "version": "0.36.1",
+        "kind": "external"
+      },
+      {
+        "name": "pin-project-lite",
+        "version": "0.2.14",
+        "kind": "external"
+      },
+      {
+        "name": "pin-utils",
+        "version": "0.1.0",
+        "kind": "external"
+      },
+      {
+        "name": "ppv-lite86",
+        "version": "0.2.17",
+        "kind": "external"
+      },
+      {
+        "name": "proc-macro2",
+        "version": "1.0.93",
+        "kind": "external"
+      },
+      {
+        "name": "quote",
+        "version": "1.0.36",
+        "kind": "external"
+      },
+      {
+        "name": "r-efi",
+        "version": "5.2.0",
+        "kind": "external"
+      },
+      {
+        "name": "rand",
+        "version": "0.9.2",
+        "kind": "external"
+      },
+      {
+        "name": "rand_chacha",
+        "version": "0.9.0",
+        "kind": "external"
+      },
+      {
+        "name": "rand_core",
+        "version": "0.9.3",
+        "kind": "external"
+      },
+      {
+        "name": "rustc-demangle",
+        "version": "0.1.24",
+        "kind": "external"
+      },
+      {
+        "name": "ryu",
+        "version": "1.0.18",
+        "kind": "external"
+      },
+      {
+        "name": "serde",
+        "version": "1.0.228",
+        "kind": "external"
+      },
+      {
+        "name": "serde_core",
+        "version": "1.0.228",
+        "kind": "external"
+      },
+      {
+        "name": "serde_derive",
+        "version": "1.0.228",
+        "kind": "external"
+      },
+      {
+        "name": "serde_json",
+        "version": "1.0.118",
+        "kind": "external"
+      },
+      {
+        "name": "sha1",
+        "version": "0.10.6",
+        "kind": "external"
+      },
+      {
+        "name": "shlex",
+        "version": "1.3.0",
+        "kind": "external"
+      },
+      {
+        "name": "signal-hook-registry",
+        "version": "1.4.2",
+        "kind": "external"
+      },
+      {
+        "name": "slab",
+        "version": "0.4.9",
+        "kind": "external"
+      },
+      {
+        "name": "socket2",
+        "version": "0.5.10",
+        "kind": "external"
+      },
+      {
+        "name": "syn",
+        "version": "2.0.98",
+        "kind": "external"
+      },
+      {
+        "name": "thiserror",
+        "version": "2.0.17",
+        "kind": "external"
+      },
+      {
+        "name": "thiserror-impl",
+        "version": "2.0.17",
+        "kind": "external"
+      },
+      {
+        "name": "tokio",
+        "version": "1.44.2",
+        "kind": "external"
+      },
+      {
+        "name": "tokio-macros",
+        "version": "2.5.0",
+        "kind": "external"
+      },
+      {
+        "name": "tokio-tungstenite",
+        "version": "0.29.0",
+        "kind": "external"
+      },
+      {
+        "name": "tungstenite",
+        "version": "0.29.0",
+        "kind": "external"
+      },
+      {
+        "name": "typenum",
+        "version": "1.17.0",
+        "kind": "external"
+      },
+      {
+        "name": "unicode-ident",
+        "version": "1.0.12",
+        "kind": "external"
+      },
+      {
+        "name": "version_check",
+        "version": "0.9.4",
+        "kind": "external"
+      },
+      {
+        "name": "wasi",
+        "version": "0.11.0+wasi-snapshot-preview1",
+        "kind": "external"
+      },
+      {
+        "name": "wasi",
+        "version": "0.14.2+wasi-0.2.4",
+        "kind": "external"
+      },
+      {
+        "name": "windows",
+        "version": "0.51.1",
+        "kind": "external"
+      },
+      {
+        "name": "windows-core",
+        "version": "0.51.1",
+        "kind": "external"
+      },
+      {
+        "name": "windows-sys",
+        "version": "0.52.0",
+        "kind": "external"
+      },
+      {
+        "name": "windows-targets",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows-targets",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_aarch64_gnullvm",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows_aarch64_gnullvm",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_aarch64_msvc",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows_aarch64_msvc",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_i686_gnu",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows_i686_gnu",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_i686_gnullvm",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_i686_msvc",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows_i686_msvc",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_x86_64_gnu",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows_x86_64_gnu",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_x86_64_gnullvm",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows_x86_64_gnullvm",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "windows_x86_64_msvc",
+        "version": "0.48.5",
+        "kind": "external"
+      },
+      {
+        "name": "windows_x86_64_msvc",
+        "version": "0.52.6",
+        "kind": "external"
+      },
+      {
+        "name": "wit-bindgen-rt",
+        "version": "0.39.0",
+        "kind": "external"
+      }
+    ]
+  },
+  "sender_distribution_policy": {
+    "scope": "Windows/macOS senders use standard unidirectional screen sharing only.",
+    "excluded": [
+      "remote keyboard/mouse injection",
+      "clipboard",
+      "file transfer",
+      "terminal",
+      "RDP",
+      "camera injection"
+    ],
+    "notices_and_source_offer": "AGPL-3.0: dynamic loading of librustdesk.dll does NOT avoid AGPL-3.0 obligations; full rustdesk-p0 + libs/hbb_common + director + director-runtime source, patches, and build instructions must accompany distribution. Preserve copyright and license notices, provide corresponding source and required source offers, including network interaction source access where applicable.",
+    "release_gate": "Full upstream clients are diagnostic references only; final sender capability restriction and source/notice bundle must be reviewed before distribution."
+  },
+  "verification_boundary": {
+    "software_verified": [
+      "Software unit/regression verification scope",
+      "Protocol and control authority vector automated verification",
+      "Local-window Win32/D3D lifecycle verification scope",
+      "Dual-process automated fault-injection verification scope"
+    ],
+    "evidence_scope": "These describe software verification layers, not fresh test receipts from this generator or physical field acceptance. Consult construction log and test reports.",
+    "pending_hardware_acceptance": [
+      "3 physical TVs plus Operator output binding/hotplug",
+      "Wireless Windows/macOS senders: 1/2/4 x 1080p30",
+      "Real microphone 500-clip corpus (corpus_kind=real)",
+      "Real serial IR emitter",
+      "Real PowerPoint COM slideshow and independent HTML window",
+      "8-hour/rehearsal soak"
+    ],
+    "field_status": "pending",
+    "runbook": "docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md"
+  }
+}

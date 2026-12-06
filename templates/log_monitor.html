@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>系统日志监控</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=20260528l">
+    <script>
+        (function() {
+            var saved = localStorage.getItem('theme');
+            var preferDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            var theme = saved || (preferDark ? 'dark' : 'light');
+            document.documentElement.setAttribute('data-theme', theme);
+        })();
+    </script>
+</head>
+<body class="log-monitor-body">
+    <div style="display:flex; align-items:center; gap:12px;">
+        <h1 style="margin-bottom:0;">后台实时日志监控</h1>
+        <button class="theme-toggle" onclick="toggleThemeSub()" title="切换主题" aria-label="切换明暗主题">
+            <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+    </div>
+    <div class="log-monitor-controls">
+        <button onclick="clearLogs()">清空</button>
+        <button onclick="toggleAutoScroll()" id="scroll-btn" class="primary">自动滚动: ON</button>
+        <span id="status" style="margin-left: auto; line-height: 32px; color: var(--text-tertiary);">Connecting...</span>
+    </div>
+    <div id="log-container" class="log-monitor-container"></div>
+
+    <script>
+        const container = document.getElementById('log-container');
+        const statusEl = document.getElementById('status');
+        let autoScroll = true;
+        let ws;
+
+        function connect() {
+            const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${proto}//${location.host}/ws/logs?logs=1`);
+
+            ws.onopen = () => {
+                statusEl.innerText = 'Connected';
+                statusEl.style.color = '#22C55E';
+                addSystemLog('Connected to log server');
+            };
+
+            ws.onmessage = (event) => {
+                const lines = event.data.split('\n');
+                for (const line of lines) {
+                    if (line.startsWith('\x00JSON:')) continue; // skip structured pushes
+                    parseAndAddLog(line);
+                }
+            };
+
+            ws.onclose = () => {
+                statusEl.innerText = 'Disconnected (Reconnecting in 3s...)';
+                statusEl.style.color = '#EF4444';
+                setTimeout(connect, 3000);
+            };
+
+            ws.onerror = () => {
+                statusEl.innerText = 'Connection error';
+                statusEl.style.color = '#EF4444';
+            };
+        }
+
+        function parseAndAddLog(text) {
+            const match = text.match(/^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}),\d+\s*-\s*(\w+)\s*-\s*([\s\S]*)$/);
+            if (match) {
+                const timestamp = match[1];
+                const level = match[2];
+                const message = match[3].trim();
+                addLog(timestamp, level, message);
+            } else {
+                addLog('', 'INFO', text);
+            }
+        }
+
+        function addLog(time, level, message) {
+            const div = document.createElement('div');
+            div.className = 'log-entry';
+
+            const timeStr = time ? time.substring(11, 19) : new Date().toTimeString().substring(0, 8);
+            const levelClass = `log-level-${level}`;
+
+            div.innerHTML = `
+                <span class="log-time">[${timeStr}]</span>
+                <span class="${levelClass}">[${level}]</span>
+                <span class="log-message">${escapeHtml(message)}</span>
+            `;
+
+            container.appendChild(div);
+
+            if (container.children.length > 1000) {
+                container.removeChild(container.firstChild);
+            }
+
+            if (autoScroll) {
+                container.scrollTop = container.scrollHeight;
+            }
+        }
+
+        function addSystemLog(message) {
+            addLog('', 'INFO', `[Monitor] ${message}`);
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function clearLogs() {
+            container.innerHTML = '';
+        }
+
+        function toggleAutoScroll() {
+            autoScroll = !autoScroll;
+            const btn = document.getElementById('scroll-btn');
+            btn.innerText = `自动滚动: ${autoScroll ? 'ON' : 'OFF'}`;
+            btn.className = autoScroll ? 'primary' : '';
+        }
+
+        connect();
+
+        function toggleThemeSub() {
+            var html = document.documentElement;
+            var current = html.getAttribute('data-theme') || 'dark';
+            var next = current === 'dark' ? 'light' : 'dark';
+            html.setAttribute('data-theme', next);
+            localStorage.setItem('theme', next);
+            updateThemeIconSub(next);
+        }
+        function updateThemeIconSub(theme) {
+            var sun = document.getElementById('theme-icon-sun');
+            var moon = document.getElementById('theme-icon-moon');
+            if (sun && moon) {
+                sun.style.display = theme === 'light' ? 'none' : 'block';
+                moon.style.display = theme === 'light' ? 'block' : 'none';
+            }
+        }
+        (function() {
+            var theme = document.documentElement.getAttribute('data-theme') || 'dark';
+            updateThemeIconSub(theme);
+        })();
+    </script>
+</body>
+</html>

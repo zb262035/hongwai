@@ -1,0 +1,27 @@
+# 模型与运行时数据 (体积大/含用户隐私, 不入库)
+models/
+data/
+logs/
+*.log
+app.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# 证书与本地部署产物
+deploy/certs/
+*.crt
+*.key
+
+# IDE / 系统
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
+
+# Separate Git checkout for the pinned RustDesk P0 experiment.
+/rustdesk-p0/
+dist/

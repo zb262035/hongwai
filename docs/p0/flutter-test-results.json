@@ -1,0 +1,21 @@
+{
+  "date": "2026-11-17",
+  "focused": {
+    "exit": 0,
+    "passed": 34,
+    "skipped": 1,
+    "files": [
+      "local_flutter_shortcuts_test.dart",
+      "windows_cm_window_position_test.dart"
+    ]
+  },
+  "full_suite": {
+    "exit": 1,
+    "passed": 172,
+    "skipped": 1,
+    "failed": 1,
+    "failure": "download_path_test.dart: empty-directory downloads refuse existing local links",
+    "cause": "Windows denied test-created symbolic link (error1314); not suppressed or changed to skip"
+  },
+  "native_build_passed": false
+}

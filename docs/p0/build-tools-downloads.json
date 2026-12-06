@@ -1,0 +1,27 @@
+{
+  "vcpkg_commit": "9e593bb18ea69cc5095e012465dcd675a822ed0d",
+  "tools": [
+    {
+      "file": "cmake-4.4.0-windows-x86_64.zip",
+      "bytes": 54388920,
+      "sha512": "35479675dc414747b6eb176034fb707490a758a7fa24007018bfb9eddb71e0422aa5e97b1efdbfe94eaca19923ac2e0dc8a2f807f549ce31ffb0ca23f59e04d0"
+    },
+    {
+      "file": "ninja-win-1.13.2.zip",
+      "bytes": 291570,
+      "sha512": "55d3d891e8fc6c8ad7f92e172125319896761e57c5125944613d9bbfa5b9374387e9fc1468ad5bcb31464f43fb1c455ea251343942595f42955dc67090aa12ee"
+    },
+    {
+      "file": "nasm-3.01-win64.zip",
+      "bytes": 594502,
+      "sha512": "771c238ddb17c98d5736ccaba4ade1d1601d896f09e588489cb43a4f6381bc0ae14d1869f5316fe94f847f54867e65cf12665529b1e7ad88e5e7d3e162719a4f"
+    },
+    {
+      "file": "yasm-1.3.0.6.g1962.exe",
+      "bytes": 628238,
+      "sha512": "c1945669d983b632a10c5ff31e86d6ecbff143c3d8b2c433c0d3d18f84356d2b351f71ac05fd44e5403651b00c31db0d14615d7f9a6ecce5750438d37105c55b"
+    }
+  ],
+  "validation": "CMake/Ninja/NuGet acquired by pinned vcpkg fetch; NASM/Yasm SHA512 checked against pinned vcpkg CMake tool definitions",
+  "native_dependencies_built": false
+}

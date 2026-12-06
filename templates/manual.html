@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>手动保底控制台 — 语音控制红外发射系统</title>
+<style>
+  /* 与主界面一致的暗色 Slate 主题 */
+  :root {
+    --bg-base: #0F172A;
+    --bg-surface: #1E293B;
+    --bg-elevated: #334155;
+    --bg-hover: #475569;
+    --border: #334155;
+    --text: #E2E8F0;
+    --text-dim: #94A3B8;
+    --accent: #3B82F6;
+    --accent-hover: #2563EB;
+    --success: #22C55E;
+    --danger: #EF4444;
+    --warn: #F59E0B;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg-base); color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 24px; background: var(--bg-surface);
+    border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { font-size: 18px; font-weight: 600; }
+  header .sub { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+  .pill {
+    font-size: 12px; padding: 5px 12px; border-radius: 999px;
+    background: var(--bg-elevated); color: var(--text-dim);
+    display: flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+  .pill.ok .dot { background: var(--success); }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 24px 60px; }
+  .card {
+    background: var(--bg-surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px 20px; margin-bottom: 18px;
+  }
+  .card h2 {
+    font-size: 14px; font-weight: 600; color: var(--text-dim);
+    text-transform: none; margin-bottom: 14px; display: flex; align-items: center; gap: 8px;
+  }
+  .card h2 .tag {
+    font-size: 11px; color: var(--accent); background: rgba(59,130,246,.12);
+    padding: 2px 8px; border-radius: 999px; font-weight: 500;
+  }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  select, input[type=number], input[type=text] {
+    background: var(--bg-base); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 12px; font-size: 14px; outline: none;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  input[type=number] { width: 90px; }
+  button {
+    background: var(--bg-elevated); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 16px; font-size: 14px; cursor: pointer;
+    transition: background .15s, transform .05s;
+  }
+  button:hover { background: var(--bg-hover); }
+  button:active { transform: scale(.97); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+  button.danger:hover { background: rgba(239,68,68,.12); }
+  /* 用户 chips */
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    padding: 8px 18px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--bg-base); color: var(--text-dim); cursor: pointer; font-size: 14px;
+  }
+  .chip.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  /* 红外指令按钮网格 */
+  .ir-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+  .ir-btn {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+    padding: 12px 14px; text-align: left;
+    border-color: rgba(34,197,94,.35); background: rgba(34,197,94,.06);
+  }
+  .ir-btn:hover { background: rgba(34,197,94,.16); border-color: var(--success); }
+  .ir-btn .prompt { font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+  .ir-btn.sending { opacity: .5; pointer-events: none; }
+  /* PPT 绑定按钮 */
+  .ppt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin-top: 12px; }
+  .ppt-btn {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+    padding: 12px 14px; text-align: left;
+    border-color: rgba(59,130,246,.35); background: rgba(59,130,246,.06);
+  }
+  .ppt-btn:hover { background: rgba(59,130,246,.16); border-color: var(--accent); }
+  .ppt-btn .prompt { font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+  .ppt-btn .meta { font-size: 11px; color: var(--text-dim); }
+  .ppt-ctrl { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .ppt-ctrl .big { padding: 12px 22px; font-size: 15px; }
+  .status-line { font-size: 13px; color: var(--text-dim); margin-top: 10px; }
+  .empty { color: var(--text-dim); font-size: 13px; padding: 10px 0; }
+  .empty a { color: var(--accent); text-decoration: none; }
+  /* 实时日志 — 同主界面三栏日志面板样式 */
+  .log-container { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; height: 320px; }
+  .log-box { border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; background: var(--bg-base); }
+  .log-header { background: var(--bg-elevated); padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; color: var(--text-dim); gap: 8px; }
+  .log-content { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 10px; font-family: Consolas, monospace; font-size: 12px; line-height: 1.5; word-break: break-all; color: var(--text-dim); }
+  .log-content > div { margin-bottom: 4px; padding: 2px 0; }
+  .small-btn { background: var(--bg-elevated); color: var(--text-dim); border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+  .small-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .transcript-entry .time { color: var(--accent); margin-right: 6px; }
+  #live-caption { padding: 6px 12px; color: var(--text-dim); font-style: italic; border-bottom: 1px dashed var(--border); min-height: 1.2em; display: none; }
+  .highlight-prompt { background: rgba(245,158,11,.2); color: var(--warn); font-weight: 600; padding: 2px 6px; border-radius: 4px; }
+  .emit-entry { padding: 8px; margin-bottom: 6px; border-radius: 6px; border-left: 3px solid var(--success); background: rgba(34,197,94,.08); font-size: 12px; line-height: 1.6; }
+  .emit-entry.failed { border-left-color: var(--danger); background: rgba(239,68,68,.08); }
+  .emit-entry .emit-time { color: var(--text-dim); font-size: 11px; }
+  .emit-entry .emit-user { color: var(--accent); font-weight: 600; }
+  .emit-entry .emit-prompt { color: var(--success); font-weight: 600; }
+  .emit-entry .emit-status { float: right; font-size: 12px; }
+  @media (max-width: 900px) { .log-container { grid-template-columns: 1fr; height: auto; } .log-box { min-height: 150px; } }
+  /* Toast */
+  #toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 100; }
+  .toast {
+    padding: 12px 18px; border-radius: 10px; font-size: 14px; color: #fff;
+    box-shadow: 0 6px 20px rgba(0,0,0,.4); animation: slidein .2s ease; max-width: 380px;
+  }
+  .toast.success { background: var(--success); }
+  .toast.error { background: var(--danger); }
+  .toast.info { background: var(--bg-elevated); border: 1px solid var(--border); }
+  @keyframes slidein { from { transform: translateX(30px); opacity: 0; } to { transform: none; opacity: 1; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>手动保底控制台</h1>
+    <div class="sub">语音识别失效时的备用操控入口 · 直接发射红外 / 控制 PPT</div>
+  </div>
+  <a href="/selfcheck.html" style="color:var(--accent);text-decoration:none;font-size:13px;margin-right:14px">自检控制台</a>
+  <div class="pill" id="serialPill"><span class="dot"></span><span id="serialPillText">串口检测中…</span></div>
+</header>
+
+<main>
+  <!-- 串口 -->
+  <section class="card">
+    <h2>串口连接 <span class="tag">红外发射前置条件</span></h2>
+    <div class="row">
+      <select id="portSelect" style="min-width:280px"><option value="">检测中…</option></select>
+      <button onclick="loadPorts()">刷新</button>
+      <button class="primary" id="btnBind" onclick="bindPort()">绑定</button>
+      <button class="danger" id="btnUnbind" onclick="unbindPort()">解绑</button>
+    </div>
+  </section>
+
+  <!-- 外部设置 -->
+  <section class="card">
+    <h2>外部设置 <span class="tag">后端地址 · 监听设备</span></h2>
+    <div class="status-line" id="apiBaseStatus" style="margin:0 0 14px">当前后端: 与本页面同源（默认）</div>
+    <div class="row">
+      <select id="serverMicSelect" style="min-width:280px"><option value="">加载中…</option></select>
+      <button onclick="refreshServerMics(true)">刷新</button>
+      <button id="micAllBtn" onclick="toggleAllServerMics()">全部</button>
+      <button class="primary" onclick="bindServerMic()">绑定</button>
+      <button class="danger" onclick="unbindServerMic()">解绑</button>
+    </div>
+    <div class="status-line" id="serverMicStatus">监听设备: 加载中…</div>
+  </section>
+
+  <!-- 用户 -->
+  <section class="card">
+    <h2>选择用户 <span class="tag">替代声纹识别</span></h2>
+    <div class="chips" id="userChips"><span class="empty">加载中…</span></div>
+  </section>
+
+  <!-- 红外 -->
+  <section class="card">
+    <h2>红外指令 <span class="tag">点击即发射</span></h2>
+    <div class="ir-grid" id="irGrid"><span class="empty">请先选择用户</span></div>
+  </section>
+
+  <!-- PPT -->
+  <section class="card">
+    <h2>PPT 控制 <span class="tag">原生 PowerPoint / HTML 演示</span></h2>
+    <div class="ppt-ctrl">
+      <button class="big" onclick="pptStep('prev')">◀ 上一页</button>
+      <button class="big" onclick="pptStep('next')">下一页 ▶</button>
+      <input type="number" id="jumpPage" min="1" max="9999" placeholder="页码">
+      <button class="big primary" onclick="pptJump()">跳转</button>
+    </div>
+    <div class="ppt-grid" id="pptGrid"></div>
+    <div class="status-line" id="pptStatus">PPT 状态: 检测中…</div>
+  </section>
+
+  <!-- PPT 演示进度 (与主控台绑定界面同款: 总进度 / 下一关键词 / 已触发 / 当前页) -->
+  <section class="card">
+    <h2>PPT 演示进度 <span class="tag">按实际页码 · 只认关键词</span></h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.88rem;margin-bottom:4px">
+      <span>📈 总进度</span><span id="presDeckText" style="color:var(--muted)">检测中…</span>
+    </div>
+    <div style="height:12px;background:rgba(128,128,128,.2);border-radius:6px;overflow:hidden;margin-bottom:10px">
+      <div id="presDeckFill" style="height:100%;width:0%;background:#3B82F6;transition:width .3s"></div>
+    </div>
+    <div class="status-line" id="presNextLine">下一关键词: —</div>
+    <div class="status-line" id="presHitLine">已触发: —</div>
+  </section>
+
+  <!-- 实时日志 -->
+  <section class="card">
+    <h2>实时日志 <span class="tag">与主控台同款 · 转录 / 发射 / 系统</span></h2>
+    <div class="log-container">
+      <div class="log-box">
+        <div class="log-header">实时转录 <button class="small-btn" onclick="clearTranscript()">清空</button></div>
+        <div id="live-caption"></div>
+        <div class="log-content" id="transcript-content"></div>
+      </div>
+      <div class="log-box">
+        <div class="log-header">发射日志 <button class="small-btn" onclick="clearEmitLog()">清空</button></div>
+        <div class="log-content" id="emit-log-content"></div>
+      </div>
+      <div class="log-box">
+        <div class="log-header">系统日志</div>
+        <div class="log-content" id="log-content"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toasts"></div>
+
+<script src="/static/js/log-panel.js?v=20260918g"></script>
+<script>
+'use strict';
+let currentUser = null;
+// 外部设置的后端地址: '' = 与本页面同源; 否则 http(s)://host:port, 持久化在 localStorage
+let apiBase = ''; // isolated development: never inherit the legacy backend setting
+// 实时日志面板 (log-panel.js) 的后端地址: 切换后端时同步更新
+window.__logApi = { base: apiBase };
+
+async function api(path, opts = {}) {
+  const resp = await fetch(apiUrl(path), {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || data.message || `HTTP ${resp.status}`);
+  return data;
+}
+
+function toast(msg, type = 'info') {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+}
+
+/* ---------- 串口 ---------- */
+function renderSerialStatus(status) {
+  const pill = document.getElementById('serialPill');
+  const text = document.getElementById('serialPillText');
+  if (status && status.is_bound) {
+    pill.classList.add('ok');
+    text.textContent = `串口已连接: ${status.current_port}`;
+  } else {
+    pill.classList.remove('ok');
+    text.textContent = '串口未连接 — 发射红外前请先绑定';
+  }
+}
+
+async function loadPorts() {
+  const sel = document.getElementById('portSelect');
+  try {
+    const d = await api('/api/com_ports_all');
+    renderSerialStatus(d.status);
+    sel.innerHTML = '';
+    const ports = d.ports || [];
+    if (!ports.length) {
+      sel.innerHTML = '<option value="">未检测到串口设备</option>';
+      return;
+    }
+    for (const p of ports) {
+      const opt = document.createElement('option');
+      opt.value = p.device;
+      opt.textContent = `${p.device} — ${p.description || '未知设备'}${p.is_usb ? '' : ' (非USB)'}`;
+      sel.appendChild(opt);
+    }
+    if (d.status && d.status.is_bound) sel.value = d.status.current_port;
+  } catch (e) {
+    sel.innerHTML = `<option value="">加载失败: ${e.message}</option>`;
+  }
+}
+
+async function bindPort() {
+  const port = document.getElementById('portSelect').value;
+  if (!port) return toast('没有可绑定的串口', 'error');
+  try {
+    const d = await api('/api/bind_com', { method: 'POST', body: { port } });
+    toast(d.message || '绑定成功', 'success');
+  } catch (e) { toast(`绑定失败: ${e.message}`, 'error'); }
+  await loadPorts();
+}
+
+async function unbindPort() {
+  try {
+    const d = await api('/api/unbind_com', { method: 'POST' });
+    toast(d.message || '已解绑', 'info');
+  } catch (e) { toast(`解绑失败: ${e.message}`, 'error'); }
+  await loadPorts();
+}
+
+/* ---------- 用户 ---------- */
+let lastUsersSig = '';
+
+function renderUserChips(users) {
+  const box = document.getElementById('userChips');
+  if (!users.length) {
+    box.innerHTML = '<span class="empty">尚无注册用户 — 请先在<a href="/" target="_blank">主控台</a>注册</span>';
+    currentUser = null;
+    lastIRSig = '';
+    lastPptSig = '';
+    loadIR();
+    loadPptBindings();
+    return;
+  }
+  // 当前用户被主控台删除时回落到第一个, 否则保持选择不变
+  const keep = users.includes(currentUser) ? currentUser : users[0];
+  const selectionChanged = keep !== currentUser;
+  currentUser = keep;
+  box.innerHTML = '';
+  users.forEach(u => {
+    const chip = document.createElement('div');
+    chip.className = 'chip' + (u === currentUser ? ' active' : '');
+    chip.textContent = u;
+    chip.onclick = () => selectUser(u, chip);
+    box.appendChild(chip);
+  });
+  if (selectionChanged) {
+    loadIR();
+    loadPptBindings();
+  }
+}
+
+async function loadUsers() {
+  try {
+    const d = await api('/api/users');
+    const users = d.users || [];
+    const sig = JSON.stringify(users);
+    if (sig !== lastUsersSig) {
+      lastUsersSig = sig;
+      renderUserChips(users);
+    }
+  } catch (e) {
+    // 周期同步的瞬时失败保留上次渲染, 仅首次失败提示
+    if (!lastUsersSig) {
+      document.getElementById('userChips').innerHTML = `<span class="empty">加载失败: ${e.message}</span>`;
+    }
+  }
+}
+
+function selectUser(name, chip) {
+  currentUser = name;
+  document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+  chip.classList.add('active');
+  loadIR();
+  loadPptBindings();
+}
+
+/* ---------- 红外指令 ---------- */
+let lastIRSig = '';
+
+async function loadIR() {
+  const grid = document.getElementById('irGrid');
+  if (!currentUser) { grid.innerHTML = '<span class="empty">请先选择用户</span>'; lastIRSig = ''; return; }
+  try {
+    const d = await api(`/api/ir_codes/${encodeURIComponent(currentUser)}`);
+    const codes = d.ir_codes || {};
+    const prompts = Object.keys(codes);
+    const sig = currentUser + '|' + JSON.stringify(codes);
+    // 数据无变化不重渲染, 避免周期同步打断点击/发射中的按钮
+    if (sig === lastIRSig) return;
+    lastIRSig = sig;
+    if (!prompts.length) {
+      grid.innerHTML = '<span class="empty">该用户暂无绑定红外指令的提示词</span>';
+      return;
+    }
+    grid.innerHTML = '';
+    prompts.forEach(prompt => {
+      const btn = document.createElement('button');
+      btn.className = 'ir-btn';
+      // 产品要求: 手动页按钮只显示提示词, 不展示红外码 (hex 仅在发射时使用)
+      const label = document.createElement('span');
+      label.className = 'prompt';
+      label.textContent = prompt;
+      btn.appendChild(label);
+      btn.onclick = () => sendIR(btn, prompt, codes[prompt]);
+      grid.appendChild(btn);
+    });
+  } catch (e) {
+    if (!lastIRSig) grid.innerHTML = `<span class="empty">加载失败: ${e.message}</span>`;
+  }
+}
+
+async function sendIR(btn, prompt, hex) {
+  btn.classList.add('sending');
+  try {
+    await api('/api/test_ir', { method: 'POST', body: { ir_code: hex } });
+    toast(`已发射 [${currentUser}] ${prompt}`, 'success');
+  } catch (e) {
+    toast(`发射失败: ${e.message}`, 'error');
+  }
+  btn.classList.remove('sending');
+}
+
+/* ---------- PPT ---------- */
+async function pptStep(dir) {
+  try {
+    const d = await api(`/api/ppt/${dir === 'next' ? 'next_step' : 'prev_step'}`, { method: 'POST' });
+    toast(d.message || (dir === 'next' ? '已下一页' : '已上一页'),
+          d.status === 'success' ? 'success' : 'error');
+  } catch (e) { toast(`翻页失败: ${e.message}`, 'error'); }
+  pollPptStatus();
+}
+
+async function pptJump() {
+  const page = parseInt(document.getElementById('jumpPage').value, 10);
+  if (!page || page < 1) return toast('请输入有效页码', 'error');
+  try {
+    const d = await api('/api/ppt/jump', { method: 'POST', body: { page } });
+    toast(d.message || `已跳转第 ${page} 页`, d.status === 'success' ? 'success' : 'error');
+  } catch (e) { toast(`跳转失败: ${e.message}`, 'error'); }
+  pollPptStatus();
+}
+
+let lastPptSig = '';
+
+async function loadPptBindings() {
+  const grid = document.getElementById('pptGrid');
+  if (!currentUser) { grid.innerHTML = ''; lastPptSig = ''; return; }
+  try {
+    const d = await api(`/api/ppt_bindings/${encodeURIComponent(currentUser)}`);
+    const bindings = d.bindings || [];
+    const sig = currentUser + '|' + JSON.stringify(bindings);
+    if (sig === lastPptSig) return;
+    lastPptSig = sig;
+    grid.innerHTML = '';
+    if (!bindings.length) return;
+    bindings.forEach(b => {
+      const btn = document.createElement('button');
+      btn.className = 'ppt-btn';
+      btn.innerHTML = `<span class="prompt"></span><span class="meta"></span>`;
+      btn.querySelector('.prompt').textContent = b.prompt;
+      btn.querySelector('.meta').textContent = `第 ${b.page} 页${b.click ? ` · 动画 ${b.click} 步` : ''}`;
+      btn.onclick = async () => {
+        try {
+          const r = await api('/api/ppt/jump', { method: 'POST', body: { page: b.page } });
+          toast(r.message || `已跳转第 ${b.page} 页`, 'success');
+        } catch (e) { toast(`跳转失败: ${e.message}`, 'error'); }
+        pollPptStatus();
+      };
+      grid.appendChild(btn);
+    });
+  } catch (e) { /* 静默: 绑定为空是常态 */ }
+}
+
+/* ---------- PPT 演示进度: 总进度/下一关键词/已触发/当前页 (与主控台绑定界面同款) ---------- */
+let _presPollBusy = false;
+async function pollPresStatus() {
+  if (_presPollBusy) return;  // in-flight 守卫: 防慢响应堆叠/乱序覆盖
+  _presPollBusy = true;
+  try {
+    const [ppt, d] = await Promise.all([
+      api('/api/ppt_status').catch(() => null),
+      api('/api/presentation/status').catch(() => null),
+    ]);
+    const fill = document.getElementById('presDeckFill');
+    const txt = document.getElementById('presDeckText');
+    if (ppt && ppt.running && ppt.current_slide && ppt.total_slides) {
+      fill.style.width = Math.round(ppt.current_slide / ppt.total_slides * 100) + '%';
+      txt.textContent = `第 ${ppt.current_slide} / ${ppt.total_slides} 页 · ${ppt.slideshow_active ? '放映中' : '编辑模式'}`;
+    } else {
+      fill.style.width = '0%';
+      txt.textContent = 'PPT 未打开（打开 WPS/PowerPoint 文稿后自动显示）';
+    }
+    const nextLine = document.getElementById('presNextLine');
+    const hitLine = document.getElementById('presHitLine');
+    if (d && d.active) {
+      const nu = d.next_up;
+      nextLine.textContent = nu
+        ? `下一关键词: 「${nu.anchor}」· ${nu.username || '?'} → 第${nu.page}页`
+        : '下一关键词: （全部台词已播完）';
+      const segsDone = Math.min(d.current + 1, d.total);
+      hitLine.textContent = `已触发: ${segsDone}/${d.total} 段` +
+        (d.last_matched ? ` · 最近命中: 「${String(d.last_matched).slice(0, 12)}…」` : '');
+    } else {
+      nextLine.textContent = '下一关键词: —（演示未开启）';
+      hitLine.textContent = d && d.total ? `已触发: 0/${d.total} 段（演示未开启）` : '已触发: —';
+    }
+  } catch (e) { /* 查询失败保留最近状态 */ }
+  finally { _presPollBusy = false; }
+}
+
+async function pollPptStatus() {
+  const el = document.getElementById('pptStatus');
+  try {
+    const s = await api('/api/ppt_status');
+    if (!s.running) { el.textContent = 'PPT 状态: PowerPoint/WPS 未运行'; return; }
+    const parts = [`演示文稿: ${s.presentation_name || '未知'}`];
+    if (s.total_slides) parts.push(`共 ${s.total_slides} 页`);
+    if (s.slideshow_active) parts.push('放映中');
+    else if (s.current_slide) parts.push(`编辑模式·第${s.current_slide}页`);
+    else parts.push('未放映');
+    el.textContent = 'PPT 状态: ' + parts.join(' · ');
+  } catch (e) { el.textContent = 'PPT 状态: 获取失败'; }
+}
+
+/* ---------- 实时日志面板: 渲染/WS/轮询逻辑在 static/js/log-panel.js (与主控台共用) ---------- */
+
+/* ---------- 外部设置: 后端地址(外部端口) + 监听设备(服务器录音设备, 与主界面同源) ---------- */
+function apiUrl(path) {
+  return path; // development controls are strictly same-origin
+}
+
+function renderApiBaseStatus() {
+  document.getElementById('apiBaseStatus').textContent = apiBase
+    ? `当前后端: ${apiBase}`
+    : `当前后端: ${location.origin}（固定同源服务）`;
+}
+
+let micShowAll = false;
+
+let micLoaded = false;
+
+async function refreshServerMics(forceRefresh) {
+  const sel = document.getElementById('serverMicSelect');
+  const statusEl = document.getElementById('serverMicStatus');
+  const prevChoice = sel.value;  // 周期刷新不打断操作者未完成的下拉选择
+  try {
+    const params = [];
+    if (micShowAll) params.push('all=true');
+    if (forceRefresh) params.push('refresh=true');  // 重枚举热插拔设备
+    const d = await api('/api/audio_devices' + (params.length ? '?' + params.join('&') : ''));
+    sel.innerHTML = '';
+    (d.devices || []).forEach(dev => {
+      const opt = document.createElement('option');
+      opt.value = dev.index;
+      opt.textContent = dev.name + (dev.is_default ? '（默认）' : '');
+      sel.appendChild(opt);
+    });
+    if (d.current != null) sel.value = String(d.current);
+    if (prevChoice && [...sel.options].some(o => o.value === prevChoice)) sel.value = prevChoice;
+    if (!sel.options.length) sel.innerHTML = '<option value="">无设备</option>';
+    document.getElementById('micAllBtn').textContent = micShowAll ? '仅麦克风' : '全部';
+    statusEl.textContent = d.current != null
+      ? `监听设备: 已绑定 ${d.current_name || '设备 ' + d.current}`
+      : '监听设备: 未绑定（使用系统默认麦克风）';
+    micLoaded = true;
+  } catch (e) {
+    // 周期同步的瞬时失败保留上次设备列表, 状态行仍提示错误
+    if (!micLoaded) sel.innerHTML = '<option value="">查询失败</option>';
+    statusEl.textContent = `监听设备查询失败: ${e.message}`;
+  }
+}
+
+function toggleAllServerMics() {
+  micShowAll = !micShowAll;
+  refreshServerMics();
+}
+
+async function bindServerMic() {
+  const idx = parseInt(document.getElementById('serverMicSelect').value, 10);
+  if (isNaN(idx)) return toast('请先选择监听设备', 'error');
+  // 服务器录音运行中先停流, 绑定后用新设备重启 (与主界面行为一致)
+  let wasListening = false;
+  try { wasListening = (await api('/api/listening_status')).is_server_listening; } catch (e) {}
+  try {
+    if (wasListening) await api('/api/stop_server_listen', { method: 'POST', body: {} });
+    await api('/api/set_audio_device', { method: 'POST', body: { device_index: idx } });
+  } catch (e) {
+    if (wasListening) await api('/api/start_server_listen', { method: 'POST', body: {} }).catch(() => {});
+    return toast(`绑定失败: ${e.message}`, 'error');
+  }
+  if (wasListening) await api('/api/start_server_listen', { method: 'POST', body: {} }).catch(() => {});
+  await refreshServerMics();
+  toast('监听设备已绑定' + (wasListening ? '（录音已用新设备重启）' : '（启动录音时生效）'), 'success');
+}
+
+async function unbindServerMic() {
+  let wasListening = false;
+  try { wasListening = (await api('/api/listening_status')).is_server_listening; } catch (e) {}
+  try {
+    if (wasListening) await api('/api/stop_server_listen', { method: 'POST', body: {} });
+    await api('/api/set_audio_device', { method: 'POST', body: { device_index: null } });
+  } catch (e) {
+    if (wasListening) await api('/api/start_server_listen', { method: 'POST', body: {} }).catch(() => {});
+    return toast(`解绑失败: ${e.message}`, 'error');
+  }
+  if (wasListening) await api('/api/start_server_listen', { method: 'POST', body: {} }).catch(() => {});
+  await refreshServerMics();
+  toast('已恢复系统默认录音设备', 'info');
+}
+
+/* ---------- 与主服务保持同步: 周期刷新用户/红外指令/PPT绑定/监听设备 ---------- */
+function syncAll() {
+  loadUsers();
+  loadIR();
+  loadPptBindings();
+  refreshServerMics(false);
+}
+
+/* ---------- 启动 ---------- */
+
+renderApiBaseStatus();
+loadPorts();
+loadUsers();
+refreshServerMics();
+pollPptStatus();
+connectLogWebSocket();
+setInterval(fetchLogs, 1000);
+setInterval(pollPptStatus, 3000);
+setInterval(pollPresStatus, 2000);
+pollPresStatus();
+setInterval(syncAll, 5000);
+setInterval(() => api('/api/com_ports_all').then(d => renderSerialStatus(d.status)).catch(() => {}), 5000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncAll(); });
+</script>
+<script src="/static/js/presentation-target.js?v=20261116a"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "captured_utc": "2026-11-16T11:35:51.0308966Z",
+  "session_screen_count": 1,
+  "screens": [
+    {
+      "name": "\\\\.\\DISPLAY1",
+      "primary": true,
+      "x": 0,
+      "y": 0,
+      "width": 1707,
+      "height": 960
+    }
+  ],
+  "monitor_connections": [],
+  "monitor_query_error": "不支持 ",
+  "note": "Current-session observation only. Bounds may be DPI-virtualized; names are not stable connector identities. This does not prove physical resolution, panel count or multi-output acceptance."
+}

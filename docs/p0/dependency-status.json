@@ -1,0 +1,18 @@
+{
+  "rust_target": "x86_64-pc-windows-msvc",
+  "cargo_fetch_locked_exit": 0,
+  "cargo_fetch_locked_offline_exit": 0,
+  "dart_dependency_resolution": "locked dependency resolution and project-local plugin junction preparation succeeded",
+  "flutter_pub_get_exit": 0,
+  "rustdesk_worktree_clean": true,
+  "lockfiles_unchanged": true,
+  "compiled": false,
+  "pending_user_decisions": [],
+  "codegen_workspace_fetch_locked_exit": 0,
+  "local_bridge_generation_authorized": true,
+  "local_bridge_status": "static checks and artifact restoration passed; native compilation/runtime still pending",
+  "remaining_platform_blockers": [
+    "MSVC/Windows SDK installation requires secure-desktop UAC that the UI helper cannot target; installation exits1602",
+    "Offline layout command rejected by automatic review: blocked by policy"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "date": "2026-11-17",
+  "scope": "User authorized downloading/installing required development environments and handling available installation confirmations without repeated permission questions",
+  "protected_directory": "C:/hongwai",
+  "global_developer_mode_changed": false,
+  "actual_plugin_preparation": "Project-local NTFS directory junctions; flutter pub get --enforce-lockfile succeeded",
+  "unresolved_platform_limits": [
+    "Secure-desktop UAC confirmation not exposed by available UI helper",
+    "Offline Visual Studio layout command rejected by automatic review: blocked by policy"
+  ]
+}

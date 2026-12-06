@@ -1,0 +1,24 @@
+{
+  "release": "1.5.3",
+  "source": "https://api.github.com/repos/rustdesk/rustdesk/releases/tags/1.5.3",
+  "assets": [
+    {
+      "name": "rustdesk-1.5.3-aarch64.dmg",
+      "url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-aarch64.dmg",
+      "bytes": 31464911,
+      "digest": "sha256:e6d30fa1633d772c48935907c208ca4e555a856fb2038af3aaa87a327c29360b"
+    },
+    {
+      "name": "rustdesk-1.5.3-x86_64.dmg",
+      "url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-x86_64.dmg",
+      "bytes": 37715587,
+      "digest": "sha256:74d06e6b2e273a128e8d36313e30d47db2063f453a4235ed4d9e5cdfdf9be538"
+    },
+    {
+      "name": "rustdesk-1.5.3-x86_64.exe",
+      "url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.3/rustdesk-1.5.3-x86_64.exe",
+      "bytes": 26233712,
+      "digest": "sha256:523ba0efbf62a21739961b62c7daaffb44d3da86139c546b364fd4e1333ed249"
+    }
+  ]
+}

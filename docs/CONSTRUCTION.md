@@ -1,0 +1,118 @@
+# 施工记录
+
+开发目录：C:/hongwai-next；保护目录：C:/hongwai（禁止写入）。
+分支 develop/h0-isolated，基于 baseline-2026-11-16。
+
+S0 已完成：Gogs基线与本地完整备份、远端克隆恢复校验。
+H0 进行中：独立端口35889/35888、默认回环监听、默认关闭PPT自动录音；串口有限写超时和短写失败；快速路径不复用旧身份。
+H0 已实现统一 PPT 路由及 API/WS 鉴权，离线回归与无设备真实启动检查通过。待完成真实设备联调。P0 依赖准备和桥接验证已推进，原版 Windows 编译已通过，多屏验收尚未通过。
+
+开发目录不链接旧目录的data/models，不调用旧启动脚本。不启动硬件联调，除非先有独立运行配置及明确的设备测试安排。
+主/手动入口已实施接口认证；后续记录按时间列出，早期“尚未实现/启动”的描述仅代表当时状态。离线与无设备检查不替代硬件验收。
+
+首批验证：7项离线模拟回归通过；app下22个Python AST通过；git diff --check通过；原目录源码与Git文件哈希未变化。尚未启动应用或硬件。
+
+## H0 第二批（2026-11-16）
+
+- PresentationRouter单例：手动next/prev/goto、语音goto、测试跳页及HTML专用接口共用；状态轮询读取已选后端。
+- 页面顶部显式选择后端；未选拒绝动作，HTML掉线冻结，跟页运行时禁止换后端。手动发送完成不据此伪造已确认页码。
+- 新增主/备用入口共用ASGI鉴权，覆盖API、文档和WebSocket；同源浏览器登录使用HttpOnly/SameSite cookie，脚本客户端可用Bearer。每次启动生成新令牌，不写入日志和URL；拒绝不在白名单中的Origin，移除CORS通配。
+- 开发启动器通过父进程临时环境传令牌，启动窗口显示一次；默认不对局域网提供服务。跨源HTML演示部署需后续受控配置，不能直接沿用旧部署说明。
+- 开发手动台固定同源，不继承旧manual_api_base；portal/chrome/HTML桥/代理模板指向新端口，避免误入旧服务。
+- 旧PPT诊断原先构造已废弃的_segments字段并断言旧角色隔离，已改为内存_merged时间线及当前跨角色去重语义；不连接运行数据库。
+
+验证：23项unit回归通过；PPT诊断5组通过；ego-browser对35991模拟设备fixture实际验证未登录跳转、登录、选择HTML和状态反馈。模拟fixture已停止；未启动真实app.main、模型、麦克风、串口或PPT。
+
+待验收：真实新副本启动/界面与PPT/HTML联调；原生文稿身份绑定和HTML动作ACK仍属P2，不能把后端选择当成固定deck。H0代码已推进，不宣称现场验收完成。P0接下来核查RustDesk固定版本、Windows构建工具链和原版构建；缺实机/来源端的验收项单独标记待测。
+
+## P0准备（2026-11-16）
+
+RustDesk 1.5.3及子模块已检出到C:/hongwai-next-rustdesk，未修改上游业务源码。隔离工具目录C:/hongwai-next-tools，Rust1.75.0、Flutter3.24.5/Dart3.5.4、固定vcpkg已运行验证。锁文件、许可证和上游工作流哈希见docs/p0/rustdesk-lock.json。
+
+MSVC安装权限确认被取消，日志0x80070642，未安装；LLVM/WindowsSDK、vcpkg原生依赖、对应提交bridge CI产物与定制引擎仍缺。preflight明确返回未就绪；尚未构建RustDesk、未做多屏/网络实测。按固定源码已定位上游多UI共享连接与RGBA分发路径，先验证已有机制，再决定新增渲染代码。
+
+后续顺序：补齐构建依赖及来源凭据→原版构建→单路/双UI单连接单解码验证→2/4路与三电视实测。未过P0不进入产品化开发。
+
+
+## P0准备第三批
+
+LLVM15.0.6通过便携解包完成并验证clang运行；Flutter Windows库预缓存完成；定制引擎在隔离SDK中备份后覆盖，10个文件哈希一致。原运行目录未改动。
+
+Dart锁定依赖取得，但Flutter插件链接被Windows符号链接权限阻止；等待用户决定是否启用开发者模式。MSVC/WindowsSDK仍缺。Rust锁定依赖首次下载遇到TLS错误，正在使用进程级OpenSSL后端重试，不关闭证书校验、不改系统Git配置。固定commit的桥接产物仍缺。构建前置检查继续明确未就绪。
+
+
+## P0当前会话硬件证据
+
+已增加并运行只读显示盘点脚本；当前会话仅枚举1个显示区域，WMI连接信息不受支持。数据见docs/p0/display-inventory.json；不能据此确认物理面板数量或分辨率。三电视加操作屏输出验收仍需具备真实输出的本机会话。Rust依赖下载任务仍活跃，继续跟踪；系统安装/开发者模式问题等待用户答复，不重复安装或修改系统设置。
+
+
+## P0阻塞审计
+
+Rust下载任务已终止并成功，离线锁定获取复核通过，源码及锁文件未变。已连续多个P0施工轮次确认MSVC/WindowsSDK缺失及系统权限待答复；符号链接支持和bridge生成方式也待用户决定。此前不依赖这些条件的工具/缓存准备已完成，现在不能继续原版构建，不越过P0闸门开发产品功能。等待用户处理已发出的确认后继续；不是完工，也不修改旧目录或重启旧服务。
+
+
+## 2026-11-17 桥接授权后的实际进展
+
+已按用户明确例外授权运行固定codegen1.80.1，取得预编译工具并核验上游checksum，补齐全工作区Cargo缓存；生成命令退出0，但生成输出未通过Dart分析（130项），ffigen缺标准头文件。已保存哈希并隔离无效输出，不误计为桥接闸门通过。SDK包只解头文件，未执行安装；目前仍缺经验证的VC运行库头文件。MSVC与开发者模式确认尚未收到，未修改系统设置。原C:/hongwai继续保持只读保护。
+
+
+## 2026-11-17 可用本地桥接与插件环境
+
+所需环境已获用户持续授权。项目内32个目录联接解决插件准备，pub get锁定模式通过；无需全局开发者模式修改。有效桥接产物已生成、静态校验、结构布局对照和实际归档恢复验证通过，6文件已存入版本化ZIP。Flutter全套172通过/1跳过/1因真实符号链接权限失败，未把环境失败改成跳过。
+
+原生MSVC安装仍受Windows安全桌面UAC不可操作限制；最新安装器退出1602。离线布局命令也被自动审批拒绝，仅返回blocked by policy。当前P0闸门仍未通过，后续优先打通原生编译环境；不进入P1产品化。
+
+
+## 同版本原生 FFI 验证
+
+已用本地生成绑定成功调用上游官方1.5.3原生DLL的只读版本接口，得到1.5.3，探针退出0。MSI官方digest及DLL字节hash均已记录；只提取库，不安装MSI，不调用mainInit/远控/服务/硬件。此验证不替代本机原版构建，MSVC/SDK环境仍待打通。
+
+## 2026-11-17 H0 独立运行环境与真实启动验证
+
+- 独立 Python 环境：`C:/hongwai-next-tools/python-env`，通过 Conda `--clone --offline --copy` 从现有环境复制；不在旧环境安装依赖。Python 3.10.21、PyTorch 2.8.0+cu126、ONNX Runtime GPU 1.23.2，CUDA provider 保留。
+- 三个启动批处理固定使用新环境。`scripts/start_dev.py` 默认 `HONGWAI_PRELOAD_MODELS=0`、自动录音关闭、该模式对子进程隐藏 CUDA。此开关只控制启动加载；用户主动调用模型/录音/设备操作仍可能产生相应行为。
+- 真实 `app.main` lifespan、主/手动两个入口鉴权与关闭均通过：`python -m scripts.h0_startup_smoke`（固定验证端口 35989/35988）。新数据库仅创建在新项目目录，未复制生产数据。证据 `docs/h0/startup-smoke.json`。
+- 新环境执行 23 项单元测试和 5 组 PPT 逻辑检查均通过；本次验证没有进行推理、录音、串口通信或原生 PPT 操作。硬件验收仍待执行。
+
+## 2026-11-17 Windows 原生构建环境补齐
+
+微软官方 Build Tools 2022 17.14.45 已安装至 C:/hongwai-next-tools/vs2022，安装退出0；MSVC 14.44.35207 和 Windows SDK 10.0.26100.0 的最小 Win32 编译/链接/运行探针通过。P0 环境预检首次全部通过。安装结果和探针哈希见 docs/p0/windows-build-tools.json；enter_p0_msvc.ps1 只为当前进程加载 MSVC 环境。
+
+vcpkg 原生依赖已启动真实编译，使用固定上游 manifest、x64-windows-static 和并发4。环境就绪不等于原生依赖/RustDesk 编译完成，更不等于多屏验收通过。此前的安装权限阻塞已解决；历次失败记录保留。
+
+## 2026-11-17 原版 RustDesk Windows 构建通过
+
+16项vcpkg原生依赖全部安装成功，Rust原生库Release编译通过，Flutter Windows应用构建通过，整体命令退出0。自编译原生库经本地桥接真实调用 mainGetVersion 返回1.5.3；未调用mainInit或设备动作。ZIP整包已校验CRC与91个运行文件的SHA256。证据和产物位置见 docs/p0/native-build.json、native-local-ffi-smoke.json。
+
+旧项目180个基线文件再次逐一校验，无变化。下一道闸门是原生GUI与真实远控/多屏测试；没有通过现场实验前，不宣称单解码、多屏性能或完整P0通过，也不进入P1产品化。
+
+GUI启动补查：--no-server 测试进程已创建本地窗口，但Computer Use捕获连续两次超时。新进程7084已关闭，原有RustDesk进程保留。GUI渲染尚未验证；原生配置使用Windows已知文件夹，APPDATA环境覆盖本身不足以证明隔离。该项见 docs/p0/native-ui-smoke.json，不计为GUI验收通过。
+
+## 2026-12-04 架构审阅、H0/P0 问题修复与 V2 修订
+
+- 已完成 H0/P0 审阅问题修复并经独立回归验收（`883d8f0` / `rustdesk-p0` `ee9bdf4`）：统一演示命中提交与执行成功强绑定、手动跳页状态重观测与语音抑制窗口、`PresentationRouter` 显式后端状态/启动校验、SQLite 跨线程回收修复、`main.py` 缺失 `import queue` 修复、以及 `rustdesk-p0` `texture_uploads_accepted` 逐帧统计与 `session_add_existed` 会话类型拦截修复。
+- 架构与路线修订已固化至 `docs/ARCHITECTURE_V2.md`：
+  1. `HongwaiP0` 仅用于 P0 传输/解码/清晰度验证；P1 导播输出改为原生 Rust `FrameDistributor` + Win32 无边框独立输出窗口（D3D11/WGPU 合成），不再投入 Flutter 多窗口产品化。
+  2. 进程拓扑由 3 进程简化为 2 进程（`Director` 统筹控制权权威、视频引擎、本地控制 API 与 HTML 桥；`Recognition` Python 进程只负责识别证据与提案），去掉跨进程租约/离线锁复杂度。
+  3. 后续按 `docs/ARCHITECTURE_V2.md` 第 3 节小颗粒度切片（Slice 1..9）逐片实施与逐片验收。
+
+## 2026-12-04 MASTER_PLAN_V2 全切片（A1–F3）软件交付与本机验收
+
+以 `docs/MASTER_PLAN_V2.md` 双方批准（Antigravity + Codex Round 3 APPROVE）为交付基线，A1–F3 软件切片已落地；下列是软件范围完成记录，不表示现场硬件全部通过。
+
+- A1–A4：冻结协议/权威向量、隔离接收接口、Python/Rust 控制权一致性与 stack/standalone 模式边界；自动 IR 纳入提交/回执和不可逆发送窗语义。
+- B1–B3：纯 std 合成内核、锁定 runtime 依赖、凭据保护与独立 Win32 输出窗口、D3D11/GDI 呈现及本机窗口生命周期验证。可选 B4（GPU 着色器合成/NV12 直出）不属于已完成必选切片，仅在真实四路性能证据触发后实施。
+- C1–C4：HTTP/WS 鉴权与协议负向验证、来源/布局/绑定/预览 API、版本化 RustDesk DLL ABI、SessionPool 重连 epoch 与资源回收。软件/协议测试不证明无线实屏性能。
+- D1–D4：独立 HTML Origin/专用 bridge_token/ACK、固定文稿身份与防歧义、持久 STA COM worker、Recognition 观测与终态回执闭环；mock COM 不等同真实 PowerPoint 放映验收。
+- E1–E3：导播控制台/绑定向导、带采集时间的新鲜声纹证据、speaker_video_bindings 与 off/shadow/live、评测工具；合成 500 片段仅验证评测管道，不能满足 P3 真实语料闸门。
+- F1–F2：双服务监督/会话轮换/脱敏日志、真实双进程自动故障注入验证面、快照优先迁移与回滚。双进程自动化验证不等同八小时真实会场稳定性。
+- F3：新增 `scripts/generate_compliance_manifest.py`、`docs/p4/compliance-manifest.json`、`tests/unit/test_compliance_manifest.py` 与 `docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md`；清单固定源码身份/协议与锁文件哈希/依赖清单，明确动态加载 librustdesk.dll 不规避 AGPL-3.0 对应源码、补丁、构建说明及通知义务。生成器不采集运行令牌、远程 URL 或本地凭据。
+
+验证分层：软件回归、共享协议向量、本机窗口生命周期、双进程自动故障注入分别提供软件层证据；本条记录不将历史验证或本机能力扩大为物理现场通过，也不声称本次重跑了全仓库 Rust/Python/双进程套件。F3 本次命令与结果以交付报告为准：清单 `--verify` 和专用单测。
+
+**待现场执行**：Windows/macOS 无线 1→2→4 路 1080p30、三台物理电视加操作屏绑定/热插拔、真实 PowerPoint COM 和独立 HTML 窗、真实麦克风 >=500 片段（corpus_kind=real）P3 闸门、真实串口红外急停提交点、8 小时压测及全流程彩排。全部依 `docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md` 留证并签署 Go/No-Go；目前仍 Pending，软件交付完成不代表硬件验收完成或已获发布许可。
+
+
+## 2026-12-05 Review remediation R2-C
+
+Review Round 1 remediation commits R1 `51b8467`, R2 `16e7237`, R3 `9bef321`, R4 `4fafbe8`, R5 `c85eba8` and Round 2 batches R2-A `e57df88`, R2-B `7f30f10`, R2-C (this commit) address the verified review findings. R2-C removes plaintext credential files in favor of bounded in-memory stdin provisioning and interactive TTY delivery, and binds the compliance manifest to all tracked workspace and rustdesk-p0 file contents (excluding the manifest itself). Software regressions do not establish hardware acceptance.

@@ -48,7 +48,7 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         parser = ShellParser()
         parser.feed(html)
-        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205c'])
+        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205g'])
         self.assertEqual(parser.inline, [])
         for forbidden in ['localStorage', 'sessionStorage', 'innerHTML', 'console.log', 'console.debug']:
             self.assertNotIn(forbidden, js)
@@ -68,6 +68,18 @@ class DirectorConsoleUI(unittest.TestCase):
         self.assertIn("$('preview-fps').addEventListener('change', startPreviewTimer)", js)
         self.assertIn('DPAPI 凭据库已就绪', js)
         self.assertNotIn('DPAPI Vault ??', js)
+        self.assertIn('Promise.allSettled', js)
+        for id in ['tv3-window-select', 'tv3-window-mode', 'tv3-windows-refresh', 'tv3-window-place', 'tv3-window-restore', 'tv3-window-status']:
+            self.assertIn(f'id="{id}"', html)
+            self.assertIn(f"'{id}'", js)
+        self.assertIn('-- 请选择本机窗口 --', js)
+        self.assertIn('JSON.stringify([w.hwnd, w.pid, w.thread_id, w.class_name])', js)
+        self.assertIn('thread_id: w.thread_id, class_name: w.class_name', js)
+        self.assertIn("? current : ''", js)
+        self.assertIn("$('tv3-window-place').disabled = !select.value", js)
+        self.assertIn('payload.restore_count', js)
+        for path in ['/api/tv3/windows', '/api/tv3/window/place', '/api/tv3/window/restore']:
+            self.assertIn(path, js)
 
     def test_dom_ids_and_js_boot_without_error(self):
         html = (ROOT / 'templates/director.html').read_text(encoding='utf-8-sig')
@@ -94,6 +106,78 @@ vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
         result = subprocess.run([node, '--unhandled-rejections=strict', '-e', stub, json.dumps(sorted(ids)), str(JS)], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tv3_refresh_preserves_only_explicit_selection_and_sends_identity(self):
+        node = shutil.which('node')
+        self.assertIsNotNone(node, 'Node required for TV3 selection regression')
+        script = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const js = fs.readFileSync(process.argv[1], 'utf8');
+const elements = new Map();
+function el(tag, text) { return {textContent:text, value:'', children:[], append(e){this.children.push(e);}, replaceChildren(){this.children=[];this.value='';}, addEventListener(type, fn){this[type]=fn;}}; }
+const $ = id => { if (!elements.has(id)) elements.set(id, el()); return elements.get(id); };
+const actions = new Map(); let sent;
+const context = { $, el, document:{}, action:(id,fn)=>actions.set(id,fn), mutate:(route,payload)=>{sent={route,payload};}, tv3Windows:[] };
+vm.createContext(context);
+const renderer = js.slice(js.indexOf('  const tv3WindowKey ='), js.indexOf('  const previews'));
+const handlers = js.slice(js.indexOf("  $('tv3-window-place').disabled = true;"), js.indexOf("  action('tv3-window-restore'"));
+vm.runInContext(renderer + handlers, context);
+const a = {hwnd:'0x1',pid:11,thread_id:101,class_name:'ClassA',title:'A'};
+const b = {hwnd:'0x2',pid:12,thread_id:102,class_name:'ClassB',title:'B'};
+const keyA = JSON.stringify([a.hwnd, a.pid, a.thread_id, a.class_name]);
+const keyB = JSON.stringify([b.hwnd, b.pid, b.thread_id, b.class_name]);
+const select = $('tv3-window-select'), place = $('tv3-window-place');
+context.renderTv3Windows({windows:[a,b],restore_count:0});
+assert.equal(select.children[0].value,''); assert(select.children[0].textContent.includes('-- '));
+assert.equal(select.value,''); assert(place.disabled);
+select.value=keyA; select.change(); assert(!place.disabled);
+context.renderTv3Windows({windows:[b,a],placed:a,restore_count:2});
+assert.equal(select.value,keyA); assert(!place.disabled);
+assert($('tv3-window-status').textContent.includes('2'));
+(async()=>{
+  await actions.get('tv3-window-place')();
+  assert.equal(sent.payload.thread_id,101); assert.equal(sent.payload.class_name,'ClassA');
+  assert.equal(sent.payload.hwnd,'0x1'); assert.equal(sent.payload.pid,11);
+  context.renderTv3Windows({windows:[{...a,class_name:'ClassB'},b],restore_count:1});
+  assert.equal(select.value,''); assert(place.disabled);
+  select.value=keyB; select.change(); assert(!place.disabled);
+  context.document.activeElement=select;
+  context.renderTv3Windows({windows:[a],restore_count:1});
+  assert.equal(select.value,''); assert(place.disabled);
+  await assert.rejects(actions.get('tv3-window-place')(), /no_window_selected/);
+  select.value=keyA; select.change();
+  context.renderTv3Windows({windows:[{...a,thread_id:999}],restore_count:1});
+  assert.equal(select.value,''); assert(place.disabled);
+  context.renderTv3Windows({windows:[],restore_count:0});
+  assert.equal(select.children.length,1); assert.equal(select.value,''); assert(place.disabled);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        result = subprocess.run([node, '--unhandled-rejections=strict', '-e', script, str(JS)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tv2_program_tags_hide_offline_sources(self):
+        node = shutil.which('node')
+        self.assertIsNotNone(node, 'Node required for TV2 tag regression')
+        script = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const js = fs.readFileSync(process.argv[1], 'utf8');
+const elements = new Map();
+function el(tag, text, cls) { return {tag, textContent:text, className:cls, children:[], append(...es){this.children.push(...es);}, replaceChildren(){this.children=[];}}; }
+const $ = id => { if (!elements.has(id)) elements.set(id, el('div')); return elements.get(id); };
+const context = { $, el, pretty: JSON.stringify, button: (label, fn) => el('button', label), mutate(){}, requestId: () => 'r1', sources: [] };
+vm.createContext(context);
+const fnSrc = js.slice(js.indexOf('  function renderSources()'), js.indexOf('  function select('));
+vm.runInContext(fnSrc, context);
+const mk = (id, alias, status) => ({source_id:id, alias, status, endpoint:{host:'1.2.3.4',port:21128,remote_display:0}, last_frame_seq:1, last_frame_age_ms:5, last_error:null});
+context.sources = [mk('win_1','Win1','receiving'), mk('win_2','Win2','disconnected'), mk('win_3','Win3','stale'), mk('win_4','Win4','connecting')];
+context.renderSources();
+assert.deepEqual($('program-sources').children.map(c => c.textContent), ['Win1 (win_1)']);
+context.sources = [mk('win_1','Win1','disconnected')];
+context.renderSources();
+assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无在线视频源']);
+"""
+        result = subprocess.run([node, '--unhandled-rejections=strict', '-e', script, str(JS)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_javascript_syntax(self):
         node = shutil.which('node')
         if not node:
@@ -104,7 +188,7 @@ vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
         js = JS.read_text(encoding='utf-8-sig')
         domain = (ROOT / 'director-runtime/src/domain_api.rs').read_text(encoding='utf-8')
         entries = re.findall(r"\['(GET|POST|PUT|DELETE)', '(/api/[^']+)'\]", js)
-        self.assertEqual(len(entries), 33)
+        self.assertEqual(len(entries), 36)
         self.assertEqual(set(re.findall(r"['\"](/api/[^'\"]+)['\"]", js)), {path for _, path in entries})
         # Parse the actual Rust role match arms, including grouped alternatives.
         allowed = domain.split('impl RequestHandler for DirectorApp', 1)[1]
@@ -169,7 +253,7 @@ vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
                         if proc.poll() is not None or time.monotonic() > deadline:
                             self.fail('Director failed to start')
                         time.sleep(.1)
-                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205c', 'application/javascript')]:
+                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205g', 'application/javascript')]:
                     status, headers, body = request('GET', path)
                     self.assertEqual(status, 200)
                     self.assertEqual(headers['cache-control'], 'no-store')

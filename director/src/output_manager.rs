@@ -703,11 +703,17 @@ mod windows {
         header: DeviceInfoHeader,
         gdi_name: [u16; 32],
     }
+    #[repr(C)]
+    struct DisplayConfigAdapterName {
+        header: DeviceInfoHeader,
+        adapter_device_path: [u16; 128],
+    }
 
     const _: [(); 72] = [(); size_of::<DisplayConfigPathInfo>()];
     const _: [(); 64] = [(); size_of::<DisplayConfigModeInfo>()];
     const _: [(); 420] = [(); size_of::<DisplayConfigTargetDeviceName>()];
     const _: [(); 84] = [(); size_of::<DisplayConfigSourceDeviceName>()];
+    const _: [(); 276] = [(); size_of::<DisplayConfigAdapterName>()];
 
     #[link(name = "user32")]
     extern "system" {
@@ -737,6 +743,29 @@ mod windows {
         String::from_utf16_lossy(
             &buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())],
         )
+    }
+    fn resolve_target_device_path(
+        monitor_device_path: &str,
+        adapter_device_path: Option<&str>,
+        target_id: u32,
+        connector_instance: u32,
+        output_technology: u32,
+        edid_manufacture_id: u16,
+        edid_product_code_id: u16,
+    ) -> Result<String, OutputError> {
+        if !monitor_device_path.trim().is_empty() {
+            return Ok(monitor_device_path.to_owned());
+        }
+        // Some HDMI/TV WDDM drivers return an empty monitorDevicePath even when the
+        // target is active; anchor on persistent PCI adapter path + target/connector/EDID
+        // (never volatile LUID or GDI display numbering).
+        let adapter = adapter_device_path
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .ok_or(OutputError::InvalidDevicePath)?;
+        Ok(format!(
+            "displayconfig-fallback://adapter={adapter}|target={target_id}|conn={connector_instance}|tech={output_technology}|edid={edid_manufacture_id:04x}:{edid_product_code_id:04x}"
+        ))
     }
     /// Reads active DisplayConfig paths only; never changes desktop topology.
     pub fn enumerate_windows_outputs() -> Result<Vec<PhysicalOutput>, OutputError> {
@@ -822,7 +851,36 @@ mod windows {
                     checked(DisplayConfigGetDeviceInfo(&mut target_name.header))?;
                     checked(DisplayConfigGetDeviceInfo(&mut source_name.header))?;
                 }
-                let device_path = utf16(&target_name.device_path);
+                let raw_device_path = utf16(&target_name.device_path);
+                let adapter_device_path = if raw_device_path.trim().is_empty() {
+                    let mut adapter_name = DisplayConfigAdapterName {
+                        header: DeviceInfoHeader {
+                            info_type: 4,
+                            size: size_of::<DisplayConfigAdapterName>() as u32,
+                            adapter: target.adapter,
+                            id: 0,
+                        },
+                        adapter_device_path: [0; 128],
+                    };
+                    // SAFETY: header is the first field of DISPLAYCONFIG_ADAPTER_NAME with exact type and size.
+                    let rc = unsafe { DisplayConfigGetDeviceInfo(&mut adapter_name.header) };
+                    if rc == 0 {
+                        Some(utf16(&adapter_name.adapter_device_path))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let device_path = resolve_target_device_path(
+                    &raw_device_path,
+                    adapter_device_path.as_deref(),
+                    target.id,
+                    target_name.connector_instance,
+                    target_name.output_technology,
+                    target_name.edid_manufacture_id,
+                    target_name.edid_product_code_id,
+                )?;
                 validate_path(&device_path)?;
                 outputs.push(PhysicalOutput {
                     device_path,
@@ -857,6 +915,54 @@ mod windows {
             assert_eq!(size_of::<DisplayConfigModeInfo>(), 64);
             assert_eq!(size_of::<DisplayConfigTargetDeviceName>(), 420);
             assert_eq!(size_of::<DisplayConfigSourceDeviceName>(), 84);
+            assert_eq!(size_of::<DisplayConfigAdapterName>(), 276);
+        }
+        #[test]
+        fn fallback_device_path_requires_hardware_anchor_and_preserves_monitor_path() {
+            assert_eq!(
+                resolve_target_device_path(
+                    r"\\?\DISPLAY#DELA100#5&1#{e6f07b5f}",
+                    Some(r"\\?\PCI#VEN_8086"),
+                    100,
+                    1,
+                    5,
+                    0x6922,
+                    0x0001
+                )
+                .unwrap(),
+                r"\\?\DISPLAY#DELA100#5&1#{e6f07b5f}"
+            );
+            let port_a = resolve_target_device_path(
+                "",
+                Some(r"\\?\PCI#VEN_8086&DEV_A780"),
+                36916,
+                1,
+                5,
+                0x6922,
+                0x0001,
+            )
+            .unwrap();
+            let port_b = resolve_target_device_path(
+                "   ",
+                Some(r"\\?\PCI#VEN_8086&DEV_A780"),
+                36917,
+                2,
+                5,
+                0x6922,
+                0x0001,
+            )
+            .unwrap();
+            assert_ne!(port_a, port_b);
+            assert!(port_a.contains(r"\\?\PCI#VEN_8086&DEV_A780"));
+            assert!(!port_a.contains(r"\\.\DISPLAY"));
+            assert_eq!(
+                resolve_target_device_path("", None, 36916, 1, 5, 0x6922, 0x0001),
+                Err(OutputError::InvalidDevicePath)
+            );
+            assert_eq!(
+                resolve_target_device_path("", Some("   "), 36916, 1, 5, 0x6922, 0x0001),
+                Err(OutputError::InvalidDevicePath)
+            );
         }
         #[test]
         fn read_only_live_displayconfig_smoke() {

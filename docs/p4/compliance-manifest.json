@@ -5,8 +5,8 @@
     "branch": "develop/h0-isolated",
     "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
     "protocol_commit": "586691acadf342269f615038ad719b2d39bcc740",
-    "source_file_count": 194,
-    "source_tree_sha256": "2f9e06a7151992f28495ef784dc6f83260be9639f0c521d2b5101d67c9b551c3",
+    "source_file_count": 198,
+    "source_tree_sha256": "d20b015e14630cdb0693c63203429c817afac393bb595912f2ae781dd8fd34f4",
     "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
     "sha256": {
       "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",
@@ -16,10 +16,10 @@
   },
   "rustdesk_p0": {
     "source_file_count": 1140,
-    "source_tree_sha256": "c5958a9d5044a96f24ff58b3a95f8d4f063707804f71997e66493c3523529ef5",
+    "source_tree_sha256": "e237cfc682db2f3bcf5e79774301c064bb7a4249114ab0d76ac12c7e625178d0",
     "dirty": false,
     "branch": "infrared/p0-isolated-ui",
-    "head_commit": "ebe1a487e49747c92f7d7836a5357ebaab58fdd1",
+    "head_commit": "392fd487672c10f44936a5b99223e079dd6ccb9f",
     "license": "AGPL-3.0",
     "license_sha256": {
       "LICENCE": "6f1e622c82a380075843bb084a7ec3b1f1d12a4a02526d75e78b0924a860aa75"

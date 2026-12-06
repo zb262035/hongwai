@@ -4,6 +4,7 @@ use crate::auth::{Role, AuthPolicy};
 use crate::session_pool::SessionPool;
 use crate::credential_vault::{CredentialVault, VaultError};
 use crate::output_controller::OutputController;
+use crate::local_window::{format_hwnd, parse_hwnd, LocalWindowError, LocalWindowInfo, LocalWindowManager, PlacedWindowSummary, PlacementMode};
 use crate::transport::{HandlerFuture, HttpRequest, HttpResponse, RequestHandler};
 use hongwai_director::*;
 use serde_json::{json, Value};
@@ -47,6 +48,7 @@ pub struct DirectorApp {
     presentation_hook: Arc<dyn PresentationHook>,
     vault: Option<Arc<CredentialVault>>,
     output_controller: Option<Arc<OutputController>>,
+    local_windows: Arc<LocalWindowManager>,
     previews: Arc<Semaphore>,
     // Serializes file configuration mutations only; never backend teardown or authority.
     config_lock: Arc<Mutex<()>>,
@@ -70,6 +72,19 @@ fn decode_reference(s:&str)->Option<String> {
     let mut bytes=s.bytes();let mut out=Vec::new();
     while let Some(b)=bytes.next() {out.push(if b==b'%' {let a=(bytes.next()? as char).to_digit(16)?;let b=(bytes.next()? as char).to_digit(16)?;(a*16+b) as u8} else {b});}
     String::from_utf8(out).ok()
+}
+fn local_window_value(w: &LocalWindowInfo) -> Value {
+    json!({"hwnd":format_hwnd(w.hwnd),"pid":w.pid,"thread_id":w.thread_id,"class_name":w.class_name,"process_name":w.process_name,"title":w.title,"minimized":w.minimized,
+        "bounds":{"x":w.bounds.x,"y":w.bounds.y,"width":w.bounds.width,"height":w.bounds.height}})
+}
+fn placed_window_value(p: &PlacedWindowSummary) -> Value {
+    json!({"hwnd":format_hwnd(p.hwnd),"pid":p.pid,"thread_id":p.thread_id,"class_name":p.class_name,"process_name":p.process_name,"title":p.title,"mode":p.mode.as_str()})
+}
+fn local_window_error(e: LocalWindowError) -> HttpResponse {
+    use LocalWindowError::*;
+    let status=match e { WindowHung|WindowTimedOut|RestoreStackFull=>409, WindowNotFound=>404, WindowForbidden|WindowAccessDenied=>403,
+        InvalidHwnd|InvalidPid|InvalidThreadId|InvalidClassName|InvalidMode|NoPlacedWindow=>400, PlaceFailed|RestoreFailed=>500 };
+    HttpResponse::json(status,json!({"error":e.code()}))
 }
 fn internal() -> HttpResponse { HttpResponse::json(500, json!({"error":"internal_error"})) }
 fn cv(value: &Value) -> Result<ControlValue, HttpResponse> {
@@ -187,8 +202,9 @@ impl DirectorApp {
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
         Ok(Self {authority,policy,pool,layout_manager,output_manager,
-            state_dir,enumerate_outputs,presentation_hook,vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_exec_lock:Arc::new(Mutex::new(())),config_lock:Arc::new(Mutex::new(()))})
+            state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_exec_lock:Arc::new(Mutex::new(())),config_lock:Arc::new(Mutex::new(()))})
     }
+    pub fn with_local_windows(mut self, local_windows: Arc<LocalWindowManager>) -> Self { self.local_windows = local_windows; self }
     pub fn with_vault(mut self, vault:Arc<CredentialVault>) -> Self {self.vault=Some(vault);self}
     pub fn with_output_controller(mut self, controller:Arc<OutputController>) -> Self {self.output_controller=Some(controller);self}
     fn output_status(&self) -> Value {self.output_controller.as_ref().map_or_else(||json!({"mode":"off","roles":{}}),|c|c.status_json())}
@@ -290,6 +306,30 @@ impl DirectorApp {
         let mut v:Value=if req.body.is_empty() {json!({})} else {serde_json::from_slice(&req.body).map_err(|_|bad("invalid_json"))?};
         let path=req.path.as_str();
         match (req.method.as_str(),path) {
+            ("GET","/api/tv3/windows")=>{
+                let (windows,placed,count)=self.local_windows.list_windows().map_err(local_window_error)?;
+                Ok(json!({"windows":windows.iter().map(local_window_value).collect::<Vec<_>>(),"placed":placed.as_ref().map(placed_window_value),"restore_count":count}))
+            }
+            ("POST","/api/tv3/window/place")=>{
+                let hwnd=parse_hwnd(field(&v,"hwnd")?).map_err(local_window_error)?;
+                let pid=v.get("pid").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0).ok_or_else(||bad("invalid_pid"))?;
+                let thread_id=v.get("thread_id").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok()).filter(|n|*n>0).ok_or_else(||bad("invalid_thread_id"))?;
+                let class_name=v.get("class_name").and_then(Value::as_str).filter(|s|!s.trim().is_empty()).ok_or_else(||bad("invalid_class_name"))?;
+                let mode=match v.get("mode") { None|Some(Value::Null)=>PlacementMode::Maximize,
+                    Some(Value::String(s))=>PlacementMode::parse(s).map_err(local_window_error)?, _=>return Err(bad("invalid_mode")) };
+                let physical=(self.enumerate_outputs)().map_err(|_|internal())?;
+                let states=self.output_manager.reconcile(&physical);
+                let p=match &states[&OutputRole::Tv3Presentation] {
+                    BindingStatus::Unbound=>return Err(bad("tv3_output_not_bound")),
+                    BindingStatus::PendingRebind{..}=>return Err(bad("tv3_output_pending_rebind")), BindingStatus::Bound(p)=>p,
+                };
+                let (placed,count)=self.local_windows.place_window(hwnd,pid,thread_id,class_name,p.bounds,mode).map_err(local_window_error)?;
+                Ok(json!({"placed":placed_window_value(&placed),"restore_count":count,"target_bounds":{"x":p.bounds.x,"y":p.bounds.y,"width":p.bounds.width,"height":p.bounds.height}}))
+            }
+            ("POST","/api/tv3/window/restore")=>{
+                let (outcome,count)=self.local_windows.restore_placed().map_err(local_window_error)?;
+                Ok(json!({"restored":outcome.restored,"reason":outcome.reason,"hwnd":format_hwnd(outcome.hwnd),"pid":outcome.pid,"restore_count":count}))
+            }
             ("GET","/api/credentials")=>Ok(json!({"available":self.vault.is_some(),"refs":self.vault.as_ref().map_or_else(Vec::new,|v|v.list_refs())})),
             ("POST","/api/credentials")=>{
                 let vault=self.vault.as_ref().ok_or_else(||HttpResponse::json(503,json!({"error":"credential_vault_unavailable"})))?;
@@ -479,6 +519,7 @@ impl RequestHandler for DirectorApp {
         use Role::*;
         if path.starts_with("/api/credentials/") {return &[Operator];}
         match (method,path) {
+            ("GET", "/api/tv3/windows") | ("POST", "/api/tv3/window/place" | "/api/tv3/window/restore") => &[Operator],
             ("GET","/api/credentials"|"/api/outputs/status")|("POST","/api/credentials"|"/api/presentation/place")=>&[Operator],
             ("GET","/api/presentation/target")|("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>&[Operator],
             ("POST","/api/control/recognition_session/rotate")=>&[Supervisor],
@@ -676,6 +717,66 @@ mod tests {
             assert_eq!(status, 200, "{method} {path}: {}", String::from_utf8_lossy(&bytes));
             serde_json::from_slice(&bytes).unwrap()
         }
+    }
+    #[tokio::test]
+    async fn tv3_local_window_routes_enforce_binding_role_and_roundtrip() {
+        use crate::local_window::{LocalWindowDriver, SavedPlacement, WindowIdentity};
+        #[derive(Default)]
+        struct MockDriver { moves: Mutex<Vec<(OutputRect, PlacementMode)>> }
+        impl LocalWindowDriver for MockDriver {
+            fn list_windows(&self)->Result<Vec<LocalWindowInfo>,LocalWindowError> { Ok(vec![self.inspect_window(0x123,42,None,None)?]) }
+            fn inspect_window(&self,hwnd:usize,pid:u32,tid:Option<u32>,class:Option<&str>)->Result<LocalWindowInfo,LocalWindowError> {
+                if (hwnd,pid)!=(0x123,42) || tid.is_some_and(|t|t!=123) || class.is_some_and(|c|c!="DemoClass") {return Err(LocalWindowError::WindowNotFound);}
+                Ok(LocalWindowInfo {hwnd,pid,thread_id:123,class_name:"DemoClass".into(),process_name:"demo.exe".into(),title:"Demo".into(),minimized:false,
+                    bounds:OutputRect{x:0,y:0,width:800,height:600}})
+            }
+            fn get_placement(&self,_:&WindowIdentity)->Result<SavedPlacement,LocalWindowError> {
+                Ok(SavedPlacement {flags:0,show_cmd:1,min_x:0,min_y:0,max_x:0,max_y:0,normal_left:0,normal_top:0,normal_right:800,normal_bottom:600})
+            }
+            fn move_and_place(&self,_:&WindowIdentity,target:OutputRect,mode:PlacementMode,_:&SavedPlacement)->Result<(),LocalWindowError> {
+                self.moves.lock().unwrap().push((target,mode)); Ok(())
+            }
+            fn restore_placement(&self,_:&WindowIdentity,_:&SavedPlacement)->Result<bool,LocalWindowError> {Ok(true)}
+        }
+        let dir=StateDir::new(); let mut f=Fixture::open(&dir.0).await;
+        let driver=Arc::new(MockDriver::default());
+        let mut app=(*f.app).clone().with_local_windows(Arc::new(LocalWindowManager::with_driver(driver.clone())));
+        let mut physical=(app.enumerate_outputs)().unwrap(); physical[2].bounds=OutputRect{x:1920,y:0,width:1920,height:1080};
+        let target=physical[2].bounds;
+        app.enumerate_outputs=Arc::new(move ||Ok(physical.clone()));
+        let call=|role,method:&str,path:&str,body| {
+            let mut req=direct_request(role,path,body,None);req.method=method.into();app.dispatch(req)
+        };
+        let payload=json!({"hwnd":"0x123","pid":42,"thread_id":123,"class_name":"DemoClass"});
+        for role in [Role::Recognition,Role::Supervisor] {
+            for (method,path) in [("GET","/api/tv3/windows"),("POST","/api/tv3/window/place"),("POST","/api/tv3/window/restore")] {
+                assert_eq!(call(role,method,path,payload.clone()).status,403);
+            }
+        }
+        let r=call(Role::Operator,"POST","/api/tv3/window/place",payload.clone());assert_eq!(r.status,400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["error"],"tv3_output_not_bound");
+        assert!(driver.moves.lock().unwrap().is_empty());
+        assert_eq!(call(Role::Operator,"POST","/api/outputs/bind",json!({"role":"tv3_presentation","device_path":"local-output-3","alias":"TV3"})).status,200);
+        let r=call(Role::Operator,"GET","/api/tv3/windows",json!({}));assert_eq!(r.status,200);
+        let v:Value=serde_json::from_slice(&r.body).unwrap();assert_eq!(v["windows"][0]["hwnd"],"0x123");assert!(v["placed"].is_null());assert_eq!(v["restore_count"],0);assert_eq!(v["windows"][0]["thread_id"],123);assert_eq!(v["windows"][0]["class_name"],"DemoClass");
+        for (key,value,status) in [("thread_id",json!(124),404),("class_name",json!("OtherClass"),404),("thread_id",json!(0),400),("thread_id",json!(4294967296u64),400),("thread_id",Value::Null,400),("class_name",json!(""),400),("class_name",json!(42),400)] {
+            let mut invalid=payload.clone();invalid[key]=value;
+            assert_eq!(call(Role::Operator,"POST","/api/tv3/window/place",invalid).status,status);
+        }
+        for missing in ["thread_id", "class_name"] {
+            let mut invalid=payload.clone();invalid.as_object_mut().unwrap().remove(missing);
+            assert_eq!(call(Role::Operator,"POST","/api/tv3/window/place",invalid).status,400);
+        }
+        assert!(driver.moves.lock().unwrap().is_empty());
+        let r=call(Role::Operator,"POST","/api/tv3/window/place",payload);assert_eq!(r.status,200);
+        assert_eq!(*driver.moves.lock().unwrap(),vec![(target,PlacementMode::Maximize)]);
+        let r=call(Role::Operator,"GET","/api/tv3/windows",json!({}));assert_eq!(r.status,200);
+        let v:Value=serde_json::from_slice(&r.body).unwrap();assert_eq!(v["placed"]["hwnd"],"0x123");assert_eq!(v["placed"]["pid"],42);assert_eq!(v["placed"]["mode"],"maximize");assert_eq!(v["restore_count"],1);assert_eq!(v["placed"]["thread_id"],123);assert_eq!(v["placed"]["class_name"],"DemoClass");
+        let r=call(Role::Operator,"POST","/api/tv3/window/restore",json!({}));assert_eq!(r.status,200);
+        let v:Value=serde_json::from_slice(&r.body).unwrap();assert_eq!(v["restored"],true);assert_eq!(v["restore_count"],0);
+        let r=call(Role::Operator,"POST","/api/tv3/window/restore",json!({}));assert_eq!(r.status,400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["error"],"no_placed_window");
+        f.server.shutdown().await.unwrap();
     }
     #[tokio::test]
     async fn credentials_operator_only_dpapi_and_connect() {

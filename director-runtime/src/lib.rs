@@ -1,6 +1,8 @@
 //! Windows runtime boundary for the portable director core.
 pub mod auth;
 #[cfg(windows)]
+pub mod local_window;
+#[cfg(windows)]
 pub mod credential_vault;
 #[cfg(windows)]
 pub mod d3d11_presenter;

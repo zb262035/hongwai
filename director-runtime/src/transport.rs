@@ -1087,7 +1087,7 @@ mod tests {
     #[tokio::test]
     async fn console_assets_and_same_origin_cookie_get() {
         let mut f = Fixture::start().await;
-        for path in ["/", "/director.html", "/static/js/director-console.js?v=20261205c"] {
+        for path in ["/", "/director.html", "/static/js/director-console.js?v=20261205g"] {
             let r = f.request("GET", path, &[], b"").await;
             assert_eq!(status(&r), 200);
             assert_eq!(response_header(&r, "Cache-Control").as_deref(), Some("no-store"));

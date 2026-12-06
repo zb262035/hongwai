@@ -13,9 +13,27 @@
     presentation: ['GET', '/api/observations/presentation'], backend: ['POST', '/api/presentation/target'],
     deck: ['POST', '/api/presentation/bind_deck'], prev: ['POST', '/api/presentation/prev'], next: ['POST', '/api/presentation/next'], goto: ['POST', '/api/presentation/goto'],
     outputStatus: ['GET', '/api/outputs/status'], credentials: ['GET', '/api/credentials'], storeCredential: ['POST', '/api/credentials'], deleteCredential: ['DELETE', '/api/credentials/{id}'], place: ['POST', '/api/presentation/place'],
+    tv3Windows: ['GET', '/api/tv3/windows'], tv3PlaceWindow: ['POST', '/api/tv3/window/place'], tv3RestoreWindow: ['POST', '/api/tv3/window/restore'],
     tv1: ['GET', '/api/preview/tv1.bmp'], tv2: ['GET', '/api/preview/tv2.bmp']
   };
   let authenticated = false, refreshing = false, sources = [], draft = null;
+  let tv3Windows = [];
+  const tv3WindowKey = w => JSON.stringify([w.hwnd, w.pid, w.thread_id, w.class_name]);
+  function renderTv3Windows(payload) {
+    tv3Windows = payload.windows || [];
+    const select = $('tv3-window-select'), current = select.value;
+    select.replaceChildren();
+    const placeholder = el('option', '-- 请选择本机窗口 --'); placeholder.value = ''; select.append(placeholder);
+    for (const w of tv3Windows) {
+      const option = el('option', `${w.process_name ? '[' + w.process_name + '] ' : ''}${w.title}${w.minimized ? ' (已最小化)' : ''}`);
+      option.value = tv3WindowKey(w); select.append(option);
+    }
+    select.value = tv3Windows.some(w => tv3WindowKey(w) === current) ? current : '';
+    $('tv3-window-place').disabled = !select.value;
+    const p = payload.placed, count = payload.restore_count || 0;
+    $('tv3-window-status').textContent = (p ? `当前已定位到 TV3: ${p.process_name ? '[' + p.process_name + '] ' : ''}${p.title} (${p.mode})` : '未定位本机窗口') + (count > 0 ? `（可还原 ${count} 个窗口）` : '');
+  }
+
   const previews = new Map();
   let previewFps = 5, previewTimer = null;
   const pretty = value => JSON.stringify(value, null, 2);
@@ -56,14 +74,19 @@
   }
   function renderSources() {
     $('sources').replaceChildren(); $('program-sources').replaceChildren();
+    let active = 0;
     for (const s of sources) {
       const box = el('div', undefined, 'target'); box.append(el('h3', `${s.alias} · ${s.source_id}`));
       box.append(el('pre', pretty({host: s.endpoint.host, port: s.endpoint.port, remote_display: s.endpoint.remote_display, status: s.status, last_frame_seq: s.last_frame_seq, last_frame_age_ms: s.last_frame_age_ms, last_error: s.last_error})));
       const row = el('div', undefined, 'row');
       for (const [label, key] of [['Connect','connect'], ['Disconnect','disconnect'], ['Delete','deleteSource']]) row.append(button(label, () => mutate(key, undefined, s.source_id)));
       box.append(row); $('sources').append(box);
-      $('program-sources').append(button(`${s.alias} (${s.source_id})`, () => mutate('program', {request_id: requestId(), source_id: s.source_id})));
+      if (s.status === 'receiving') {
+        active += 1;
+        $('program-sources').append(button(`${s.alias} (${s.source_id})`, () => mutate('program', {request_id: requestId(), source_id: s.source_id})));
+      }
     }
+    if (!active) $('program-sources').append(el('span', '暂无在线视频源', 'muted'));
   }
   function select(values, current) { const e = el('select'); for (const value of [...new Set(values.concat(current ? [current] : []))]) { const o = el('option', value); o.value = value; e.append(o); } e.value = current || ''; return e; }
   function jsonDraft() { $('draft-json').textContent = pretty(draft); }
@@ -96,7 +119,7 @@
     $('physical').replaceChildren(el('pre', pretty(physical))); $('bindings').replaceChildren();
     const bindings = data.bindings || [];
     $('pending').hidden = !(data.pending_rebind || bindings.some(b => b.pending_rebind || physical.filter(p => p.device_path === b.device_path).length !== 1));
-    for (const [role, label] of [['tv1_layout', 'TV1 ????'], ['tv2_program', 'TV2 ????'], ['tv3_presentation', 'TV3 ????'], ['operator_console', '???']]) {
+    for (const [role, label] of [['tv1_layout', 'TV1 多源布局'], ['tv2_program', 'TV2 独立节目'], ['tv3_presentation', 'TV3 演示画面'], ['operator_console', '导播台']]) {
       const bound = bindings.find(b => b.role === role); const box = el('div', undefined, 'target');
       box.append(el('h3', label), el('pre', bound ? pretty(bound) : '未绑定'));
       const output = el('select'); output.setAttribute('aria-label', `${role} physical output`);
@@ -120,17 +143,36 @@
         for (const key of ['lock','resume','override']) box.append(button(key, () => mutate(key, {target}))); $('targets').append(box);
       }
       $('program').textContent = `活动 TV2: ${pretty(status.targets.program.observed_state)}`;
-      const [ss, layout, physical, bindings, observation, outputStatus, credentials] = await Promise.all(['sources','layout','physical','bindings','presentation','outputStatus','credentials'].map(k => api(k)));
-      const changed = pretty(ss.map(s => [s.source_id,s.alias])) !== pretty(sources.map(s => [s.source_id,s.alias]));
-      sources = ss; renderSources();
-      $('revision').textContent = `Active revision: ${layout.revision}`;
-      if (!draft) {draft = layout.draft; renderDraft();} else if (changed && ! $('regions').contains(document.activeElement)) renderDraft();
-      const signature = pretty([physical, bindings]);
-      if (signature !== outputSignature) {renderOutputs(physical, bindings); outputSignature = signature;}
-      $('presentation').textContent = pretty(observation);
-      $('output-status').textContent = pretty(outputStatus);
-      $('credential-refs').replaceChildren(el('p', credentials.available ? 'DPAPI 凭据库已就绪' : 'DPAPI 凭据库不可用'));
-      for (const ref of credentials.refs) { const row = el('div', undefined, 'row'); row.append(el('span', ref), button('Delete', () => mutate('deleteCredential', undefined, ref))); $('credential-refs').append(row); }
+      const keys = ['sources','layout','physical','bindings','presentation','outputStatus','credentials','tv3Windows'];
+      const settled = await Promise.allSettled(keys.map(k => api(k)));
+      if (!authenticated) throw new Error('需要操作员登录');
+      const data = Object.fromEntries(keys.map((k, i) => [k, settled[i].status === 'fulfilled' ? settled[i].value : null]));
+      const failed = keys.filter((k, i) => settled[i].status === 'rejected');
+      if (data.sources) {
+        const changed = pretty(data.sources.map(s => [s.source_id,s.alias])) !== pretty(sources.map(s => [s.source_id,s.alias]));
+        sources = data.sources; renderSources();
+        if (data.layout) {
+          $('revision').textContent = `Active revision: ${data.layout.revision}`;
+          if (!draft) {draft = data.layout.draft; renderDraft();} else if (changed && ! $('regions').contains(document.activeElement)) renderDraft();
+        }
+      } else if (data.layout) {
+        $('revision').textContent = `Active revision: ${data.layout.revision}`;
+        if (!draft) {draft = data.layout.draft; renderDraft();}
+      }
+      if (data.physical && data.bindings) {
+        const signature = pretty([data.physical, data.bindings]);
+        if (signature !== outputSignature) {renderOutputs(data.physical, data.bindings); outputSignature = signature;}
+      } else if (failed.includes('physical')) {
+        $('physical').replaceChildren(el('pre', '物理显示器枚举失败，请检查本机显示输出连接。'));
+      }
+      if (data.tv3Windows) renderTv3Windows(data.tv3Windows);
+      if (data.presentation) $('presentation').textContent = pretty(data.presentation);
+      if (data.outputStatus) $('output-status').textContent = pretty(data.outputStatus);
+      if (data.credentials) {
+        $('credential-refs').replaceChildren(el('p', data.credentials.available ? 'DPAPI 凭据库已就绪' : 'DPAPI 凭据库不可用'));
+        for (const ref of data.credentials.refs) { const row = el('div', undefined, 'row'); row.append(el('span', ref), button('Delete', () => mutate('deleteCredential', undefined, ref))); $('credential-refs').append(row); }
+      }
+      if (failed.length) throw new Error(`部分面板加载失败: ${failed.join(', ')}`);
     } finally { refreshing = false; }
   }
   $('login').addEventListener('submit', e => {
@@ -149,6 +191,11 @@
     const body = {credential_ref:$('credential-ref').value, secret:input.value}; input.value = '';
     run(async () => {try {return await mutate('storeCredential', body);} finally {body.secret = ''; }}, e.submitter);
   });
+  action('tv3-windows-refresh', async () => { const res = await api('tv3Windows'); renderTv3Windows(res); return {windows: res.windows.length, placed: res.placed}; });
+  $('tv3-window-place').disabled = true;
+  $('tv3-window-select').addEventListener('change', () => { $('tv3-window-place').disabled = !$('tv3-window-select').value; });
+  action('tv3-window-place', async () => { const val = $('tv3-window-select').value; const w = tv3Windows.find(w => tv3WindowKey(w) === val); if (!w) throw new Error('no_window_selected'); return mutate('tv3PlaceWindow', {hwnd: w.hwnd, pid: w.pid, thread_id: w.thread_id, class_name: w.class_name, mode: $('tv3-window-mode').value}); });
+  action('tv3-window-restore', () => mutate('tv3RestoreWindow', {}));
   action('place', () => mutate('place', {}));
   form('backend-form', v => mutate('backend', {backend:v.backend, request_id:requestId()}));
   form('deck-form', v => mutate('deck', {deck_id:v.deck_id, request_id:requestId()}));

@@ -33,6 +33,11 @@ def method(name):
 
 
 class ProgressTests(unittest.TestCase):
+    def setUp(self):
+        context = patch('app.storage.get_tv3_speaker_gate', return_value=False)
+        context.start()
+        self.addCleanup(context.stop)
+
     def test_candidates_preserve_progress_and_near_miss(self):
         p = pres()
         p._near_miss = dict(position=0, ts=time.time(), score=.6)

@@ -19,7 +19,7 @@ LAUNCHER = r'''@echo off
 chcp 65001 >nul
 setlocal DisableDelayedExpansion
 cd /d "%~dp0"
-powershell.exe -NoLogo -NoProfile -Command "$ErrorActionPreference='Stop'; try { [Console]::OutputEncoding = $OutputEncoding = New-Object System.Text.UTF8Encoding($false); $portText=Read-Host '监听端口 [回车默认 21118]'; if ($portText -eq '') { $portText='21118' }; $port=0; if ($portText -notmatch '^[0-9]+$' -or -not [int]::TryParse($portText,[ref]$port) -or $port -lt 1 -or $port -gt 65535) { throw 'Port must be an integer from 1 to 65535' }; $secret=Read-Host '本次会话密码 (至少6位)' -AsSecureString; $ptr=[IntPtr]::Zero; try { if ($secret.Length -lt 6) { throw 'Password must contain at least 6 characters' }; $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret); [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) | & '.\hongwai-sender.exe' --port $port --password-stdin; $code=$LASTEXITCODE } finally { if ($ptr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }; $secret.Dispose() }; exit $code } catch { Write-Host 'Sender failed. Check port and executable.'; exit 1 }"
+powershell.exe -NoLogo -NoProfile -Command "$ErrorActionPreference='Stop'; try { [Console]::OutputEncoding = [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false); $portText=Read-Host '监听端口 [回车默认 21118]'; if ($portText -eq '') { $portText='21118' }; $port=0; if ($portText -notmatch '^[0-9]+$' -or -not [int]::TryParse($portText,[ref]$port) -or $port -lt 1 -or $port -gt 65535) { throw 'Port must be an integer from 1 to 65535' }; & '.\hongwai-sender.exe' --port $port; exit $LASTEXITCODE } catch { Write-Host 'Sender failed. Check port and executable.'; exit 1 }"
 set "SENDER_EXIT=%ERRORLEVEL%"
 pause
 exit /b %SENDER_EXIT%
@@ -27,7 +27,7 @@ exit /b %SENDER_EXIT%
 
 GUIDE = '''Windows 发送端部署（4 台电脑）
 在每台 Windows 电脑分别解压本包，双击 start-sender.bat。
-端口默认 21118；按回车接受，然后输入本次会话密码（掩码输入）。
+端口默认 21118；按回车接受，然后输入本次会话密码（发送端原生控制台无回显输入，至少6位）。
 如 21118 被占用，在 PowerShell 交互提示时输入其他 1..65535 整数端口。
 直连局域网模式无传输层加密，请仅在受信任的局域网内使用。
 Windows 防火墙提示时允许“专用网络”，仅在可信局域网使用。
@@ -35,7 +35,7 @@ Windows 防火墙提示时允许“专用网络”，仅在可信局域网使用
 在导演控制台 Director Console 的 DPAPI Vault 中输入相同密码，再添加 Source；
 分别登记 4 台电脑的地址、端口和 remote_display。远端屏幕编号不是本机电视输出编号。
 保持发送窗口开启；退出或错误后按任意键关闭窗口。
-密码仅经内存和标准输入传给发送端，不回显、不写入磁盘、不作为命令行参数。
+密码仅由发送端经控制台标准输入读入内存，不回显、不写入磁盘、不作为命令行参数。
 安全边界：仅采集并发送屏幕，不提供键盘鼠标控制、文件传输或其他远程管理功能。
 本软件适用 AGPL-3.0，许可证见 LICENSE-AGPL-3.0.txt；再分发时须履行对应源码、
 修改和构建说明等许可义务；本便携包不替代对应源码交付。

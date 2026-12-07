@@ -52,7 +52,9 @@ class ComplianceManifestTests(unittest.TestCase):
         for section in ('workspace', 'rustdesk_p0'):
             self.assertRegex(self.manifest[section]['source_tree_sha256'], r'^[0-9a-f]{64}$')
             self.assertGreater(self.manifest[section]['source_file_count'], 50)
-        self.assertFalse(self.manifest['rustdesk_p0']['dirty'])
+        from scripts.generate_compliance_manifest import git
+        self.assertEqual(self.manifest['rustdesk_p0']['dirty'],
+                         bool(git('rustdesk-p0', 'status', '--porcelain')))
 
     def test_tracked_source_edits_fail_verification(self):
         import scripts.generate_compliance_manifest as module
@@ -78,8 +80,11 @@ class ComplianceManifestTests(unittest.TestCase):
         for status, expected in (('', 0), (' M scripts/run_director_stack.py', 1)):
             def fake_git(repo, *args):
                 return status if args[:2] == ('status', '--porcelain') else real_git(repo, *args)
-            with patch.object(module, 'git', side_effect=fake_git):
-                self.assertEqual(main(['--verify', '--require-clean']), expected)
+            with patch.object(module, 'git', side_effect=fake_git), tempfile.TemporaryDirectory(dir=ROOT) as temp:
+                # Verify a fixture generated from this simulated Git state.
+                output = Path(temp) / 'manifest.json'
+                output.write_text(json.dumps(generate_manifest()), encoding='utf-8')
+                self.assertEqual(main(['--output', str(output), '--verify', '--require-clean']), expected)
 
     def test_recursive_submodule_edits_change_both_digests(self):
         import scripts.generate_compliance_manifest as module

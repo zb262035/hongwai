@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from uuid import uuid4
+from typing import Optional
 from app.control import IdentityEvidence, EvidenceSource
 from concurrent.futures import ThreadPoolExecutor
 
@@ -147,6 +148,10 @@ class ListenManager:
         self._server_listening = False
         self._server_stream = None
         self._server_thread = None
+        self._audio_hub = None
+        self._track_adapter_registry = None
+        from app.audio_tracks import CrossTrackBleedArbiter
+        self._bleed_arbiter = CrossTrackBleedArbiter()
         # 识别/执行队列: 采集循环只入队, dispatcher 线程消费,
         # 识别期间 VAD/KWS/字幕继续喂入不停摆 (start 时创建)
         self._segment_queue = None
@@ -163,6 +168,9 @@ class ListenManager:
         self._ppt_watch_enabled = threading.Event()  # lifespan 就绪后才放行看门狗
         # PPT 联动看门狗: 检测到 PowerPoint/WPS 打开文稿即自动开启服务器监听
         threading.Thread(target=self._ppt_watch_loop, name="ppt-watch", daemon=True).start()
+
+    def set_speaker_video_controller(self, controller):
+        self._speaker_video_controller = controller
 
     def set_speaker_tracker(self, tracker, on_decision=None):
         self._speaker_tracker = tracker
@@ -276,6 +284,9 @@ class ListenManager:
     def _freeze_capture(self, meta=None):
         meta = dict(meta or {})
         meta.setdefault('capture_ended_at', meta.get('ended_at', time.monotonic()))
+        meta.setdefault('ended_at', meta['capture_ended_at'])
+        meta.setdefault('started_at', meta['ended_at'])
+        meta.setdefault('audio_id', uuid4().hex)
         if 'fence' not in meta:
             if any(k in meta for k in ('boot_epoch', 'fence_id', 'expected_generation')):
                 meta['fence'] = {k: meta[k] for k in ('boot_epoch', 'recognition_session_id',
@@ -484,6 +495,71 @@ class ListenManager:
                               issued_monotonic=issued_monotonic, recognition_session_id=recognition_session_id,
                               fence_id=fence_id, capture_age_ms=capture_age_ms, ttl_ms=ttl_ms)
 
+    def _ppt_step(self, action, *, source="auto", utterance_id=None,
+                  evidence_id=None, boot_epoch=None, expected_generation=None,
+                  issued_monotonic=None, recognition_session_id=None, fence_id=None,
+                  capture_age_ms=0, ttl_ms=3000, capture_meta=None):
+        """Manual and voice control share the same explicitly selected backend."""
+        if action not in ('next', 'prev'):
+            return False, 'invalid_action'
+        router = getattr(self, '_presentation_router', None)
+        if router is None:
+            return False, "演示路由未就绪"
+        if capture_meta is not None:
+            fields = self._capture_action_fields(capture_meta, 'presentation')
+            boot_epoch = fields.get('boot_epoch')
+            expected_generation = fields.get('expected_generation')
+            recognition_session_id = fields.get('recognition_session_id')
+            fence_id = fields.get('fence_id')
+            issued_monotonic = fields.get('issued_monotonic')
+            capture_age_ms = fields['capture_age_ms']
+            if not boot_epoch and getattr(router, 'authority', None) is not None:
+                return False, 'missing_frozen_fence'
+        if getattr(router, 'is_remote', False):
+            return router.execute(action, None, 0, source=source, utterance_id=utterance_id,
+                                  evidence_id=evidence_id, boot_epoch=boot_epoch,
+                                  recognition_session_id=recognition_session_id, fence_id=fence_id,
+                                  expected_generation=expected_generation,
+                                  capture_age_ms=capture_age_ms, ttl_ms=ttl_ms, require_frozen_fence=True)
+        if getattr(router, 'authority', None) is None:
+            return router.execute(action, None, 0, source=source, utterance_id=utterance_id)
+        return router.execute(action, None, 0, source=source, utterance_id=utterance_id,
+                              evidence_id=evidence_id, boot_epoch=boot_epoch,
+                              expected_generation=expected_generation,
+                              issued_monotonic=issued_monotonic, recognition_session_id=recognition_session_id,
+                              fence_id=fence_id, capture_age_ms=capture_age_ms, ttl_ms=ttl_ms)
+
+    @staticmethod
+    def _match_relative_ppt_command(text) -> Optional[str]:
+        text_n = _t_normalize(text)
+        if not text_n:
+            return None
+        next_phrases = ("下一页", "下一张", "下页", "往后翻", "翻下一页", "翻到下一页")
+        prev_phrases = ("上一页", "上一张", "上页", "往前翻", "翻上一页", "返回上一页")
+
+        def matches(phrases):
+            for phrase in phrases:
+                start = 0
+                while True:
+                    idx = text_n.find(phrase, start)
+                    if idx < 0:
+                        break
+                    prefix = text_n[:idx]
+                    # A negated verb also negates its embedded short command.
+                    for verb in ("翻到", "返回", "翻"):
+                        if prefix.endswith(verb):
+                            prefix = prefix[:-len(verb)]
+                            break
+                    if not (idx > 0 and _t_negation(prefix)):
+                        return True
+                    start = idx + 1
+            return False
+
+        next_hit, prev_hit = matches(next_phrases), matches(prev_phrases)
+        if next_hit == prev_hit:
+            return None
+        return 'next' if next_hit else 'prev'
+
     def _persist_setting(self, key, value):
         try:
             from app import storage as _storage
@@ -685,23 +761,28 @@ class ListenManager:
         max_val = float(np.nanmax(np.abs(audio_np))) if audio_np.size else 0.0
         if np.isfinite(max_val) and max_val > 0:
             audio_np = audio_np / max_val * AUDIO_NORMALIZE_PEAK
-        waveform_tensor = torch.from_numpy(audio_np).float().unsqueeze(0)
+        track_candidates = tuple(capture_meta.get("candidate_users") or ()) if isinstance(capture_meta, dict) else ()
+        track_verify = bool(capture_meta.get("verify_voiceprint", False)) if isinstance(capture_meta, dict) else False
+        pinned_direct = len(track_candidates) == 1 and not track_verify
 
-        # 并行 ASR + 声纹 (共享任务封装 _asr_job/_vp_job, 两通道同构)
+        # 并行 ASR + 声纹 (单人直通物理轨跳过声纹提取以省 GPU 与延迟)
         asr_future = self._executor.submit(self._asr_job, None, audio_np)
-        vp_future = self._executor.submit(self._vp_job, waveform_tensor)
+        vp_future = None if pinned_direct else self._executor.submit(self._vp_job, torch.from_numpy(audio_np).float().unsqueeze(0))
         try:
             text, asr_ms = asr_future.result(timeout=15)  # 15s ASR timeout
         except Exception as e:
             logger.error(f"ASR timeout: {e}")
             asr_future.cancel()
             text, asr_ms = "", 0.0
-        try:
-            embedding, vpr_ms = vp_future.result(timeout=10)  # 10s VP timeout
-        except Exception as e:
-            logger.error(f"Voiceprint timeout: {e}")
-            vp_future.cancel()
+        if vp_future is None:
             embedding, vpr_ms = None, 0.0
+        else:
+            try:
+                embedding, vpr_ms = vp_future.result(timeout=10)  # 10s VP timeout
+            except Exception as e:
+                logger.error(f"Voiceprint timeout: {e}")
+                vp_future.cancel()
+                embedding, vpr_ms = None, 0.0
 
         self.log(f"[{text}(asr{asr_ms:.0f}ms+vpr{vpr_ms:.0f}ms)]")
         prep_ms = (time.perf_counter() - t0) * 1000
@@ -748,11 +829,11 @@ class ListenManager:
                 merged.append(part)
         return merged
 
-    def process_audio(self, audio_base64):
+    def process_audio(self, audio_base64, track_id=None):
         """Process base64 audio (browser/WS channel)."""
-        return self.process_audio_bytes(base64.b64decode(audio_base64))
+        return self.process_audio_bytes(base64.b64decode(audio_base64), track_id=track_id)
 
-    def process_audio_bytes(self, audio_bytes):
+    def process_audio_bytes(self, audio_bytes, track_id=None):
         """Process raw audio bytes with Silero VAD pre-filtering (browser/WS channel)."""
         capture_ended_at = time.monotonic()
         frozen = self._freeze_capture({"capture_ended_at": capture_ended_at})
@@ -773,12 +854,42 @@ class ListenManager:
             return {"status": "processed", "text": ""}
 
         capture_meta = {**self._capture_metadata(waveform, capture_ended_at), **frozen}
+        browser_track, browser_persisted = self._resolve_browser_track(track_id=track_id, return_persisted=True)
+        if browser_track is None:
+            return {"status": "ignored", "reason": "browser_track_unavailable"}
+        capture_meta.setdefault("track_id", browser_track.track_id)
+        capture_meta.setdefault("adapter", browser_track.adapter)
+        capture_meta.setdefault("candidate_users", list(browser_track.candidate_users))
+        capture_meta.setdefault("verify_voiceprint", bool(browser_track.verify_voiceprint))
+        capture_meta.setdefault("track_persisted", bool(browser_persisted))
+
+        # Apply configured browser track gain before VAD/ASR.
+        from app.audio_tracks import extract_channel
+        waveform, raw_peak, _clipping = extract_channel(waveform, 'mono', gain=browser_track.gain)
 
         # --- Silero VAD pre-filter ---
         vad_start = time.perf_counter()
         from app.vad import is_speech
         has_speech, speech_ratio = is_speech(waveform, sample_rate=TARGET_SAMPLE_RATE)
         vad_time = (time.perf_counter() - vad_start) * 1000
+
+        arbiter = self._get_bleed_arbiter()
+        # Record 100ms RMS envelope chunks matching server tracks so envelope correlation works symmetrically.
+        chunk_len = 1600
+        chunk_snrs = []
+        n_samples = len(waveform)
+        if n_samples > 0:
+            n_chunks = max(1, (n_samples + chunk_len - 1) // chunk_len)
+            started_at = capture_meta["started_at"]
+            ended_at = capture_meta["ended_at"]
+            span = max(0.0, ended_at - started_at)
+            for idx in range(n_chunks):
+                sub = waveform[idx * chunk_len:(idx + 1) * chunk_len]
+                sub_rms = float(np.sqrt(np.mean(sub ** 2))) if sub.size else 0.0
+                chunk_ts = started_at + span * ((idx + 1) / n_chunks)
+                _nf, c_snr = arbiter.record_frame(browser_track.track_id, chunk_ts, sub_rms, bool(has_speech))
+                chunk_snrs.append(c_snr)
+        seg_snr = float(np.percentile(chunk_snrs, 75)) if chunk_snrs else 0.0
 
         if not has_speech:
             # M1: 浏览器后台每秒上传静音块, 仅在"有语音→无语音"切换时记一次
@@ -788,27 +899,55 @@ class ListenManager:
             return {"status": "processed", "text": "", "vad_filtered": True}
         self._last_chunk_had_speech = True
 
+        # Cross-track bleed arbitration unified with server tracks.
+        try:
+            from app import storage as _storage
+            bleed_cfg = _storage.get_multi_track_bleed_config()
+        except Exception:
+            bleed_cfg = {'enabled': True, 'window_ms': 200, 'snr_margin_db': 6.0}
+        bleed_enabled = bool(bleed_cfg.get('enabled', True))
+        bleed_window_ms = int(bleed_cfg.get('window_ms', 200))
+        if (bleed_enabled and bleed_window_ms > 0
+                and (self._server_listening or self._has_multiple_enabled_tracks()
+                     or arbiter.has_other_tracks(browser_track.track_id))):
+            # Brief bounded wait so overlapping server 100ms chunks / concurrent browser uploads
+            # finish recording into the shared arbiter before bleed suppression is evaluated.
+            time.sleep(min(bleed_window_ms, 200) / 1000.0)
+        suppressed, winner, margin = arbiter.should_suppress(
+            browser_track.track_id, capture_meta["started_at"], capture_meta["ended_at"], seg_snr,
+            enabled=bleed_enabled,
+            window_ms=bleed_window_ms,
+            snr_margin_db=float(bleed_cfg.get('snr_margin_db', 6.0)),
+        )
+        if suppressed:
+            self.log(f"[防串音] 抑制浏览器轨 {browser_track.track_id} (SNR {seg_snr:.1f}dB, 低于主轨 {winner} {margin:.1f}dB)")
+            return {"status": "ignored", "reason": "bleed_suppressed", "winner_track_id": winner}
+
         # Normalize waveform and create tensor for voiceprint
         max_val = float(np.nanmax(np.abs(waveform))) if waveform.size else 0.0
         if np.isfinite(max_val) and max_val > 0:
             waveform = waveform / max_val * AUDIO_NORMALIZE_PEAK
-        waveform_tensor = torch.from_numpy(waveform).float().unsqueeze(0)
+        pinned_direct = (len(capture_meta.get("candidate_users") or ()) == 1
+                         and not capture_meta.get("verify_voiceprint", False))
 
-        # 并行 ASR + 声纹 (共享任务封装 _asr_job/_vp_job, 两通道同构)
+        # 并行 ASR + 声纹 (单人直通轨跳过声纹提取)
         asr_future = self._executor.submit(self._asr_job, audio_bytes, waveform)
-        vp_future = self._executor.submit(self._vp_job, waveform_tensor)
+        vp_future = None if pinned_direct else self._executor.submit(self._vp_job, torch.from_numpy(waveform).float().unsqueeze(0))
         try:
             text, asr_time = asr_future.result(timeout=15)  # 15s ASR timeout
         except Exception as e:
             logger.error(f"ASR timeout: {e}")
             asr_future.cancel()
             text, asr_time = "", 0
-        try:
-            embedding, voiceprint_time = vp_future.result(timeout=10)  # 10s VP timeout
-        except Exception as e:
-            logger.error(f"Voiceprint timeout: {e}")
-            vp_future.cancel()
+        if vp_future is None:
             embedding, voiceprint_time = None, 0
+        else:
+            try:
+                embedding, voiceprint_time = vp_future.result(timeout=10)  # 10s VP timeout
+            except Exception as e:
+                logger.error(f"Voiceprint timeout: {e}")
+                vp_future.cancel()
+                embedding, voiceprint_time = None, 0
 
         # 经典格式：识别文字 + 两个模型各自的耗时
         self.log(f"[{text}(asr{asr_time:.0f}ms+vpr{voiceprint_time:.0f}ms)]")
@@ -825,6 +964,13 @@ class ListenManager:
         if not ir_code or not self._serial_manager:
             return None
         if not self._serial_manager.get_status()['is_bound']:
+            # 视频导播模式 (TV2 联动开启) 下不接红外串口属正常状态，静默跳过避免误报红外失败
+            try:
+                from app import storage as _storage
+                if _storage.get_auto_video_mode() != 'off':
+                    return None
+            except Exception:
+                pass
             self.add_emit_log(identified_user, matched_prompt, False, error="Port not connected")
             return {"type": "IR", "success": False, "error": "Port not connected"}
         from app.control import ActionProposal, ActionSource, ActionStatus, ControlTarget
@@ -973,33 +1119,60 @@ class ListenManager:
         return True
 
     def _execute_kws_hit(self, prompt_text, source='KWS', audio=None, capture_meta=None):
-        """Use only fresh audio identity for early IR actions.
+        """Use only fresh audio identity for prompt TV2 actions.
 
         An exclusive prompt does not prove speaker identity. Unknown identity
         leaves execution to the full recognition pipeline; never reuse a prior user.
         """
+        if isinstance(prompt_text, (list, tuple)):
+            for item in prompt_text:
+                if isinstance(item, str):
+                    self._execute_kws_hit(item, source=source, audio=audio, capture_meta=capture_meta)
+            return
+        if not isinstance(prompt_text, str) or not prompt_text:
+            return
+        score, raw_scores = 0.0, {}
         user = None
-        if audio is not None and len(audio) >= 8000:  # >=0.5s 才够声纹
-            user = self._identify_from_audio(audio)
+        track_id = capture_meta.get("track_id") if isinstance(capture_meta, dict) else None
+        track_candidates = tuple(capture_meta.get("candidate_users") or ()) if isinstance(capture_meta, dict) else ()
+        track_verify = bool(capture_meta.get("verify_voiceprint", False)) if isinstance(capture_meta, dict) else False
+        if isinstance(capture_meta, dict) and capture_meta.get("track_persisted") is not None:
+            active, live_cands, live_verify = self._live_track_policy(
+                track_id, track_candidates, track_verify,
+                persisted=bool(capture_meta.get("track_persisted")),
+                adapter=capture_meta.get("adapter"),
+            )
+            if not active:
+                self.log(f"[{source}] 轨 {track_id} 已停用或删除，拦截执行")
+                return
+            track_candidates = tuple(live_cands)
+            track_verify = live_verify
+        if len(track_candidates) == 1 and not track_verify:
+            um = getattr(self, '_user_manager', None)
+            if um is not None and track_candidates[0] not in um.get_users():
+                self.log(f"[{source}] 直通绑定用户「{track_candidates[0]}」不存在，已拦截")
+                return
+            user = track_candidates[0]
+            self.log(f"[{source}] 物理轨直通归属 → {user}")
+        elif audio is not None and len(audio) >= 8000:  # >=0.5s 才够声纹
+            user = self._identify_from_audio(audio, candidate_users=track_candidates or None)
+            if isinstance(user, tuple):
+                user, score, raw_scores = user
             if user:
                 self.log(f"[{source}] 就地声纹识别 → {user}")
         if user is None:
             self.log(f"[{source}] 命中「{prompt_text}」, 无法归属说话人, 交由常规管线")
             return
         # 用该用户的绑定做一次模糊校验 (旁路文本可能与口令有轻微出入)
-        matched = self._match_user_prompts(user, prompt_text) or prompt_text
-        self.log(f"[{source}] 命中「{prompt_text}」→ {user} (匹配: {matched})")
-        action = (self._fire_ir_for_prompt(user, matched, capture_meta=capture_meta)
-                  if capture_meta is not None else self._fire_ir_for_prompt(user, matched))
-        if action is not None:
-            if action.get("success"):
-                self.log(f"[{source}] 红外已发射: {user}「{matched}」")
-            elif action.get("debounced"):
-                self.log(f"[{source}] 与常规路径重复, 已防抖")
+        matched = self._match_user_prompts(user, prompt_text)
+        if not matched:
+            return
+        self._trigger_tv2_for_prompt(user, matched, capture_meta=capture_meta,
+                                     score=score, raw_scores=raw_scores, source=source)
 
-    def _identify_from_audio(self, audio_np):
+    def _identify_from_audio(self, audio_np, candidate_users=None):
         """就地声纹识别 (旁路命中时归属说话人)。成功时更新会话平滑状态。
-        返回用户名或 None; 任何失败只返回 None, 不抛出。"""
+        返回 (用户名, 分数, 原始分数) 或 None; 任何失败只返回 None, 不抛出。"""
         try:
             if not self._vp_manager or self._vp_manager._manual_unloaded:
                 return None
@@ -1017,9 +1190,10 @@ class ListenManager:
                 return None
             # identify_speaker 的契约是返回 (user|None, score) 元组 —— 必须解包,
             # 否则元组被当作用户名污染 _last_speaker 并在 DB 绑定处崩掉整条旁路
-            user, _score = self._vp_manager.identify_speaker(
-                embedding, threshold=self.similarity_threshold,
-                utterance_s=len(audio_np) / TARGET_SAMPLE_RATE)
+            vp_kwargs = {"candidate_users": candidate_users} if candidate_users else {}
+            user, score, raw_scores = self._vp_manager.identify_speaker(
+                embedding, threshold=self.similarity_threshold, return_scores=True,
+                utterance_s=len(audio_np) / TARGET_SAMPLE_RATE, **vp_kwargs)
             if user:
                 now = time.time()
                 if user == self._last_speaker:
@@ -1028,7 +1202,7 @@ class ListenManager:
                     self._speaker_streak = 1
                 self._last_speaker = user
                 self._speaker_last_ts = now
-            return user
+            return user, score, raw_scores
         except Exception as e:
             logger.warning(f"on-demand speaker ID failed: {e}")
             return None
@@ -1062,12 +1236,57 @@ class ListenManager:
             capture_meta = {"audio_id": uuid4().hex, "started_at": max(0.0, ended_at - (utterance_s or 0.0)),
                             "ended_at": ended_at}
         identified_user, speaker_score, raw_scores = None, 0.0, {}
+        track_id = capture_meta.get("track_id") if isinstance(capture_meta, dict) else None
+        track_candidates = tuple(capture_meta.get("candidate_users") or ()) if isinstance(capture_meta, dict) else ()
+        track_verify = bool(capture_meta.get("verify_voiceprint", False)) if isinstance(capture_meta, dict) else False
+        if isinstance(capture_meta, dict) and capture_meta.get("track_persisted") is not None:
+            active, live_cands, live_verify = self._live_track_policy(
+                track_id, track_candidates, track_verify,
+                persisted=bool(capture_meta.get("track_persisted")),
+                adapter=capture_meta.get("adapter"),
+            )
+            if not active:
+                self.log(f"[多轨] 轨 {track_id} 已停用或删除，拦截执行")
+                return {"status": "ignored", "reason": "track_disabled_or_deleted"}
+            track_candidates = tuple(live_cands)
+            track_verify = live_verify
+        pinned_direct = len(track_candidates) == 1 and not track_verify
         t0 = time.perf_counter()
-        if embedding is not None and self._vp_manager is not None:
+        tracker = getattr(self, '_speaker_tracker', None)
+        if pinned_direct:
+            um = getattr(self, '_user_manager', None)
+            if um is not None and track_candidates[0] not in um.get_users():
+                self.log(f"[多轨] 直通绑定用户「{track_candidates[0]}」不存在，已拦截")
+                return {"status": "ignored", "reason": "pinned_user_not_found"}
+            identified_user, speaker_score = track_candidates[0], 1.0
+            raw_scores = {identified_user: 1.0}
+            if tracker is not None:
+                try:
+                    evidence = IdentityEvidence(
+                        **{k: capture_meta[k] for k in ("audio_id", "started_at", "ended_at")},
+                        candidate_user=identified_user, top1_score=1.0, top2_score=0.0, margin=1.0,
+                        model_name=f"track_pinned:{track_id or 'default'}",
+                        source=EvidenceSource.TRACK_PINNED, track_id=track_id)
+                    decision = tracker.ingest(evidence)
+                    callback = getattr(self, '_on_speaker_decision', None)
+                    cb_res = None
+                    if callback is not None:
+                        import inspect
+                        try:
+                            inspect.signature(callback).bind(evidence, decision, frozen_fence=None)
+                        except TypeError:
+                            cb_res = callback(evidence, decision)
+                        else:
+                            cb_res = callback(evidence, decision, frozen_fence=capture_meta.get('fence'))
+                    if callback is not None:
+                        self._log_tv2_decision(evidence, decision, cb_res)
+                except Exception:
+                    logger.warning("Speaker evidence consumer failed")
+        elif embedding is not None and self._vp_manager is not None:
+            vp_kwargs = {"candidate_users": track_candidates} if track_candidates else {}
             identified_user, speaker_score, raw_scores = self._vp_manager.identify_speaker(
                 embedding, threshold=self.similarity_threshold, return_scores=True,
-                utterance_s=utterance_s)
-            tracker = getattr(self, '_speaker_tracker', None)
+                utterance_s=utterance_s, **vp_kwargs)
             if tracker is not None:
                 try:
                     ranked = sorted(raw_scores.items(), key=lambda item: item[1], reverse=True)
@@ -1079,17 +1298,20 @@ class ListenManager:
                     evidence = IdentityEvidence(**{k: capture_meta[k] for k in ("audio_id", "started_at", "ended_at")}, candidate_user=candidate,
                         top1_score=score, top2_score=runner, margin=score - runner,
                         model_name=getattr(self._vp_manager, 'current_model', ''),
-                        source=EvidenceSource.VOICEPRINT)
+                        source=EvidenceSource.VOICEPRINT, track_id=track_id)
                     decision = tracker.ingest(evidence)
                     callback = getattr(self, '_on_speaker_decision', None)
+                    cb_res = None
                     if callback is not None:
                         import inspect
                         try:
                             inspect.signature(callback).bind(evidence, decision, frozen_fence=None)
                         except TypeError:
-                            callback(evidence, decision)
+                            cb_res = callback(evidence, decision)
                         else:
-                            callback(evidence, decision, frozen_fence=capture_meta.get('fence'))
+                            cb_res = callback(evidence, decision, frozen_fence=capture_meta.get('fence'))
+                    if callback is not None:
+                        self._log_tv2_decision(evidence, decision, cb_res)
                 except Exception:
                     logger.warning("Speaker evidence consumer failed")
         t_id = (time.perf_counter() - t0) * 1000
@@ -1100,7 +1322,7 @@ class ListenManager:
         if (self._presentation_manager is not None
                 and self._presentation_manager.rehearsing):
             self._presentation_manager.record_utterance(text)
-        if embedding is None:
+        if embedding is None and not pinned_direct:
             self.log("Voiceprint extraction failed")
             self.add_transcript(text, None)
             return {"status": "processed", "text": text, "matched_prompt": None}
@@ -1144,21 +1366,24 @@ class ListenManager:
             "actions": []
         }
 
-        # Check IR binding
+        # Prompt-triggered TV2 switching
         if matched_prompt:
             self.log(f"Prompt matched: '{matched_prompt}'")
             result["matched_prompt"] = matched_prompt
-            action = self._fire_ir_for_prompt(identified_user, matched_prompt, capture_meta=capture_meta)
-            if action is not None:
-                result["actions"].append(action)
-                if action.get("success"):
-                    result["status"] = "executed"
+            action = self._trigger_tv2_for_prompt(identified_user, matched_prompt,
+                capture_meta=capture_meta, score=speaker_score, raw_scores=raw_scores, source='ASR')
+            result["actions"].append(action)
+            if action.get('success'):
+                result['status'] = 'executed'
+            elif action.get('reason') == 'mode_off':
+                result['status'] = 'tv2_off'
 
         # 演示模式: 台词锚点驱动帧级跳转 (页+动画步), 激活时接管 PPT,
-        # 正常页码绑定不再参与 (IR 绑定不受影响, "请看大屏幕"照常工作)
+        # 正常页码绑定不再参与 (TV2 口令独立执行)
         if ((self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False))
                 and self._presentation_manager
                 and self._presentation_manager.active):
+            matched = False
             matched_seg = None
             try:
                 matched, matched_seg = self._presentation_manager.handle_text(
@@ -1202,10 +1427,9 @@ class ListenManager:
                 self.add_transcript(text, matched_seg["anchor"], user=identified_user,
                                     status=result["status"], actions=result["actions"])
                 return result
-            # 未命中锚点: 落回无动作记录 (IR 逻辑仍可执行), 不走正常PPT绑定
+            # 未命中锚点: 落回无动作记录 (TV2 口令独立执行), 不走正常PPT绑定
 
-        # Check PPT binding (skip if a different prompt already matched IR —
-        # same-prompt dual binding IR+PPT is a legitimate user design).
+        # Check PPT binding; a shared prompt may trigger both TV2 and PPT.
         elif self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False):
             from app.managers.ppt_manager import match_ppt_prompt_from_storage
             matcher = self._ppt_manager.match_ppt_prompt if self._ppt_manager else match_ppt_prompt_from_storage
@@ -1222,14 +1446,97 @@ class ListenManager:
                 if not result.get("matched_prompt"):
                     result["matched_prompt"] = ppt_prompt
 
-        if not result["actions"] and matched_prompt:
-            result["status"] = "no_binding"
+        pm = self._presentation_manager
+        pm_active = bool(pm and getattr(pm, 'active', False))
+        suppress_rel_ppt = bool(
+            pm and (
+                getattr(pm, 'rehearsing', False)
+                or (pm_active and (
+                    getattr(pm, 'dry_run', False)
+                    or getattr(pm, '_voice_paused', False)
+                    or not self._is_tv3_speaker_gate_enabled(default_on_error=False)
+                ))
+            )
+        )
+        if (not result["actions"] and not matched_prompt and not suppress_rel_ppt
+                and (self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False))):
+            rel_cmd = self._match_relative_ppt_command(text)
+            if rel_cmd in ('next', 'prev'):
+                success, msg = self._ppt_step(rel_cmd, source="auto", utterance_id=utterance_id,
+                                              capture_meta=capture_meta)
+                if success and self._presentation_manager and self._presentation_manager.active:
+                    router = getattr(self, '_presentation_router', None)
+                    if callable(getattr(router, 'get_status', None)):
+                        try:
+                            self._presentation_manager.sync_from_observation(router.get_status())
+                        except Exception:
+                            logger.warning("Presentation observation sync failed")
+                self.log(f"[PPT] 声纹翻页 ({identified_user}): {rel_cmd} ({'OK' if success else msg})")
+                self.add_emit_log(identified_user, f"[PPT] {rel_cmd}", success)
+                result["actions"].append({"type": "PPT", "action": rel_cmd, "success": success})
+                if success:
+                    result["status"] = "executed"
+                    result["matched_prompt"] = rel_cmd
+
+        if (matched_prompt and result['status'] == 'processed'
+                and all(a.get('reason') == 'unbound_or_disabled' for a in result['actions'])):
+            result['status'] = 'no_binding' 
 
         if prep_ms is not None:
             self.log(f"Total: {prep_ms:.0f}ms + Identify{t_id:.0f}ms | {identified_user} ({speaker_score:.4f})")
         self.add_transcript(text, matched_prompt, user=identified_user,
                             status=result["status"], actions=result["actions"])
         return result
+
+    def _trigger_tv2_for_prompt(self, username, matched_prompt, *, capture_meta=None,
+                                score=0.0, raw_scores=None, source='ASR'):
+        controller = getattr(self, '_speaker_video_controller', None)
+        if controller is None:
+            out = {'action': 'noop', 'reason': 'unbound_or_disabled'}
+        else:
+            meta = capture_meta or {}
+            runner = max((v for u, v in (raw_scores or {}).items() if u != username), default=0.0)
+            audio_id = meta.get('audio_id') or uuid4().hex
+            ended_at = meta['ended_at'] if meta.get('ended_at') is not None else time.monotonic()
+            out = controller.trigger_prompt_switch(username, matched_prompt,
+                audio_id=audio_id, ended_at=ended_at,
+                top1_score=score, top2_score=runner, frozen_fence=meta.get('fence'), source=source)
+        action, reason = out.get('action'), out.get('reason', '')
+        ok = action in ('completed', 'shadow')
+        tag = f"[TV2] {matched_prompt} → {out.get('source_id', '')}"
+        if action == 'shadow':
+            tag += ' (影子，仅记日志)'
+        if action == 'debounced':
+            self.log(f"{tag} (重复口令已防抖)")
+        else:
+            message = {'mode_off': 'TV2 自动切屏已关闭',
+                       'unbound_or_disabled': '未绑定 TV2 视频源'}.get(reason, reason or action)
+            self.log(f"{tag} ({message})")
+            self.add_emit_log(username, tag, ok, error=None if ok else message)
+        return {'type': 'TV2', **out, 'success': ok}
+
+    def _log_tv2_decision(self, evidence, decision, cb_res):
+        """将 TV2 声纹追踪状态与切屏结果写入系统日志及动作记录栏，便于现场排障。"""
+        try:
+            mode = cb_res.get('mode') if isinstance(cb_res, dict) else None
+            if mode == 'off':
+                return
+            action = cb_res.get('action') if isinstance(cb_res, dict) else None
+            src = cb_res.get('source_id', '') if isinstance(cb_res, dict) else ''
+            reason = (cb_res.get('reason') if isinstance(cb_res, dict) else None) or decision.reason
+            if action in ('completed', 'shadow', 'rejected', 'failed', 'unknown', 'director_unreachable'):
+                ok = action in ('completed', 'shadow')
+                tag = f"[TV2] 切到 {src or '?'}" + (' (影子)' if action == 'shadow' else '')
+                err = None if ok else (reason or action)
+                self.add_emit_log(decision.current_speaker or evidence.candidate_user or '', tag, ok, error=err)
+                self.log(f"[TV2] {action}: {decision.current_speaker or evidence.candidate_user} -> {src} ({reason})")
+            elif decision.reason not in ('confirmed_maintained', 'no_candidate'):
+                self.log(
+                    f"[TV2] 声纹追踪: {evidence.candidate_user or '-'} "
+                    f"score={evidence.top1_score:.2f} margin={evidence.effective_margin:.2f} -> {decision.reason}"
+                )
+        except Exception:
+            pass
 
     def _rescue_speaker(self, text, raw_scores, threshold):
         """A3: marginal-score rescue. Accept a speaker whose best raw cosine
@@ -1427,14 +1734,265 @@ class ListenManager:
             self._auto_start_presentation()
         return ok, msg
 
-    def _do_start_server_listen(self):
+    def _get_bleed_arbiter(self):
+        with self._lifecycle_lock():
+            arb = getattr(self, '_bleed_arbiter', None)
+            if arb is None:
+                from app.audio_tracks import CrossTrackBleedArbiter
+                arb = CrossTrackBleedArbiter()
+                self._bleed_arbiter = arb
+            return arb
+
+    def _has_multiple_enabled_tracks(self) -> bool:
         try:
-            import sounddevice as sd
-        except ImportError:
-            return False, "sounddevice not installed. Run: pip install sounddevice"
+            from app import storage as _storage
+            return sum(1 for t in _storage.list_audio_tracks() if t.get('enabled')) > 1
+        except Exception:
+            return False
+
+    def _resolve_server_tracks(self, *, return_persisted: bool = False):
+        from app import storage as _storage
+        from app.audio_tracks import AudioTrackConfig
+        try:
+            configured = [AudioTrackConfig.from_dict(t) for t in _storage.list_audio_tracks()]
+        except Exception:
+            configured = []
+        server_tracks = [t for t in configured if t.adapter != 'browser']
+        if server_tracks:
+            # If operator configured server tracks explicitly and disabled all of them,
+            # fail closed instead of silently activating an unconfigured default mic.
+            enabled = [t for t in server_tracks if t.enabled]
+            return (enabled, True) if return_persisted else enabled
+        device_idx = None
+        try:
+            saved = _storage.get_setting('server_audio_device')
+            if saved is not None and str(saved) != '':
+                device_idx = int(saved)
+        except Exception:
+            device_idx = None
+        fallback = [AudioTrackConfig(
+            track_id='default_server_mic',
+            label='默认服务器麦克风',
+            adapter='sounddevice',
+            device_index=device_idx,
+            channel_mode='mono',
+            candidate_users=(),
+            verify_voiceprint=False,
+            enabled=True,
+        )]
+        return (fallback, False) if return_persisted else fallback
+
+    def _resolve_browser_track(self, track_id=None, *, return_persisted: bool = False):
+        from app import storage as _storage
+        from app.audio_tracks import AudioTrackConfig
+        try:
+            all_tracks = [AudioTrackConfig.from_dict(t) for t in _storage.list_audio_tracks()]
+        except Exception:
+            all_tracks = []
+        if track_id is not None:
+            # Explicit track_id must match an enabled browser track; never silently fall back
+            # to a different track (which could inherit another track's pinned_direct identity).
+            for t in all_tracks:
+                if t.track_id == track_id:
+                    found = t if (t.adapter == 'browser' and t.enabled) else None
+                    return (found, True) if return_persisted else found
+            if track_id == 'browser_default' and not any(t.adapter == 'browser' for t in all_tracks):
+                fb = AudioTrackConfig(track_id='browser_default', label='浏览器麦克风', adapter='browser')
+                return (fb, False) if return_persisted else fb
+            return (None, True) if return_persisted else None
+        browser_tracks = [t for t in all_tracks if t.adapter == 'browser']
+        if browser_tracks:
+            enabled = [t for t in browser_tracks if t.enabled]
+            found = enabled[0] if enabled else None
+            return (found, True) if return_persisted else found
+        fb = AudioTrackConfig(track_id='browser_default', label='浏览器麦克风', adapter='browser')
+        return (fb, False) if return_persisted else fb
+
+    def get_audio_track_statuses(self):
+        hub = getattr(self, '_audio_hub', None)
+        if self._server_listening and hub is not None:
+            return hub.get_statuses()
+        from app import storage as _storage
+        from app.audio_tracks import AudioTrackConfig, TrackRuntimeStatus
+        from dataclasses import asdict
+        try:
+            rows = _storage.list_audio_tracks()
+        except Exception:
+            rows = []
+        statuses = []
+        for row in rows:
+            cfg = AudioTrackConfig.from_dict(row)
+            statuses.append(asdict(TrackRuntimeStatus(
+                track_id=cfg.track_id, label=cfg.label, adapter=cfg.adapter,
+                routing_mode=cfg.routing_mode, status='stopped')))
+        return statuses
+
+    def _live_track_policy(self, track_id, fallback_candidates, fallback_verify, *,
+                           persisted: bool = True, adapter: Optional[str] = None):
+        """Refresh live candidate_users/verify_voiceprint from SQLite so rename/delete/disable
+        takes effect immediately on running hubs and queued/in-flight utterances, even for
+        tracks named 'default_server_mic' or 'browser_default'.
+        Returns (active: bool, candidate_users: list[str], verify_voiceprint: bool)."""
+        if not track_id:
+            return True, list(fallback_candidates), bool(fallback_verify)
+        try:
+            from app import storage as _storage
+            row = _storage.get_audio_track(track_id)
+            if row is not None:
+                # Synthesized fallback tracks never inherit newly created DB rows, and
+                # persisted tracks fail closed if disabled or reassigned to a different adapter.
+                if not persisted or not row.get('enabled'):
+                    return False, [], True
+                if adapter is not None and row.get('adapter') != adapter:
+                    return False, [], True
+                return True, list(row.get('candidate_users') or ()), bool(row.get('verify_voiceprint', False))
+            if persisted:
+                return False, [], True
+            # Synthesized fallback track remains valid only while no persisted tracks exist in its class.
+            all_rows = _storage.list_audio_tracks()
+            is_browser = (adapter == 'browser') or (track_id == 'browser_default')
+            same_class = [r for r in all_rows if (r.get('adapter') == 'browser') == is_browser]
+            if same_class:
+                return False, [], True
+            return True, list(fallback_candidates), bool(fallback_verify)
+        except Exception:
+            # Fail closed on storage read error.
+            return False, [], True
+
+    def _on_track_utterance(self, utt, *, persisted: bool = True):
+        active, candidates, verify = self._live_track_policy(
+            utt.track_id, utt.candidate_users, utt.verify_voiceprint,
+            persisted=persisted, adapter=utt.adapter,
+        )
+        if not active:
+            self.log(f"[多轨] 轨 {utt.track_id} 已停用或删除，忽略本次语音")
+            return
+        meta = {
+            "audio_id": utt.audio_id,
+            "started_at": utt.started_at,
+            "ended_at": utt.ended_at,
+            "track_id": utt.track_id,
+            "adapter": utt.adapter,
+            "candidate_users": candidates,
+            "verify_voiceprint": verify,
+            "track_persisted": bool(persisted),
+            "snr_db": utt.snr_db,
+        }
+        self._enqueue_work('segment', (utt.audio, meta))
+
+    def _build_single_track_sidecar(self, *, persisted: bool = True):
+        """单轨监听时的 KWS / Paraformer 实时字幕旁路回调 (兼容原体验)。"""
+        kws = None
+        try:
+            from app.kws_sherpa import KwsStream
+            bound = self._all_bound_prompts()
+            if bound and KwsStream.available():
+                kws = KwsStream()
+                kws.load(bound)
+                self.log(f"[KWS] 口令热词旁路已启用: {bound}")
+        except Exception as e:
+            logger.warning(f"KWS unavailable: {e}")
+
+        asr_stream = None
+        try:
+            from app.asr_stream import ParaformerStream
+            if ParaformerStream.available():
+                asr_stream = ParaformerStream()
+                asr_stream.load()
+                self.log("[流式] Paraformer 实时字幕旁路已启用 (2pass pass-1)")
+        except Exception as e:
+            logger.warning(f"ParaformerStream unavailable: {e}")
+
+        if kws is None and asr_stream is None:
+            return None, lambda: None
+
+        state = {'live_text': '', 'live_fired': False, 'live_anchored': False, 'asr': asr_stream, 'kws': kws}
+
+        def reset_turn():
+            if state['live_text']:
+                self._ws_push("live_text", {"text": ""})
+            state['live_text'] = ''
+            state['live_fired'] = False
+            state['live_anchored'] = False
+            if state['asr'] is not None:
+                try:
+                    state['asr'].reset()
+                except Exception:
+                    pass
+
+        def on_chunk(track_cfg, chunk, speaking, speech_chunks):
+            active, candidates, verify = self._live_track_policy(
+                track_cfg.track_id, track_cfg.candidate_users, track_cfg.verify_voiceprint,
+                persisted=persisted, adapter=track_cfg.adapter,
+            )
+            if not active:
+                return
+            track_meta = {
+                "track_id": track_cfg.track_id,
+                "adapter": track_cfg.adapter,
+                "candidate_users": candidates,
+                "verify_voiceprint": verify,
+                "track_persisted": bool(persisted),
+            }
+            if state['kws'] is not None:
+                try:
+                    for hit_prompt in state['kws'].feed(chunk):
+                        snap = np.concatenate(speech_chunks) if speaking and speech_chunks else None
+                        self._enqueue_work('kws', (hit_prompt, 'KWS', snap, track_meta))
+                except Exception as e:
+                    logger.warning(f"KWS feed failed: {e}")
+                    state['kws'] = None
+            if state['asr'] is not None:
+                try:
+                    delta = state['asr'].feed(chunk)
+                    if delta:
+                        state['live_text'] += delta
+                        self._ws_push("live_text", {"text": state['live_text'], "track_id": track_cfg.track_id})
+                        if not state['live_fired']:
+                            hit = self._match_live_prompt(state['live_text'])
+                            if hit:
+                                state['live_fired'] = True
+                                snap = np.concatenate(speech_chunks) if speaking and speech_chunks else None
+                                self._enqueue_work('kws', (hit, '流式', snap, track_meta))
+                        if (not self._is_tv3_speaker_gate_enabled()
+                                and not state['live_anchored']
+                                and self._presentation_manager is not None):
+                            try:
+                                seg = self._presentation_manager.handle_live_text(
+                                    state['live_text'], username=None, commit=False)
+                                if seg:
+                                    state['live_anchored'] = True
+                                    from uuid import uuid4
+                                    from app.control import ControlTarget
+                                    meta = {'utterance_id': uuid4().hex}
+                                    router = getattr(self, '_presentation_router', None)
+                                    authority = getattr(router, 'authority', None)
+                                    if authority is not None:
+                                        epoch, generation, issued = authority.capture_auto_fence(ControlTarget.PRESENTATION)
+                                        meta.update(boot_epoch=epoch, expected_generation=generation,
+                                                    issued_monotonic=issued)
+                                    self._enqueue_work('anchor', (seg, meta))
+                            except Exception as e:
+                                logger.warning(f"live anchor error: {e}")
+                except Exception as e:
+                    logger.warning(f"ParaformerStream feed failed: {e}")
+                    state['asr'] = None
+
+        return on_chunk, reset_turn
+
+    def _do_start_server_listen(self):
+        from app import storage as _storage
+        from app.audio_tracks import DEFAULT_TRACK_ADAPTER_REGISTRY, MultiTrackAudioHub
 
         if self._server_listening:
             return True, "Already server-listening"
+
+        tracks, server_persisted = self._resolve_server_tracks(return_persisted=True)
+        registry = getattr(self, '_track_adapter_registry', None) or DEFAULT_TRACK_ADAPTER_REGISTRY
+        if any(t.adapter == 'sounddevice' for t in tracks) and registry is DEFAULT_TRACK_ADAPTER_REGISTRY:
+            from app.audio_tracks import sounddevice_available
+            if not sounddevice_available():
+                return False, "sounddevice not installed. Run: pip install sounddevice"
 
         if not self._model_loaded.get(self.current_model):
             if self._manual_unloaded:
@@ -1442,45 +2000,50 @@ class ListenManager:
             else:
                 self.load_asr_model()
 
-        # 使用用户选择的服务器录音设备（设置页可选，未选时系统默认）
-        device_idx = None
-        try:
-            from app import storage as _storage
-            saved = _storage.get_setting('server_audio_device')
-            if saved is not None and str(saved) != '':
-                device_idx = int(saved)
-        except Exception:
-            device_idx = None
-
         self._server_listening = True
         self._audio_buffer.clear()
         self._server_volume = 0
 
-        try:
-            self._server_stream = sd.InputStream(
-                samplerate=TARGET_SAMPLE_RATE, channels=1, dtype='float32',
-                callback=self._audio_callback, blocksize=480,  # 30ms for low latency
-                device=device_idx)  # type: ignore[arg-type]
-            self._server_stream.start()
-            dev_name = f" (设备 {device_idx})" if device_idx is not None else ""
-            self.log(f"服务器麦克风已启动{dev_name}")
-        except Exception as e:
-            self._server_listening = False
-            return False, f"Mic open failed: {e}"
-
-        self._server_thread = threading.Thread(target=self._server_listen_loop, daemon=True)
-        self._server_thread.start()
-
-        # 识别/执行 dispatcher: 采集循环只入队, 识别不再阻塞 VAD/KWS/字幕喂入。
-        # 代际 +1 后旧代线程在下次循环自退 (stop join 超时的残留防线)
+        # 先启动 dispatcher 线程，确保多轨采集首句入队时队列已就绪
         self._dispatch_gen += 1
         gen = self._dispatch_gen
-        self._segment_queue = queue.Queue(maxsize=8)
+        self._segment_queue = queue.Queue(maxsize=16)
         self._dispatch_thread = threading.Thread(
             target=self._segment_dispatcher_loop, args=(self._segment_queue, gen),
             daemon=True)
         self._dispatch_thread.start()
-        self.log("Server-side listening started (browser-independent)")
+
+        on_live_chunk, reset_live = (
+            self._build_single_track_sidecar(persisted=server_persisted)
+            if len(tracks) == 1 else (None, lambda: None)
+        )
+
+        def handle_utterance(utt):
+            reset_live()
+            self._on_track_utterance(utt, persisted=server_persisted)
+
+        hub = MultiTrackAudioHub(
+            registry=registry,
+            bleed_arbiter=self._get_bleed_arbiter(),
+            bleed_config_provider=_storage.get_multi_track_bleed_config,
+            on_utterance=handle_utterance,
+            on_live_chunk=on_live_chunk,
+            on_log=self.log,
+            max_duration_s=VAD_MAX_SPEECH_MS / 1000.0,
+            peer_active_provider=lambda: bool(getattr(self, 'browser_listening', False)),
+        )
+        ok, msg = hub.start(tracks)
+        if not ok:
+            self._server_listening = False
+            self._dispatch_gen += 1
+            if self._dispatch_thread:
+                self._dispatch_thread.join(timeout=5)
+                self._dispatch_thread = None
+            return False, f"Mic open failed: {msg}"
+
+        self._audio_hub = hub
+        track_desc = ", ".join(f"{t.track_id}({t.routing_mode})" for t in tracks)
+        self.log(f"开放式多轨监听已启动 [{len(tracks)} 轨]: {track_desc}")
         return True, "Server listening started"
 
     def stop_server_listen(self):
@@ -1492,6 +2055,13 @@ class ListenManager:
             with self._pres_auto_lock:
                 self._pres_auto_latch = False  # 监听会话结束: 演示联动闩复位, 再开录音重新联动
             self._dispatch_gen += 1  # 作废当代 dispatcher: join 超时残留的旧线程自退
+            hub = getattr(self, '_audio_hub', None)
+            if hub is not None:
+                try:
+                    hub.stop()
+                except Exception:
+                    pass
+                self._audio_hub = None
             if self._server_stream:
                 try:
                     self._server_stream.stop()
@@ -1513,7 +2083,12 @@ class ListenManager:
         return True, "Server listening stopped"
 
     def get_server_volume(self):
-        return self._server_volume if self._server_listening else 0
+        if not self._server_listening:
+            return 0
+        hub = getattr(self, '_audio_hub', None)
+        if hub is not None:
+            return hub.get_aggregate_volume()
+        return self._server_volume
 
     def _audio_callback(self, indata, frames, time_info, status):
         with self._buffer_lock:
@@ -1650,7 +2225,7 @@ class ListenManager:
                                     self._enqueue_work('kws', (hit, '流式', snap))
                             # 演示模式锚点先行跳页: 锚点完整出现在字幕中即跳,
                             # 不等断句确认; pass-2 的重复匹配由 forward_only 去重
-                            if not live_anchored and self._presentation_manager is not None:
+                            if not self._is_tv3_speaker_gate_enabled() and not live_anchored and self._presentation_manager is not None:
                                 try:
                                     seg = self._presentation_manager.handle_live_text(
                                         live_text, username=None, commit=False)
@@ -1844,7 +2419,9 @@ class ListenManager:
             audio, meta = payload if isinstance(payload, tuple) else (payload, self._capture_metadata(payload))
             payload = (audio, self._freeze_capture(meta))
         elif kind == 'kws':
-            payload = (*payload[:3], self._freeze_capture(payload[3] if len(payload) > 3 else None))
+            meta = self._capture_metadata(payload[2]) if payload[2] is not None else self._capture_metadata([])
+            meta.update(payload[3] if len(payload) > 3 and payload[3] else {})
+            payload = (*payload[:3], self._freeze_capture(meta))
         elif kind == 'anchor':
             payload = (payload[0], self._freeze_capture(payload[1]))
         try:
@@ -1887,8 +2464,24 @@ class ListenManager:
             except Exception as e:
                 logger.error(f"dispatcher task {kind} failed: {e}")
 
+    def _is_tv3_speaker_gate_enabled(self, *, default_on_error: bool = True) -> bool:
+        """读取 TV3 声纹门控开关；存储异常时按调用侧 fail-closed 默认值返回。"""
+        try:
+            from app import storage as _storage
+            return bool(_storage.get_tv3_speaker_gate())
+        except Exception as e:
+            logger.warning(f"tv3_speaker_gate read failed, returning default={default_on_error}: {e}")
+            return default_on_error
+
     def _handle_live_anchor(self, payload):
         """流式锚点先行跳页 (dispatcher 线程执行, COM/桥调用不阻塞采集)。"""
+        try:
+            from app import storage as _storage
+            if _storage.get_tv3_speaker_gate():
+                return
+        except Exception as e:
+            logger.warning(f"tv3_speaker_gate read failed, failing closed: {e}")
+            return
         seg, meta = payload
         if not self._presentation_manager.can_commit_hit(seg["position"]):
             return

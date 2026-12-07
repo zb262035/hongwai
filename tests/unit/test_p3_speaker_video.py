@@ -37,7 +37,9 @@ class DatabaseCase(unittest.TestCase):
 class PersistenceTests(DatabaseCase):
     def test_rename_preserves_active_video_binding(self):
         storage.upsert_speaker_video_binding('alice', 'camera-a')
-        self.assertTrue(storage.rename_user('alice', 'renamed')[0])
+        # Persistence test has no training samples; never enumerate runtime data.
+        with patch('app.storage.os.listdir', return_value=[]):
+            self.assertTrue(storage.rename_user('alice', 'renamed')[0])
         self.assertIsNone(storage.get_speaker_video_binding('alice'))
         binding = storage.get_speaker_video_binding('renamed')
         self.assertEqual(binding['source_id'], 'camera-a')

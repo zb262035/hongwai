@@ -11,6 +11,9 @@ from app.control.director_client import _snapshot_fields
 from app.control.speaker_tracker import IdentityEvidence, SpeakerDecision, SpeakerStatus
 
 
+TV2_PROMPT_DEBOUNCE_S = 2.5
+
+
 class SpeakerVideoController:
     def __init__(self, director_client=None, shadow_log_path=None, ttl_ms: int = 3000,
                  clock=time.monotonic):
@@ -23,6 +26,7 @@ class SpeakerVideoController:
         self._applied_speaker = None
         self._applied_source_id = None
         self._last_mode = None
+        self._prompt_emitted_at = {}
 
     def handle_decision(self, evidence: IdentityEvidence, decision: SpeakerDecision, *, frozen_fence=None) -> dict:
         with self._state_lock:
@@ -70,7 +74,7 @@ class SpeakerVideoController:
                 self.shadow_log_path.parent.mkdir(parents=True, exist_ok=True)
                 with self.shadow_log_path.open('a', encoding='utf-8') as stream:
                     stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
-            return {'mode': mode, 'action': 'shadow', 'reason': decision.reason}
+            return {'mode': mode, 'action': 'shadow', 'source_id': binding['source_id'], 'reason': decision.reason}
         client = self.director_client
         if client is None:
             return {'mode': mode, 'action': 'rejected', 'reason': 'director_unavailable'}
@@ -91,7 +95,75 @@ class SpeakerVideoController:
             else:
                 self._applied_speaker = None
                 self._applied_source_id = None
-            # Return only status: never echo arbitrary remote payloads or exceptions.
-            return {'mode': mode, 'action': status, 'status': status}
+            # Return only allowlisted status/reason: never echo arbitrary remote payloads or exceptions.
+            safe_reasons = {'disarmed', 'locked', 'stale_fence', 'stale_capture_age',
+                            'source_not_in_tv1_layout', 'source_offline', 'suppressed', 'source_not_found'}
+            out = {'mode': mode, 'action': status, 'status': status, 'source_id': binding['source_id']}
+            r_reason = receipt.get('reason') if isinstance(receipt, dict) else None
+            if r_reason in safe_reasons:
+                out['reason'] = r_reason
+            return out
         except Exception:
             return {'mode': mode, 'action': 'director_unreachable', 'status': 'director_unreachable'}
+
+    def trigger_prompt_switch(self, username, matched_prompt, *, audio_id, ended_at,
+                              top1_score=0.0, top2_score=0.0, frozen_fence=None, source='ASR') -> dict:
+        with self._state_lock:
+            mode = storage.get_auto_video_mode()
+            if mode == 'off':
+                return {'mode': 'off', 'action': 'ignored', 'reason': 'mode_off'}
+            binding = storage.get_speaker_video_binding(username)
+            if not binding or not binding['enabled']:
+                return {'mode': mode, 'action': 'noop', 'reason': 'unbound_or_disabled'}
+            source_id = binding['source_id']
+            key = (username, source_id)
+            now = self.clock()
+            if now - self._prompt_emitted_at.get(key, float('-inf')) < TV2_PROMPT_DEBOUNCE_S:
+                return {'mode': mode, 'action': 'debounced', 'source_id': source_id, 'debounced': True}
+            if mode == 'shadow':
+                record = {'ts': datetime.now(timezone.utc).isoformat(), 'mode': mode,
+                          'trigger': 'prompt', 'prompt': matched_prompt, 'source': source,
+                          'speaker': username, 'source_id': source_id, 'audio_id': audio_id,
+                          'top1_score': top1_score, 'top2_score': top2_score}
+                with self._log_lock:
+                    self.shadow_log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.shadow_log_path.open('a', encoding='utf-8') as stream:
+                        stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
+                self._prompt_emitted_at[key] = self.clock()
+                return {'mode': mode, 'action': 'shadow', 'source_id': source_id, 'reason': 'prompt_matched'}
+            if (not isinstance(frozen_fence, dict)
+                    or any(not isinstance(frozen_fence.get(k), str) or not frozen_fence[k]
+                           for k in ('boot_epoch', 'recognition_session_id', 'fence_id'))
+                    or not isinstance(frozen_fence.get('target_generations'), dict)
+                    or type(frozen_fence['target_generations'].get('program')) is not int
+                    or frozen_fence['target_generations']['program'] < 0):
+                return {'mode': mode, 'action': 'rejected', 'reason': 'missing_frozen_fence'}
+            try:
+                capture_age_ms = max(0, int(round((now - ended_at) * 1000)))
+                if capture_age_ms > self.ttl_ms:
+                    return {'mode': mode, 'action': 'rejected', 'reason': 'stale_capture_age'}
+                fields = _snapshot_fields(frozen_fence, 'program')
+                proposal = {'request_id': uuid4().hex, 'target': 'program', 'source': 'auto',
+                            'action_kind': 'select_source', 'desired_state': {'source_id': source_id},
+                            'utterance_id': audio_id, 'evidence_id': f'prompt:{uuid4().hex}',
+                            'ttl_ms': self.ttl_ms, 'capture_age_ms': capture_age_ms, **fields}
+                client = self.director_client
+                if client is None:
+                    return {'mode': mode, 'action': 'rejected', 'reason': 'director_unavailable'}
+                receipt = client.submit_proposal(proposal) if hasattr(client, 'submit_proposal') else client(proposal)
+                status = receipt.get('status', 'unknown')
+                if status not in ('completed', 'rejected', 'failed', 'unknown', 'director_unreachable'):
+                    status = 'unknown'
+                out = {'mode': mode, 'action': status, 'status': status, 'source_id': source_id}
+                safe_reasons = {'disarmed', 'locked', 'target_locked', 'manual_suppressed',
+                                'stale_fence', 'stale_capture_age', 'source_not_in_tv1_layout',
+                                'source_offline', 'suppressed', 'source_not_found'}
+                if receipt.get('reason') in safe_reasons:
+                    out['reason'] = receipt['reason']
+                if status == 'completed':
+                    self._prompt_emitted_at[key] = self.clock()
+                    self._applied_speaker = username
+                    self._applied_source_id = source_id
+                return out
+            except Exception:
+                return {'mode': mode, 'action': 'director_unreachable', 'status': 'director_unreachable'}

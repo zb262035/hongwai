@@ -47,6 +47,9 @@ def queued(listen):
 
 class WiringTests(unittest.TestCase):
     def setUp(self):
+        context = patch('app.storage.get_tv3_speaker_gate', return_value=False)
+        context.start()
+        self.addCleanup(context.stop)
         self.authority = ControlAuthority()
         self.native, self.html = Mock(), Mock(connected=True)
         for manager in (self.native, self.html):
@@ -165,6 +168,11 @@ class WiringTests(unittest.TestCase):
 
 
 class RealHtmlWiringTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        context = patch('app.storage.get_tv3_speaker_gate', return_value=False)
+        context.start()
+        self.addCleanup(context.stop)
+
     async def test_ack_timeout_never_advances_timeline(self):
         html = HtmlPptManager(ack_timeout_s=0.01)
         async def send_json(payload):

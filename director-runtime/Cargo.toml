@@ -14,6 +14,7 @@ futures-util = "=0.3.31"
 tokio-tungstenite = { git = "https://github.com/rustdesk-org/tokio-tungstenite", rev = "c241b11b03de4881faf1ecd2fe6e867c92f3013b", default-features = false, features = ["handshake"] }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.118"
+flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
 
 [patch.crates-io]
 tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "efce47e5364f00a63302cf07ab1fb13ded478914" }

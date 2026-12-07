@@ -62,7 +62,8 @@ class FreshIdentityTests(unittest.TestCase):
             _identify_from_audio=Mock(return_value=identity),
             _prompt_exclusive_to=Mock(return_value=True), log=Mock(),
             _match_user_prompts=Mock(return_value='prompt'),
-            _fire_ir_for_prompt=Mock(return_value=None))
+            _fire_ir_for_prompt=Mock(return_value=None),
+            _trigger_tv2_for_prompt=Mock())
 
     def test_missing_audio_does_not_use_previous_identity(self):
         manager = self.manager(None)
@@ -78,7 +79,9 @@ class FreshIdentityTests(unittest.TestCase):
     def test_fresh_identity_executes_as_current_user(self):
         manager = self.manager('current-user')
         self.execute(manager, 'prompt', audio=[0] * 8000)
-        manager._fire_ir_for_prompt.assert_called_once_with('current-user', 'prompt')
+        manager._fire_ir_for_prompt.assert_not_called()
+        manager._trigger_tv2_for_prompt.assert_called_once_with(
+            'current-user', 'prompt', capture_meta=None, score=0.0, raw_scores={}, source='KWS')
 
 
 if __name__ == '__main__':

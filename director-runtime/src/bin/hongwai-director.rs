@@ -51,7 +51,7 @@ mod entry {
         let enumerate:hongwai_director_runtime::domain_api::OutputEnumerator=Arc::new(hongwai_director::enumerate_windows_outputs);
         let app=DirectorApp::open(&config["state-dir"],pool,enumerate.clone(),Arc::new(router),policy.clone()).map_err(|_|())?.with_vault(vault);
         let mode=match config["output-windows"].as_str() {"visible"=>OutputWindowMode::Visible,"hidden"=>OutputWindowMode::Hidden,"off"=>OutputWindowMode::Off,_=>return Err(())};
-        let output_controller=Arc::new(OutputController::start(app.layout_manager.clone(),app.output_manager.clone(),app.pool.inner.clone(),enumerate,OutputControllerConfig {mode,..Default::default()}).map_err(|_|())?);
+        let output_controller=Arc::new(OutputController::start(app.overlays.clone(),app.layout_manager.clone(),app.output_manager.clone(),app.pool.inner.clone(),enumerate,OutputControllerConfig {mode,..Default::default()}).map_err(|_|())?);
         let app=Arc::new(app.with_output_controller(output_controller.clone()));
         std::fs::create_dir_all(&config["deck-root"]).map_err(|_|())?;
         let mut decks=DeckServer::start_with_control_port(&config["deck-root"],deck,bind.port()).await.map_err(|_|())?;

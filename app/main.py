@@ -19,6 +19,14 @@ import logging.handlers
 import os
 import sys
 import warnings
+# Desktop installations may have read-only application files. Resolve relative
+# runtime data before importing/constructing any managers.
+_DESKTOP_RUNTIME = os.environ.get("HONGWAI_DESKTOP_DATA_DIR")
+if _DESKTOP_RUNTIME:
+    from scripts.import_models_pack import safe_install_path
+    _DESKTOP_RUNTIME = str(safe_install_path(_DESKTOP_RUNTIME))
+    os.makedirs(_DESKTOP_RUNTIME, exist_ok=True)
+    os.chdir(_DESKTOP_RUNTIME)
 from app.control import (
     RuntimeMode, resolve_runtime_mode, RemoteDirectorClient,
     RemotePresentationProxy, RemoteIRAuthorizer,
@@ -160,10 +168,11 @@ listen_manager._presentation_router = presentation_router
 listen_manager._control_authority = control_authority
 listen_manager._remote_ir_authorizer = remote_ir_authorizer
 
-speaker_tracker = SpeakerTracker(max_evidence_age_s=5.0)
+speaker_tracker = SpeakerTracker(max_evidence_age_s=5.0, allow_pinned_track=True, pinned_confirm_hits=1)
 speaker_video_controller = SpeakerVideoController(
     director_client=director_client if RUNTIME_MODE == RuntimeMode.STACK else None)
-listen_manager.set_speaker_tracker(speaker_tracker, on_decision=speaker_video_controller.handle_decision)
+listen_manager.set_speaker_tracker(speaker_tracker, on_decision=None)
+listen_manager.set_speaker_video_controller(speaker_video_controller)
 
 # Note: set_managers will be called in lifespan to ensure correct instance
 
@@ -208,7 +217,7 @@ TEMPLATES_DIR = os.path.join(BASE_PATH, "templates")
 
 
 # --- Run log file: logs/<startup-time>.log ---
-LOGS_DIR = os.path.join(BASE_PATH, "logs")
+LOGS_DIR = os.path.join(_DESKTOP_RUNTIME or BASE_PATH, "logs")
 os.makedirs(LOGS_DIR, exist_ok=True)
 RUN_LOG_PATH = os.path.join(
     LOGS_DIR, _dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".log")
@@ -278,7 +287,7 @@ async def lifespan(app):
     await _ensure_log_broadcaster()
 
     for d in DATA_DIRS:
-        os.makedirs(os.path.join(BASE_PATH, d), exist_ok=True)
+        os.makedirs(os.path.join(_DESKTOP_RUNTIME or BASE_PATH, d), exist_ok=True)
 
     # 清理历史运行日志（保留最近 LOG_RETENTION_COUNT 个）
     try:
@@ -503,6 +512,15 @@ async def lifespan(app):
 
 
 control_access = AccessPolicy(CONTROL_ALLOWED_ORIGINS)
+from app.control.director_operator_proxy import DirectorOperatorProxy
+from app.api.director_routes import router as director_operator_router
+
+control_access.mode = RUNTIME_MODE.value
+director_operator_proxy = None
+if RUNTIME_MODE == RuntimeMode.STACK:
+    director_operator_proxy = DirectorOperatorProxy(
+        os.environ.get('HONGWAI_DIRECTOR_URL', 'http://127.0.0.1:35890'), control_access)
+    control_access.director_proxy = director_operator_proxy
 
 app = FastAPI(title="语音控制红外发射系统", version="2.0.0",
               description="Voice-controlled infrared emission system with FastAPI backend",
@@ -581,6 +599,8 @@ async def serve_selfcheck():
 
 # --- API routes ---
 app.include_router(router)
+app.state.control_access = control_access
+app.include_router(director_operator_router)
 
 
 # --- HTTP request logging middleware ---
@@ -659,6 +679,8 @@ async def selfcheck_page():
 
 
 manual_app.include_router(router)
+manual_app.state.control_access = control_access
+manual_app.include_router(director_operator_router)
 if os.path.exists(STATIC_DIR):
     manual_app.mount("/static", StaticFiles(directory=STATIC_DIR), name="manual_static")
 
@@ -688,7 +710,7 @@ def _is_port_available(port):
 
 def main():
     """Run the server."""
-    os.chdir(BASE_PATH)
+    os.chdir(_DESKTOP_RUNTIME or BASE_PATH)
 
     port = HTTP_PORT
     if not _is_port_available(port):

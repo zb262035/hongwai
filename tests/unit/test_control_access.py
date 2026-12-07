@@ -21,6 +21,7 @@ class AccessTests(unittest.TestCase):
         self.client=TestClient(app)
 
     def login(self, **kwargs):
+        kwargs.setdefault('headers', {'Origin':'http://127.0.0.1:35889'})
         return self.client.post('/auth/session',json={'token':'x'*40},**kwargs)
 
     def test_api_reads_and_writes_require_auth(self):
@@ -32,10 +33,11 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertIn('HttpOnly',response.headers['set-cookie'])
         self.assertIn('SameSite=strict',response.headers['set-cookie'])
-        self.assertEqual(self.client.post('/api/action').status_code,200)
+        self.assertEqual(self.client.post('/api/action').status_code,403)
+        self.assertEqual(self.client.post('/api/action',headers={'Origin':'http://127.0.0.1:35889'}).status_code,200)
 
     def test_wrong_token_or_query_token_does_not_authorize(self):
-        self.assertEqual(self.client.post('/auth/session',json={'token':'wrong'}).status_code,401)
+        self.assertEqual(self.client.post('/auth/session',json={'token':'wrong'},headers={'Origin':'http://127.0.0.1:35889'}).status_code,401)
         self.assertEqual(self.client.get('/api/status?token='+'x'*40).status_code,401)
 
     def test_bearer_supported_without_browser_origin(self):
@@ -61,8 +63,8 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/status').status_code,401)
 
     def test_login_body_bounded_and_invalid_json_rejected(self):
-        self.assertEqual(self.client.post('/auth/session',content='a'*2049).status_code,413)
-        self.assertEqual(self.client.post('/auth/session',json=['not-a-mapping']).status_code,401)
+        self.assertEqual(self.client.post('/auth/session',content='a'*2049,headers={'Origin':'http://127.0.0.1:35889'}).status_code,413)
+        self.assertEqual(self.client.post('/auth/session',json=['not-a-mapping'],headers={'Origin':'http://127.0.0.1:35889'}).status_code,401)
 
     def test_missing_token_fails_closed(self):
         with self.assertRaises(ValueError): self.policy.initialize(None)

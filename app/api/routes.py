@@ -3,6 +3,7 @@
 All API endpoints from the original web_app.py IRControlHandler,
 rewritten as FastAPI routes with Pydantic validation.
 """
+from app.audio_tracks import run_on_portaudio_thread
 import asyncio
 import logging
 import subprocess
@@ -12,7 +13,7 @@ import functools
 import json
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from typing import List, Optional
 from app.control import ControlTarget, RuntimeMode
 
@@ -91,6 +92,7 @@ class VoiceprintDeleteRequest(BaseModel):
 
 class AudioProcessRequest(BaseModel):
     audio: str = Field(min_length=1, max_length=MAX_PROCESS_AUDIO_BASE64_CHARS)
+    track_id: Optional[str] = None
 
 class ThresholdRequest(BaseModel):
     value: int
@@ -759,35 +761,43 @@ async def capture_server_ambient():
     def _capture():
         import os
         import numpy as _np
-        import sounddevice as sd
         from scipy.io import wavfile
-        device_idx = None
+        from app import storage
+        from app.audio_tracks import AudioTrackConfig, capture_sounddevice_ambient
+        active_track = None
         try:
-            from app import storage
+            for row in storage.list_audio_tracks():
+                if row.get('enabled') and row.get('adapter', 'sounddevice') == 'sounddevice':
+                    active_track = AudioTrackConfig.from_dict(row)
+                    break
+        except Exception:
+            active_track = None
+        legacy_idx = None
+        try:
             saved = storage.get_setting('server_audio_device')
             if saved not in (None, ''):
-                device_idx = int(saved)
+                legacy_idx = int(saved)
         except Exception:
-            device_idx = None
-        frames, got, total = [], 0, TARGET_SAMPLE_RATE * 5
-        with sd.InputStream(samplerate=TARGET_SAMPLE_RATE, channels=1,
-                            dtype='float32', blocksize=480, device=device_idx) as stream:
-            while got < total:
-                data, _ = stream.read(480)
-                frames.append(_np.asarray(data).reshape(-1).copy())
-                got += len(data)
-        audio = _np.concatenate(frames)
+            legacy_idx = None
+        audio, dev_name, api_name = capture_sounddevice_ambient(
+            duration_s=5.0,
+            target_sr=TARGET_SAMPLE_RATE,
+            track=active_track,
+            legacy_device_index=legacy_idx,
+            refresh=True,
+        )
         os.makedirs(os.path.dirname(AMBIENT_NOISE_PATH) or '.', exist_ok=True)
         wavfile.write(AMBIENT_NOISE_PATH, TARGET_SAMPLE_RATE,
                       (_np.clip(audio, -1.0, 1.0) * 32767).astype(_np.int16))
-        return float(_np.sqrt(_np.mean(audio ** 2)))
+        return float(_np.sqrt(_np.mean(audio ** 2))), dev_name, api_name
 
     try:
-        rms = await asyncio.to_thread(_capture)
+        rms, dev_name, api_name = await asyncio.to_thread(_capture)
     except Exception as e:
         raise HTTPException(500, f"服务端底噪采集失败: {e}")
+    src_desc = f"{dev_name} ({api_name})" if api_name else dev_name
     return {"status": "success",
-            "message": f"服务端底噪已采集（5 秒，RMS {rms:.4f}），谱系与运行时识别通道一致，"
+            "message": f"服务端底噪已采集（5 秒，{src_desc}，RMS {rms:.4f}），谱系与运行时识别通道一致，"
                        f"注册与二次增强的数据增强都会使用"}
 
 
@@ -1004,15 +1014,11 @@ async def get_audio_devices(all: bool = False, refresh: bool = False):
     without restarting the process (skipped while server capture is running).
     """
     def _list():
-        import sounddevice as sd
-        if refresh and not getattr(_managers.get('listen'), '_server_listening', False):
-            # PortAudio 设备表在进程内只在首次初始化时枚举, 热插拔设备
-            # 不可见; 录音未运行时重初始化即可重新枚举。
-            try:
-                sd._terminate()
-                sd._initialize()
-            except Exception:
-                pass  # 重初始化失败则退回缓存列表
+        from app.audio_tracks import get_sounddevice
+        sd = get_sounddevice()
+        from app.audio_tracks import list_sounddevice_inputs
+        list_sounddevice_inputs(refresh=refresh and not getattr(
+            _managers.get('listen'), '_server_listening', False))
         default_in = sd.default.device[0]
         devices = []
         for i, d in enumerate(sd.query_devices()):
@@ -1043,7 +1049,7 @@ async def get_audio_devices(all: bool = False, refresh: bool = False):
         return real
 
     try:
-        devices = await asyncio.to_thread(_list)
+        devices = await asyncio.to_thread(run_on_portaudio_thread, _list)
     except Exception as e:
         raise HTTPException(500, f"查询录音设备失败: {e}")
     from app import storage
@@ -1068,13 +1074,14 @@ async def set_audio_device(req: AudioDeviceRequest):
         return {"status": "success", "message": "已恢复系统默认录音设备"}
     # 校验设备存在且为输入设备
     def _check():
-        import sounddevice as sd
+        from app.audio_tracks import get_sounddevice
+        sd = get_sounddevice()
         d = sd.query_devices(req.device_index)
         if d['max_input_channels'] <= 0:
             raise ValueError("所选设备不是输入设备")
         return d['name']
     try:
-        name = await asyncio.to_thread(_check)
+        name = await asyncio.to_thread(run_on_portaudio_thread, _check)
     except Exception as e:
         raise HTTPException(400, f"无效设备: {e}")
     storage.set_setting('server_audio_device', str(req.device_index))
@@ -1091,8 +1098,14 @@ async def stop_listen():
 @router.post('/api/process_audio')
 async def process_audio(req: AudioProcessRequest):
     try:
-        result = await asyncio.to_thread(_managers['listen'].process_audio, req.audio)
+        if req.track_id is not None:
+            from app import storage as _storage
+            if not _storage.is_valid_track_id(req.track_id):
+                raise HTTPException(400, "Invalid track_id")
+        result = await asyncio.to_thread(_managers['listen'].process_audio, req.audio, req.track_id)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Audio processing error: {e}")
         return {"status": "error", "reason": "Audio processing failed"}
@@ -1650,6 +1663,12 @@ async def websocket_audio(ws: WebSocket):
     global _ws_audio_busy
     await ws.accept()
     lm = _managers['listen']
+    ws_track_id = ws.query_params.get('track_id')
+    if ws_track_id is not None:
+        from app import storage as _storage
+        if not _storage.is_valid_track_id(ws_track_id):
+            await ws.close(code=1008)
+            return
     # Cap each frame — ~150KB covers 5s of 16kHz mono PCM with overhead
     MAX_AUDIO_FRAME_BYTES = 512 * 1024
     try:
@@ -1670,7 +1689,7 @@ async def websocket_audio(ws: WebSocket):
             _ws_audio_busy = True
             try:
                 # M2: 原始字节直通, 不做 b64 编码再解码的往返
-                result = await asyncio.to_thread(lm.process_audio_bytes, data)
+                result = await asyncio.to_thread(lm.process_audio_bytes, data, ws_track_id)
             finally:
                 _ws_audio_busy = False
             await ws.send_json(result)
@@ -1714,6 +1733,25 @@ class SpeakerVideoModeRequest(BaseModel):
     mode: str
 
 
+class Tv3SpeakerGateRequest(BaseModel):
+    enabled: StrictBool
+
+
+@router.get('/api/presentation/voice_gate')
+@cached(ttl=0.5)
+async def get_tv3_speaker_gate():
+    from app import storage
+    return {"enabled": await asyncio.to_thread(storage.get_tv3_speaker_gate)}
+
+
+@router.put('/api/presentation/voice_gate')
+async def put_tv3_speaker_gate(req: Tv3SpeakerGateRequest):
+    from app import storage
+    enabled = await asyncio.to_thread(storage.set_tv3_speaker_gate, req.enabled)
+    invalidate_cache('get_tv3_speaker_gate', 'get_speaker_video_bindings')
+    return {"enabled": enabled}
+
+
 @router.get('/api/speaker_video/bindings')
 @cached(ttl=0.5)
 async def get_speaker_video_bindings():
@@ -1721,6 +1759,7 @@ async def get_speaker_video_bindings():
     def read():
         tracker = _managers.get('speaker_tracker')
         return {"mode": storage.get_auto_video_mode(), "bindings": storage.get_speaker_video_bindings(),
+                "tv3_speaker_gate": storage.get_tv3_speaker_gate(),
                 "tracker": tracker.snapshot() if tracker else None}
     return await asyncio.to_thread(read)
 
@@ -1761,3 +1800,155 @@ async def put_speaker_video_mode(req: SpeakerVideoModeRequest):
         raise HTTPException(400, "Invalid auto_video_mode") from None
     invalidate_cache('get_speaker_video_bindings')
     return {"mode": mode}
+
+
+# --- Open Multi-Track Audio Input API ---
+
+class AudioTrackRequest(BaseModel):
+    track_id: Optional[str] = None
+    label: str = Field(min_length=1, max_length=120)
+    adapter: str = Field(default='sounddevice', min_length=1, max_length=32)
+    device_name: str = ''
+    device_index: Optional[int] = None
+    hostapi: str = ''
+    channel_mode: str = 'mono'
+    gain: float = 1.0
+    candidate_users: List[str] = Field(default_factory=list)
+    verify_voiceprint: StrictBool = False
+    enabled: StrictBool = True
+
+
+class MultiTrackBleedConfigRequest(BaseModel):
+    enabled: StrictBool
+    window_ms: int = Field(ge=0, le=2000)
+    snr_margin_db: float = Field(ge=0.0, le=30.0)
+
+
+@router.get('/api/audio_tracks')
+async def get_audio_tracks():
+    from app import storage
+    from app.audio_tracks import DEFAULT_TRACK_ADAPTER_REGISTRY
+    lm = _managers.get('listen')
+    tracks, bleed_config = await asyncio.to_thread(
+        lambda: (storage.list_audio_tracks(), storage.get_multi_track_bleed_config())
+    )
+    statuses = lm.get_audio_track_statuses() if lm and hasattr(lm, 'get_audio_track_statuses') else []
+    registry = getattr(lm, '_track_adapter_registry', None) or DEFAULT_TRACK_ADAPTER_REGISTRY
+    return {
+        "tracks": tracks,
+        "statuses": statuses,
+        "bleed_config": bleed_config,
+        "available_adapters": registry.available_adapters(),
+        "is_server_listening": bool(getattr(lm, 'server_listening', False)),
+    }
+
+
+@router.get('/api/audio_tracks/devices')
+async def get_audio_track_devices(all: bool = False, refresh: bool = False):
+    from app.audio_tracks import list_sounddevice_inputs
+    lm = _managers.get('listen')
+    can_refresh = bool(refresh and not getattr(lm, '_server_listening', False))
+    try:
+        devices = await asyncio.to_thread(list_sounddevice_inputs, include_all=all, refresh=can_refresh)
+    except Exception as exc:
+        raise HTTPException(500, f"Failed to enumerate audio devices: {exc}") from None
+    return {"devices": devices}
+
+
+@router.put('/api/audio_tracks/bleed_config')
+async def put_audio_tracks_bleed_config(req: MultiTrackBleedConfigRequest):
+    from app import storage
+    try:
+        cfg = await asyncio.to_thread(
+            storage.set_multi_track_bleed_config,
+            enabled=req.enabled,
+            window_ms=req.window_ms,
+            snr_margin_db=req.snr_margin_db,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"bleed_config": cfg}
+
+
+@router.post('/api/audio_tracks')
+async def post_audio_track(req: AudioTrackRequest):
+    from app import storage
+    from app.audio_tracks import DEFAULT_TRACK_ADAPTER_REGISTRY
+    if not req.track_id:
+        raise HTTPException(400, "track_id is required")
+    lm = _managers.get('listen')
+    registry = getattr(lm, '_track_adapter_registry', None) or DEFAULT_TRACK_ADAPTER_REGISTRY
+    if req.adapter not in registry.available_adapters():
+        raise HTTPException(400, f"Unsupported adapter: {req.adapter}")
+    try:
+        track = await asyncio.to_thread(
+            storage.upsert_audio_track,
+            req.track_id,
+            label=req.label,
+            adapter=req.adapter,
+            device_name=req.device_name,
+            device_index=req.device_index,
+            hostapi=req.hostapi,
+            channel_mode=req.channel_mode,
+            gain=req.gain,
+            candidate_users=req.candidate_users,
+            verify_voiceprint=req.verify_voiceprint,
+            enabled=req.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"track": track}
+
+
+@router.put('/api/audio_tracks/{track_id}')
+async def put_audio_track(track_id: str, req: AudioTrackRequest):
+    from app import storage
+    from app.audio_tracks import DEFAULT_TRACK_ADAPTER_REGISTRY
+    if req.track_id is not None and req.track_id != track_id:
+        raise HTTPException(400, "track_id mismatch")
+    lm = _managers.get('listen')
+    registry = getattr(lm, '_track_adapter_registry', None) or DEFAULT_TRACK_ADAPTER_REGISTRY
+    if req.adapter not in registry.available_adapters():
+        raise HTTPException(400, f"Unsupported adapter: {req.adapter}")
+    try:
+        track = await asyncio.to_thread(
+            storage.upsert_audio_track,
+            track_id,
+            label=req.label,
+            adapter=req.adapter,
+            device_name=req.device_name,
+            device_index=req.device_index,
+            hostapi=req.hostapi,
+            channel_mode=req.channel_mode,
+            gain=req.gain,
+            candidate_users=req.candidate_users,
+            verify_voiceprint=req.verify_voiceprint,
+            enabled=req.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"track": track}
+
+
+@router.delete('/api/audio_tracks/{track_id}')
+async def delete_audio_track_route(track_id: str):
+    from app import storage
+    try:
+        deleted = await asyncio.to_thread(storage.delete_audio_track, track_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"deleted": deleted}
+
+
+@router.post('/api/audio_tracks/reload')
+async def reload_audio_tracks():
+    lm = _managers.get('listen')
+    if lm is None:
+        raise HTTPException(503, "ListenManager unavailable")
+    if not getattr(lm, 'server_listening', False):
+        return {"reloaded": False, "is_server_listening": False, "message": "服务器录音未运行，新配置将在下次启动时生效"}
+    await asyncio.to_thread(lm.stop_server_listen)
+    ok, msg = await asyncio.to_thread(lm.start_server_listen)
+    if not ok:
+        raise HTTPException(500, msg)
+    return {"reloaded": True, "is_server_listening": True, "message": msg}

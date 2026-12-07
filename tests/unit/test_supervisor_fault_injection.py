@@ -225,6 +225,18 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
             manual_port=ports[3], state_dir=root/'state', deck_root=root/'decks', log_dir=root/'logs',
             com_mode='mock', preload_models=False, restart_backoff_s=.1)
         self.stack = DirectorStackSupervisor(self.config)
+        # Real recognition process, isolated SQLite database for offline fault injection.
+        spawn = self.stack._spawn
+        def isolated_spawn(args, recognition=False):
+            if recognition:
+                code = ("import runpy; from app import storage; storage.DB_PATH = "
+                        + repr(str(root / 'recognition.db'))
+                        + "; runpy.run_module('app.main', run_name='__main__')")
+                args = [str(self.config.python_exe), '-c', code]
+            return spawn(args, recognition)
+        context = patch.object(self.stack, '_spawn', side_effect=isolated_spawn)
+        context.start()
+        self.addCleanup(context.stop)
         self.initial_tokens = set(self.config.tokens.values())
         self.addCleanup(self.stack.stop)
         self.stack.start()
@@ -252,7 +264,8 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
         caught.exception.close()
 
     def proposal(self, fence, name):
-        return dict(request_id=name, target='program', source='auto', action_kind='select_source',
+        return dict(request_id=name, utterance_id=name, evidence_id='evidence:' + name,
+            target='program', source='auto', action_kind='select_source',
             desired_state={'source_id': 'src-a'}, ttl_ms=5000, capture_age_ms=0,
             boot_epoch=fence['boot_epoch'], recognition_session_id=fence['recognition_session_id'],
             fence_id=fence['fence_id'], expected_generation=fence['target_generations']['program'])

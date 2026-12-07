@@ -180,7 +180,6 @@ function connectLogWebSocket() {
 // --- 初始化 ---
 document.addEventListener('DOMContentLoaded', () => {
     console.debug('App Initialized');
-    refreshComPorts();
     loadUsers();
     loadSettings();
     loadAllPrompts();
@@ -217,13 +216,13 @@ async function loadGpuStatus() {
         let badgeClass = '';
 
         if (data.cuda_available && data.cuda_device) {
-            badgeText = `GPU (${data.cuda_device})`;
+            badgeText = '显卡加速';
             badgeClass = 'gpu';
         } else if (data.asr_gpu && data.asr_gpu.onnx_gpu) {
-            badgeText = `GPU (${data.asr_gpu.onnx_provider || 'ONNX'})`;
+            badgeText = '显卡加速';
             badgeClass = 'gpu';
         } else {
-            badgeText = 'CPU';
+            badgeText = '处理器';
             badgeClass = 'cpu';
         }
 
@@ -328,13 +327,9 @@ function updateModelBadges(models, currentModelId) {
 
     // 设备徽章
     const device = currentModel.device || 'CPU';
-    deviceBadge.innerText = device;
-
-    if (device.toUpperCase().includes('GPU') || device.toUpperCase().includes('DML') || device.toUpperCase().includes('CUDA')) {
-        deviceBadge.className = 'model-device-badge gpu';
-    } else {
-        deviceBadge.className = 'model-device-badge cpu';
-    }
+    const isGpu = device.toUpperCase().includes('GPU') || device.toUpperCase().includes('DML') || device.toUpperCase().includes('CUDA');
+    deviceBadge.innerText = isGpu ? '已就绪' : '处理器运行';
+    deviceBadge.className = 'model-device-badge ' + (isGpu ? 'gpu' : 'cpu');
 }
 
 async function switchASRModel(modelId) {
@@ -471,7 +466,7 @@ function micMediaConstraints(base) {
 }
 
 // 服务器麦克风：默认只显示真实麦克风（过滤虚拟映射器），「全部」显示所有，
-// 交互对齐 COM 口（绑定/解绑 + 状态行）
+// 支持绑定、解绑与状态显示
 let _serverMicShowAll = false;
 
 // 试音（流式）：实时音量，说完（静音600ms）自动结束，最长 8 秒

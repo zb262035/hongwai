@@ -1235,7 +1235,7 @@ class VoiceprintManager:
             return False, 0.0
 
     def identify_speaker(self, embedding, threshold=0.5, return_scores=False,
-                         utterance_s=None):
+                         utterance_s=None, candidate_users=None):
         """Identify speaker against all registered users.
 
         多嵌入打分: 每用户得分 = max(对质心, 对同域逐样本嵌入) —— 短指令嵌入
@@ -1261,6 +1261,9 @@ class VoiceprintManager:
             return (best_user, best_score, {}) if return_scores else (best_user, best_score)
 
         users = self._user_manager.get_users()
+        if candidate_users:
+            allowed_set = set(candidate_users)
+            users = [u for u in users if u in allowed_set]
         if not users:
             return (best_user, best_score, {}) if return_scores else (best_user, best_score)
 

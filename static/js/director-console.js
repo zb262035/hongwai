@@ -17,6 +17,7 @@
     tv1: ['GET', '/api/preview/tv1.bmp'], tv2: ['GET', '/api/preview/tv2.bmp']
   };
   let authenticated = false, refreshing = false, sources = [], draft = null;
+  let activeLayoutSources = new Set();
   let tv3Windows = [];
   const tv3WindowKey = w => JSON.stringify([w.hwnd, w.pid, w.thread_id, w.class_name]);
   function renderTv3Windows(payload) {
@@ -74,19 +75,24 @@
   }
   function renderSources() {
     $('sources').replaceChildren(); $('program-sources').replaceChildren();
-    let active = 0;
+    const tv1Online = [], otherOnline = [];
     for (const s of sources) {
       const box = el('div', undefined, 'target'); box.append(el('h3', `${s.alias} · ${s.source_id}`));
       box.append(el('pre', pretty({host: s.endpoint.host, port: s.endpoint.port, remote_display: s.endpoint.remote_display, status: s.status, last_frame_seq: s.last_frame_seq, last_frame_age_ms: s.last_frame_age_ms, last_error: s.last_error})));
       const row = el('div', undefined, 'row');
       for (const [label, key] of [['Connect','connect'], ['Disconnect','disconnect'], ['Delete','deleteSource']]) row.append(button(label, () => mutate(key, undefined, s.source_id)));
       box.append(row); $('sources').append(box);
-      if (s.status === 'receiving') {
-        active += 1;
-        $('program-sources').append(button(`${s.alias} (${s.source_id})`, () => mutate('program', {request_id: requestId(), source_id: s.source_id})));
-      }
+      if (s.status === 'receiving') (activeLayoutSources.has(s.source_id) ? tv1Online : otherOnline).push(s);
     }
-    if (!active) $('program-sources').append(el('span', '暂无在线视频源', 'muted'));
+    if (tv1Online.length) {
+      for (const s of tv1Online) $('program-sources').append(button(`${s.alias} (${s.source_id})`, () => mutate('program', {request_id: requestId(), source_id: s.source_id})));
+    } else {
+      $('program-sources').append(el('span', '暂无 TV1 在线视频源', 'muted'));
+    }
+    if (otherOnline.length) {
+      $('program-sources').append(el('span', '仅人工覆盖：', 'muted'));
+      for (const s of otherOnline) $('program-sources').append(button(`${s.alias} (${s.source_id}) [手动]`, () => mutate('program', {request_id: requestId(), source_id: s.source_id})));
+    }
   }
   function select(values, current) { const e = el('select'); for (const value of [...new Set(values.concat(current ? [current] : []))]) { const o = el('option', value); o.value = value; e.append(o); } e.value = current || ''; return e; }
   function jsonDraft() { $('draft-json').textContent = pretty(draft); }
@@ -148,6 +154,7 @@
       if (!authenticated) throw new Error('需要操作员登录');
       const data = Object.fromEntries(keys.map((k, i) => [k, settled[i].status === 'fulfilled' ? settled[i].value : null]));
       const failed = keys.filter((k, i) => settled[i].status === 'rejected');
+      if (data.layout) activeLayoutSources = new Set((data.layout.active?.regions || []).map(r => r.source_id));
       if (data.sources) {
         const changed = pretty(data.sources.map(s => [s.source_id,s.alias])) !== pretty(sources.map(s => [s.source_id,s.alias]));
         sources = data.sources; renderSources();
@@ -156,6 +163,7 @@
           if (!draft) {draft = data.layout.draft; renderDraft();} else if (changed && ! $('regions').contains(document.activeElement)) renderDraft();
         }
       } else if (data.layout) {
+        renderSources();
         $('revision').textContent = `Active revision: ${data.layout.revision}`;
         if (!draft) {draft = data.layout.draft; renderDraft();}
       }

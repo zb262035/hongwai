@@ -360,6 +360,9 @@ class FrozenFenceContractTests(unittest.TestCase):
 
 class RemotePresentationTests(unittest.TestCase):
     def setUp(self):
+        context = patch('app.storage.get_tv3_speaker_gate', return_value=False)
+        context.start()
+        self.addCleanup(context.stop)
         self.director = MockDirector()
         self.proxy = RemotePresentationProxy(self.director.client())
 

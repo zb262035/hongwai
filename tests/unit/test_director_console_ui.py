@@ -48,7 +48,7 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         parser = ShellParser()
         parser.feed(html)
-        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261205g'])
+        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261206b'])
         self.assertEqual(parser.inline, [])
         for forbidden in ['localStorage', 'sessionStorage', 'innerHTML', 'console.log', 'console.debug']:
             self.assertNotIn(forbidden, js)
@@ -163,17 +163,20 @@ const js = fs.readFileSync(process.argv[1], 'utf8');
 const elements = new Map();
 function el(tag, text, cls) { return {tag, textContent:text, className:cls, children:[], append(...es){this.children.push(...es);}, replaceChildren(){this.children=[];}}; }
 const $ = id => { if (!elements.has(id)) elements.set(id, el('div')); return elements.get(id); };
-const context = { $, el, pretty: JSON.stringify, button: (label, fn) => el('button', label), mutate(){}, requestId: () => 'r1', sources: [] };
+const context = { $, el, pretty: JSON.stringify, button: (label, fn) => el('button', label), mutate(){}, requestId: () => 'r1', sources: [], activeLayoutSources: new Set(['win_1','win_2','win_3','win_4']) };
 vm.createContext(context);
 const fnSrc = js.slice(js.indexOf('  function renderSources()'), js.indexOf('  function select('));
 vm.runInContext(fnSrc, context);
 const mk = (id, alias, status) => ({source_id:id, alias, status, endpoint:{host:'1.2.3.4',port:21128,remote_display:0}, last_frame_seq:1, last_frame_age_ms:5, last_error:null});
-context.sources = [mk('win_1','Win1','receiving'), mk('win_2','Win2','disconnected'), mk('win_3','Win3','stale'), mk('win_4','Win4','connecting')];
+context.sources = [mk('win_1','Win1','receiving'), mk('win_2','Win2','disconnected'), mk('win_3','Win3','stale'), mk('win_4','Win4','connecting'), mk('win_5','Win5','receiving')];
 context.renderSources();
-assert.deepEqual($('program-sources').children.map(c => c.textContent), ['Win1 (win_1)']);
-context.sources = [mk('win_1','Win1','disconnected')];
+assert.deepEqual($('program-sources').children.map(c => c.textContent), ['Win1 (win_1)', '仅人工覆盖：', 'Win5 (win_5) [手动]']);
+context.activeLayoutSources = new Set();
 context.renderSources();
-assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无在线视频源']);
+assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无 TV1 在线视频源', '仅人工覆盖：', 'Win1 (win_1) [手动]', 'Win5 (win_5) [手动]']);
+context.sources = [mk('win_2','Win2','disconnected')];
+context.renderSources();
+assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无 TV1 在线视频源']);
 """
         result = subprocess.run([node, '--unhandled-rejections=strict', '-e', script, str(JS)], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -253,7 +256,7 @@ assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无
                         if proc.poll() is not None or time.monotonic() > deadline:
                             self.fail('Director failed to start')
                         time.sleep(.1)
-                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261205g', 'application/javascript')]:
+                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261206b', 'application/javascript')]:
                     status, headers, body = request('GET', path)
                     self.assertEqual(status, 200)
                     self.assertEqual(headers['cache-control'], 'no-store')

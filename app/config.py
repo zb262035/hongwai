@@ -147,3 +147,13 @@ CONTROL_ALLOWED_ORIGINS = [
     f"http://{host}:{port}" for host in ("localhost", "127.0.0.1")
     for port in (HTTP_PORT, MANUAL_HTTP_PORT)
 ] + [value.strip() for value in os.environ.get("HONGWAI_ALLOWED_ORIGINS", "").split(",") if value.strip()]
+
+# Keep packaged models read-only while desktop runtime files live in user data.
+if os.environ.get('HONGWAI_DESKTOP_DATA_DIR'):
+    from pathlib import Path as _Path
+    _model_root = _Path(__file__).absolute().parents[1]
+    for _key, _value in list(globals().items()):
+        if isinstance(_value, str) and _value.startswith('models/'):
+            globals()[_key] = str(_model_root / _value)
+    DATA_DIRS = [d for d in DATA_DIRS if d != 'models']
+    KWS_KEYWORDS_FILE = 'data/kws-keywords.txt'

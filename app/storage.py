@@ -48,19 +48,28 @@ def _get_conn() -> sqlite3.Connection:
                     conn.close()
                 except Exception as e:
                     logger.debug(f"Dead-thread connection close error: {e}")
-    if not hasattr(_local, 'conn') or _local.conn is None:
+    with _registry_lock:
+        registered = _connection_registry.get(me)
+    old_conn = getattr(_local, 'conn', None)
+    if old_conn is None or registered is not old_conn:
+        if old_conn is not None:
+            try:
+                old_conn.close()
+            except Exception as e:
+                logger.debug(f"Stale connection close error: {e}")
         # Reads/writes remain owner-thread-only via threading.local(). Disable the
         # SQLite thread check solely for dead-thread reaping and process cleanup.
-        _local.conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
-        _local.conn.row_factory = sqlite3.Row
-        _local.conn.execute("PRAGMA journal_mode=WAL")
-        _local.conn.execute("PRAGMA foreign_keys=ON")
+        conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
         # WAL 下 FULL 每次提交都 fsync; NORMAL 配合 WAL 依旧崩溃安全且高频小写
         # (set_setting 等)不再逐笔刷盘; WAL 大小设上限防长期运行膨胀
-        _local.conn.execute("PRAGMA synchronous=NORMAL")
-        _local.conn.execute("PRAGMA wal_autocheckpoint=512")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA wal_autocheckpoint=512")
+        _local.conn = conn
         with _registry_lock:
-            _connection_registry[me] = _local.conn
+            _connection_registry[me] = conn
     return _local.conn
 
 
@@ -88,13 +97,13 @@ def close_all_connections():
     """Close all registered database connections."""
     with _registry_lock:
         connections = list(_connection_registry.values())
+        _connection_registry.clear()
     for conn in connections:
         try:
             conn.close()
         except Exception as e:
             logger.debug(f"Connection close error: {e}")
-    with _registry_lock:
-        _connection_registry.clear()
+    _local.conn = None
 
 
 # Register cleanup on exit
@@ -145,6 +154,20 @@ def init_db():
             FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS audio_tracks (
+            track_id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            adapter TEXT NOT NULL DEFAULT 'sounddevice',
+            device_name TEXT NOT NULL DEFAULT '',
+            device_index INTEGER,
+            hostapi TEXT NOT NULL DEFAULT '',
+            channel_mode TEXT NOT NULL DEFAULT 'mono',
+            gain REAL NOT NULL DEFAULT 1.0,
+            candidate_users TEXT NOT NULL DEFAULT '[]',
+            verify_voiceprint INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -354,6 +377,23 @@ def rename_user(old_username: str, new_username: str) -> tuple[bool, str]:
         for t in tables:
             conn.execute(f"UPDATE {t} SET username = ? WHERE username = ?",
                          (new_username, old_username))
+        # Synchronize JSON candidate_users inside audio_tracks atomically.
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for row in conn.execute("SELECT track_id, candidate_users FROM audio_tracks").fetchall():
+            try:
+                cands = json.loads(row['candidate_users'])
+            except Exception:
+                continue
+            if isinstance(cands, list) and old_username in cands:
+                updated = []
+                for u in cands:
+                    mapped = new_username if u == old_username else u
+                    if mapped not in updated:
+                        updated.append(mapped)
+                conn.execute(
+                    "UPDATE audio_tracks SET candidate_users = ?, updated_at = ? WHERE track_id = ?",
+                    (json.dumps(updated), now_iso, row['track_id']),
+                )
         conn.commit()
     except sqlite3.Error as e:
         conn.rollback()
@@ -421,6 +461,25 @@ def delete_user(username: str) -> tuple[bool, str]:
     # 多角色演示模式会出现"幽灵角色"跳页
     try:
         conn.execute("DELETE FROM presentation_segments WHERE username = ?", (username,))
+        # Clean deleted user out of audio_tracks.candidate_users safely (fail-closed):
+        # - 1-user pinned track losing its sole user is disabled (never silently turns global)
+        # - >=2-user scoped track shrinking to 1 user enables verify_voiceprint (never silently turns unverified direct)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for row in conn.execute(
+            "SELECT track_id, candidate_users, verify_voiceprint, enabled FROM audio_tracks"
+        ).fetchall():
+            try:
+                cands = json.loads(row['candidate_users'])
+            except Exception:
+                continue
+            if isinstance(cands, list) and username in cands:
+                remaining = [u for u in cands if u != username]
+                new_enabled = 0 if len(remaining) == 0 else int(row['enabled'])
+                new_verify = 1 if (len(cands) >= 2 and len(remaining) == 1) else int(row['verify_voiceprint'])
+                conn.execute(
+                    "UPDATE audio_tracks SET candidate_users = ?, verify_voiceprint = ?, enabled = ?, updated_at = ? WHERE track_id = ?",
+                    (json.dumps(remaining), new_verify, new_enabled, now_iso, row['track_id']),
+                )
         cursor = conn.execute("DELETE FROM users WHERE username = ?", (username,))
         conn.commit()
     except Exception as e:
@@ -812,3 +871,134 @@ def set_auto_video_mode(mode: str) -> str:
     with conn:
         conn.execute("INSERT INTO settings VALUES ('auto_video_mode', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (mode,))
     return mode
+
+
+def get_tv3_speaker_gate() -> bool:
+    val = get_setting('tv3_speaker_gate', '0')
+    return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def set_tv3_speaker_gate(enabled: bool) -> bool:
+    if type(enabled) is not bool:
+        raise ValueError("Invalid tv3_speaker_gate")
+    conn = _get_conn()
+    with conn:
+        conn.execute("INSERT INTO settings VALUES ('tv3_speaker_gate', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('1' if enabled else '0',))
+    return enabled
+
+# Multi-track input configuration is independent of device/model availability.
+def is_valid_track_id(track_id: str) -> bool:
+    return isinstance(track_id, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', track_id) is not None
+
+
+def is_valid_channel_mode(mode: str) -> bool:
+    return isinstance(mode, str) and (mode in ('mono', 'left', 'right') or
+        re.fullmatch(r'ch:(?:[0-9]|[12][0-9]|3[01])', mode) is not None)
+
+
+def _bounded_float(value, lower: float, upper: float) -> float:
+    import math
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError('expected a finite number')
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('expected a finite number') from exc
+    if not math.isfinite(result) or not lower <= result <= upper:
+        raise ValueError('number outside allowed range')
+    return result
+
+
+def _audio_track_dict(row) -> dict:
+    result = dict(row)
+    result['candidate_users'] = json.loads(result['candidate_users'])
+    result['verify_voiceprint'] = bool(result['verify_voiceprint'])
+    result['enabled'] = bool(result['enabled'])
+    return result
+
+
+def list_audio_tracks() -> list[dict]:
+    return [_audio_track_dict(row) for row in _get_conn().execute(
+        'SELECT * FROM audio_tracks ORDER BY track_id')]
+
+
+def get_audio_track(track_id: str) -> 'Optional[dict]':
+    if not is_valid_track_id(track_id):
+        raise ValueError('invalid track_id')
+    row = _get_conn().execute('SELECT * FROM audio_tracks WHERE track_id=?', (track_id,)).fetchone()
+    return _audio_track_dict(row) if row else None
+
+
+def upsert_audio_track(track_id: str, *, label: str, adapter: str = 'sounddevice',
+                       device_name: str = '', device_index: 'Optional[int]' = None,
+                       hostapi: str = '', channel_mode: str = 'mono', gain: float = 1.0,
+                       candidate_users: 'list[str] | tuple[str, ...]' = (),
+                       verify_voiceprint: bool = False, enabled: bool = True) -> dict:
+    from app.managers.user_manager import is_safe_username
+    if not is_valid_track_id(track_id):
+        raise ValueError('invalid track_id')
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError('label must be non-empty')
+    if not isinstance(adapter, str) or re.fullmatch(r'[a-zA-Z0-9_-]{1,32}', adapter) is None:
+        raise ValueError('invalid adapter')
+    if not isinstance(device_name, str) or not isinstance(hostapi, str):
+        raise ValueError('device_name and hostapi must be strings')
+    if not is_valid_channel_mode(channel_mode):
+        raise ValueError('invalid channel_mode')
+    gain = _bounded_float(gain, 0.05, 8.0)
+    if not isinstance(candidate_users, (list, tuple)) or any(
+            not isinstance(u, str) or not is_safe_username(u) for u in candidate_users):
+        raise ValueError('invalid candidate_users')
+    if len(set(candidate_users)) != len(candidate_users):
+        raise ValueError('candidate_users must be unique')
+    if type(verify_voiceprint) is not bool or type(enabled) is not bool:
+        raise ValueError('expected boolean flags')
+    if device_index is not None and (type(device_index) is not int or device_index < 0):
+        raise ValueError('invalid device_index')
+    values = (track_id, label.strip(), adapter, device_name, device_index, hostapi,
+              channel_mode, gain, json.dumps(list(candidate_users)), int(verify_voiceprint),
+              int(enabled), datetime.now(timezone.utc).isoformat())
+    columns = ('track_id', 'label', 'adapter', 'device_name', 'device_index', 'hostapi',
+               'channel_mode', 'gain', 'candidate_users', 'verify_voiceprint', 'enabled', 'updated_at')
+    conn = _get_conn()
+    with conn:
+        conn.execute(f"INSERT INTO audio_tracks ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
+                     'ON CONFLICT(track_id) DO UPDATE SET ' +
+                     ','.join(f'{c}=excluded.{c}' for c in columns[1:]), values)
+    return get_audio_track(track_id)
+
+
+def delete_audio_track(track_id: str) -> bool:
+    if not is_valid_track_id(track_id):
+        raise ValueError('invalid track_id')
+    conn = _get_conn()
+    with conn:
+        return conn.execute('DELETE FROM audio_tracks WHERE track_id=?', (track_id,)).rowcount > 0
+
+
+def get_multi_track_bleed_config() -> dict:
+    raw = get_setting('multi_track_bleed_config')
+    if not raw:
+        return {'enabled': True, 'window_ms': 200, 'snr_margin_db': 6.0}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {
+                'enabled': bool(parsed.get('enabled', True)),
+                'window_ms': int(parsed.get('window_ms', 200)),
+                'snr_margin_db': float(parsed.get('snr_margin_db', 6.0)),
+            }
+    except Exception:
+        pass
+    return {'enabled': True, 'window_ms': 200, 'snr_margin_db': 6.0}
+
+
+def set_multi_track_bleed_config(*, enabled: bool, window_ms: int, snr_margin_db: float) -> dict:
+    if type(enabled) is not bool:
+        raise ValueError('enabled must be boolean')
+    if type(window_ms) is not int or not 0 <= window_ms <= 2000:
+        raise ValueError('invalid window_ms')
+    result = dict(enabled=enabled, window_ms=window_ms,
+                  snr_margin_db=_bounded_float(snr_margin_db, 0.0, 30.0))
+    set_setting('multi_track_bleed_config', json.dumps(result))
+    return result

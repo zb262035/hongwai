@@ -1,6 +1,3 @@
-// --- 红外编码 ---
-// 绑定/测试已改为提示词表格内行内操作（saveIrCode / testIrForRow）
-
 // --- VAD 和 相似度阈值 ---
 const debouncedSetVad = debounce(async (value) => {
     await post('/api/set_vad_threshold', { value: parseInt(value) });
@@ -61,16 +58,26 @@ function addEmitLogEntry(data) {
     const timestamp = new Date().toLocaleTimeString();
     const statusIcon = data.success ? '✅' : '❌';
 
-    // 判断是 PPT 还是红外
+    // 判断 TV2 切源与 PPT 动作
+    const isTV2 = data.prompt && data.prompt.startsWith('[TV2]');
     const isPPT = data.prompt && data.prompt.startsWith('[PPT]');
-    let statusText, actionInfo;
+    let statusText, actionInfo, labelName, cleanPrompt;
 
-    if (isPPT) {
-        statusText = data.success ? 'PPT切换成功' : 'PPT切换失败';
+    if (isTV2) {
+        statusText = data.success ? (data.prompt.includes('影子') ? 'TV2 影子测试（仅记日志）' : 'TV2 已切换') : 'TV2 切屏未执行';
+        actionInfo = '';
+        labelName = '动作';
+        cleanPrompt = data.prompt.replace('[TV2] ', '');
+    } else if (isPPT) {
+        statusText = data.success ? 'PPT 已跳转' : 'PPT 跳转未执行';
         actionInfo = data.ir_bytes ? `<div>切换到: 第 ${escapeHtml(String(data.ir_bytes))} 页</div>` : '';
+        labelName = '指令';
+        cleanPrompt = data.prompt.replace('[PPT] ', '');
     } else {
-        statusText = data.success ? '红外发射成功' : '红外发射失败';
-        actionInfo = data.ir_bytes ? `<div>发送: ${escapeHtml(String(data.ir_bytes))} 字节</div>` : '';
+        statusText = data.success ? '动作已执行' : '动作未执行';
+        actionInfo = '';
+        labelName = '关键词';
+        cleanPrompt = data.prompt || '-';
     }
 
     entry.innerHTML = `
@@ -79,13 +86,13 @@ function addEmitLogEntry(data) {
             <span class="emit-status">${statusIcon} ${statusText}</span>
         </div>
         <div>
-            用户: <span class="emit-user">${escapeHtml(data.user || '-')}</span>
+            讲者: <span class="emit-user">${escapeHtml(data.user || '-')}</span>
         </div>
         <div>
-            关键词: <span class="emit-prompt">${escapeHtml((data.prompt || '-').replace('[PPT] ', ''))}</span>
+            ${labelName}: <span class="emit-prompt">${escapeHtml(cleanPrompt)}</span>
         </div>
         ${actionInfo}
-        ${data.error ? `<div style="color:red">错误: ${escapeHtml(data.error)}</div>` : ''}
+        ${data.error ? `<div style="color:red">原因: ${escapeHtml(data.error)}</div>` : ''}
     `;
 
     // 插入到最前面（最新的在最上面）
@@ -1154,8 +1161,8 @@ function handleTranscriptResult(res) {
             const actionTexts = [];
 
             actions.forEach(action => {
-                if (action.type === 'IR' && action.success) {
-                    actionTexts.push(`红外发射`);
+                if (action.type === 'TV2' && action.success) {
+                    actionTexts.push(action.action === 'shadow' ? 'TV2 影子测试（仅记日志）' : 'TV2 已切换');
                 }
                 if (action.type === 'PPT' && action.success) {
                     actionTexts.push(`PPT跳转第${action.page}页`);
@@ -1167,9 +1174,11 @@ function handleTranscriptResult(res) {
             } else {
                 p.innerHTML += ` <strong>→ 指令已执行 (${escapeHtml(res.user)})</strong>`;
             }
+        } else if (res.status === 'tv2_off') {
+            p.innerHTML += ' <strong>→ TV2 自动切屏已关闭</strong>';
         } else if (res.status === 'no_binding') {
             p.style.color = 'var(--warn)';
-            p.innerHTML += ` <strong>→ 未绑定红外码或PPT</strong>`;
+            p.innerHTML += ` <strong>→ 未绑定 TV2 视频源或 PPT</strong>`;
         } else if (res.user) {
             p.innerHTML += ` <span style="color:#888">(识别: ${escapeHtml(res.user)})</span>`;
         }

@@ -6,7 +6,9 @@ use crate::credential_vault::{CredentialVault, VaultError};
 use crate::output_controller::OutputController;
 use crate::local_window::{format_hwnd, parse_hwnd, LocalWindowError, LocalWindowInfo, LocalWindowManager, PlacedWindowSummary, PlacementMode};
 use crate::transport::{HandlerFuture, HttpRequest, HttpResponse, RequestHandler};
+use flate2::{write::GzEncoder, Compression};
 use hongwai_director::*;
+use http::header::ACCEPT_ENCODING;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -38,6 +40,7 @@ pub type OutputEnumerator = Arc<dyn Fn() -> Result<Vec<PhysicalOutput>, OutputEr
 
 #[derive(Clone)]
 pub struct DirectorApp {
+    pub overlays: Arc<crate::overlay_store::OverlayStore>,
     pub authority: Arc<ControlAuthority>,
     policy: Arc<AuthPolicy>,
     pub pool: Arc<SessionPool>,
@@ -86,6 +89,7 @@ fn local_window_error(e: LocalWindowError) -> HttpResponse {
         InvalidHwnd|InvalidPid|InvalidThreadId|InvalidClassName|InvalidMode|NoPlacedWindow=>400, PlaceFailed|RestoreFailed=>500 };
     HttpResponse::json(status,json!({"error":e.code()}))
 }
+fn overlay_error(code:&str)->HttpResponse {if code=="overlay_storage_error" {internal()} else {bad(code)}}
 fn internal() -> HttpResponse { HttpResponse::json(500, json!({"error":"internal_error"})) }
 fn cv(value: &Value) -> Result<ControlValue, HttpResponse> {
     // Reuse the strict core codec through the public proposal decoder.
@@ -201,7 +205,7 @@ impl DirectorApp {
         let authority = Arc::new(ControlAuthority::default());
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
-        Ok(Self {authority,policy,pool,layout_manager,output_manager,
+        Ok(Self {overlays:Arc::new(crate::overlay_store::OverlayStore::open(&state_dir)),authority,policy,pool,layout_manager,output_manager,
             state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_exec_lock:Arc::new(Mutex::new(())),config_lock:Arc::new(Mutex::new(()))})
     }
     pub fn with_local_windows(mut self, local_windows: Arc<LocalWindowManager>) -> Self { self.local_windows = local_windows; self }
@@ -242,11 +246,20 @@ impl DirectorApp {
             if p.action_kind!="select_source" {return Err(bad("invalid_action_kind"));}
             let v=wire(&p.desired_state);
             let id=field(&v,"source_id")?.to_owned();
-            if self.pool.inner.registry.snapshot(&id,Instant::now()).is_none() {return Err(bad("source_not_found"));}
             Some(id)
         } else {None};
         if !matches!(p.target,ControlTarget::Program|ControlTarget::Ir|ControlTarget::Presentation) {return Err(bad("unsupported_target"));}
         let prior=self.authority.get_receipt_by_request_id(&p.request_id);
+        if prior.is_none() {
+            if let Some(ref id) = selected {
+                let snap = self.pool.inner.registry.snapshot(id, Instant::now()).ok_or_else(|| bad("source_not_found"))?;
+                if p.source == ActionSource::Auto {
+                    let (_, active_layout) = self.layout_manager.active();
+                    if !active_layout.regions.iter().any(|r| r.source_id == *id) {return Err(bad("source_not_in_tv1_layout"));}
+                    if snap.status != SourceStatus::Receiving {return Err(bad("source_offline"));}
+                }
+            }
+        }
         let r=self.authority.submit_now(p.clone()).map_err(|e|if e.0=="request_id_conflict" {HttpResponse::json(409,json!({"error":e.0}))} else {bad(&e.0)})?;
         if r.status==ActionStatus::Rejected && r.reason=="request_id_conflict" {return Err(HttpResponse::json(409,receipt(&r)));}
         // A repeated request can return its receipt, never its IR send grant.
@@ -287,7 +300,7 @@ impl DirectorApp {
     fn dispatch(&self, req: HttpRequest) -> HttpResponse {
         let allowed=self.allowed_roles(&req.method,&req.path);
         if !req.role.map_or(false,|r|allowed.contains(&r)) {return HttpResponse::empty(403);}
-        if req.method=="GET" && req.path.starts_with("/api/preview/") {return self.preview(&req.path);}
+        if req.method=="GET" && req.path.starts_with("/api/preview/") {return self.preview(&req.path, accepts_gzip(&req.headers));}
         if matches!((req.method.as_str(), req.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals")) && !req.recognition_principal.as_ref().map_or(false, |p|p.active) {return HttpResponse::empty(403);}
         let guarded=matches!((req.method.as_str(),req.path.as_str()),("GET","/api/control/fence")|("POST","/api/proposals")|("POST","/api/control/recognition_session/rotate"));
         let _rotation=if guarded {Some(self.rotation_lock.lock().unwrap_or_else(|e|e.into_inner()))} else {None};
@@ -299,7 +312,7 @@ impl DirectorApp {
         }
         let result=self.route(&req);
         let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
-        if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
+        if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") || req.path.ends_with("/overlay/bitmap") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
         response
     }
     fn route(&self, req: &HttpRequest) -> ApiResult {
@@ -444,6 +457,31 @@ impl DirectorApp {
                 return Ok(json!({"removed":vault.remove(&reference).map_err(vault_error)?}));
             }
         }
+        if let Some(id)=req.path.strip_prefix("/api/sources/").and_then(|s|s.strip_suffix("/overlay/bitmap")) {
+            if !crate::overlay_store::safe_source_id(id) {return Err(bad("invalid_overlay"));}
+            if req.method=="GET" {
+                let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());
+                let bitmap=self.overlays.bitmap(id).filter(|_|self.pool.inner.registry.snapshot(id,Instant::now()).is_some())
+                    .ok_or_else(||HttpResponse::json(404,json!({"error":"overlay_not_found"})))?;
+                return Ok(json!({"source_id":id,"width":bitmap.width,"height":bitmap.height,"bgra_b64":crate::overlay_store::encode_base64(&bitmap.bgra)}));
+            }
+        }
+        if req.method=="GET" && req.path=="/api/sources/overlays" {return Ok(self.overlays.list_metadata());}
+        if let Some(id)=req.path.strip_prefix("/api/sources/").and_then(|s|s.strip_suffix("/overlay")) {
+            if !crate::overlay_store::safe_source_id(id) {return Err(bad("invalid_overlay"));}
+            let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());
+            let registered=self.pool.inner.registry.snapshot(id,Instant::now()).is_some();
+            if req.method=="PUT" {
+                if !registered {return Err(HttpResponse::json(404,json!({"error":"source_not_found"})));}
+                let update=serde_json::from_value(v.clone()).map_err(|_|bad("invalid_overlay"))?;
+                let result=self.overlays.put(id,update).map_err(overlay_error)?;self.wake_outputs();return Ok(result);
+            }
+            if req.method=="DELETE" {
+                if v.as_object().map_or(true,|o|!o.is_empty()) {return Err(bad("invalid_overlay"));}
+                if !registered && !self.overlays.contains(id) {return Err(HttpResponse::json(404,json!({"error":"source_not_found"})));}
+                let (deleted,revision)=self.overlays.remove(id).map_err(overlay_error)?;self.wake_outputs();return Ok(json!({"deleted":deleted,"revision":revision}));
+            }
+        }
         if let Some(rest)=req.path.strip_prefix("/api/sources/") {
             if req.method=="DELETE" && !rest.contains('/') {
                 self.pool.remove_source(rest,"removed",|| {
@@ -453,8 +491,14 @@ impl DirectorApp {
                         self.pool.inner.registry.register(saved).expect("config lock protects rollback");
                         return Err(error);
                     }
+                    if let Err(error)=self.overlays.remove(rest) {
+                        self.pool.inner.registry.register(saved).expect("config lock protects rollback");
+                        atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources()))?;
+                        return Err(io::Error::other(error));
+                    }
                     Ok(())
                 }).map_err(|_|bad("remove_source_failed"))?;
+                self.wake_outputs();
                 return Ok(json!({"removed":true}));
             }
             if let Some((id,operation))=rest.split_once('/') {
@@ -492,7 +536,7 @@ impl DirectorApp {
         }
         Err(HttpResponse::empty(404))
     }
-    fn preview(&self,path:&str) -> HttpResponse {
+    fn preview(&self,path:&str,gzip:bool) -> HttpResponse {
         let spec=if path=="/api/preview/tv1.bmp" {self.layout_manager.active().1}
         else {
             let id=if path=="/api/preview/tv2.bmp" {self.output_manager.tv2_source()}
@@ -506,17 +550,53 @@ impl DirectorApp {
         for region in &spec.regions {
             sources.insert(region.source_id.clone(),self.pool.inner.poll_source_for_render(&region.source_id,"http-preview",Instant::now()));
         }
-        match Compositor::compose_layout(960,540,&spec,0,&sources,&CompositorConfig { scale_mode: hongwai_director::ScaleMode::Bilinear, ..Default::default() }) {
-            Ok(report)=>HttpResponse {status:200,headers:vec![("Content-Type".into(),"image/bmp".into())],body:encode_bmp_bgra(&report.canvas)},
+        let overlays=if path=="/api/preview/tv1.bmp" {self.overlays.snapshot_for_role(OutputRole::Tv1Layout).1}
+            else if path=="/api/preview/tv2.bmp" {self.overlays.snapshot_for_role(OutputRole::Tv2Program).1}
+            else {self.overlays.snapshot_for_source_preview(spec.regions.first().map_or("",|r|r.source_id.as_str()))};
+        match Compositor::compose_layout_with_overlays(960,540,&spec,0,&sources,&CompositorConfig { scale_mode: hongwai_director::ScaleMode::Bilinear, ..Default::default() },&overlays) {
+            Ok(report) => {
+                let body = encode_bmp_bgra(&report.canvas);
+                let mut headers = vec![
+                    ("Content-Type".into(), "image/bmp".into()),
+                    ("Cache-Control".into(), "no-store".into()),
+                    ("Vary".into(), "Accept-Encoding".into()),
+                ];
+                let body = if gzip {
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                    match encoder.write_all(&body).and_then(|_| encoder.finish()) {
+                        Ok(compressed) if compressed.len() < body.len() => {
+                            headers.push(("Content-Encoding".into(), "gzip".into()));
+                            compressed
+                        }
+                        _ => body,
+                    }
+                } else { body };
+                HttpResponse { status: 200, headers, body }
+            },
             Err(_)=>internal(),
         }
     }
+}
+
+fn accepts_gzip(headers: &http::HeaderMap) -> bool {
+    headers.get_all(ACCEPT_ENCODING).iter().filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|encoding| {
+            let mut parts = encoding.split(';');
+            let Some(name) = parts.next() else { return false };
+            if !name.trim().eq_ignore_ascii_case("gzip") { return false; }
+            let quality = parts.filter_map(|part| part.split_once('='))
+                .find(|(key, _)| key.trim().eq_ignore_ascii_case("q"));
+            quality.map_or(true, |(_, value)| value.trim().parse::<f32>()
+                .is_ok_and(|quality| quality > 0.0 && quality <= 1.0))
+        })
 }
 
 // HttpHandler in the slice brief is transport::RequestHandler in this tree.
 impl RequestHandler for DirectorApp {
     fn allowed_roles(&self,method:&str,path:&str) -> &'static [Role] {
         use Role::*;
+        if path=="/api/sources/overlays" || (path.starts_with("/api/sources/") && (path.ends_with("/overlay") || path.ends_with("/overlay/bitmap"))) {return &[Operator];}
         if path.starts_with("/api/credentials/") {return &[Operator];}
         match (method,path) {
             ("GET", "/api/tv3/windows") | ("POST", "/api/tv3/window/place" | "/api/tv3/window/restore") => &[Operator],
@@ -719,6 +799,64 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn overlays_bitmap_read_permissions_bytes_missing_and_invalid_ids() {
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;
+        let path="/api/sources/s1/overlay/bitmap";
+        for (role,expected) in [("r",403),("s",403),("unknown",401)] {assert_eq!(f.request(role,"GET",path,json!({})).await.0,expected);}
+        let (status,_,bytes)=f.request("o","GET",path,json!({})).await;assert_eq!(status,404);assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],"overlay_not_found");
+        assert_eq!(f.request("o","GET","/api/sources/bad.id/overlay/bitmap",json!({})).await.0,400);
+        f.json("o","POST","/api/sources",json!({"source_id":"s1","alias":"one","endpoint":{"host":"sender"}})).await;
+        assert_eq!(f.request("o","GET",path,json!({})).await.0,404);
+        let mut payload=crate::overlay_store::tests::payload();payload["mode"]=json!("image");payload["enabled"]=json!(false);
+        f.json("o","PUT","/api/sources/s1/overlay",payload.clone()).await;
+        let (status,headers,bytes)=f.request("o","GET",path,json!({})).await;assert_eq!(status,200);assert!(headers.to_lowercase().contains("cache-control: no-store"));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(),json!({"source_id":"s1","width":1,"height":1,"bgra_b64":payload["bgra_b64"]}));
+        for (key,value) in [("preset","purple"),("font_size","xxl"),("font_family","arial"),("text_color","pink"),("orientation","diagonal")] {
+            let mut invalid=payload.clone();invalid["style"][key]=json!(value);assert_eq!(f.request("o","PUT","/api/sources/s1/overlay",invalid).await.0,400);
+        }
+        // The registry requirement also applies to an otherwise valid persisted bitmap.
+        f.app.overlays.put("unregistered",serde_json::from_value(payload.clone()).unwrap()).unwrap();
+        assert_eq!(f.request("o","GET","/api/sources/unregistered/overlay/bitmap",json!({})).await.0,404);
+        for k in ["width","height","bgra_b64"] {payload.as_object_mut().unwrap().remove(k);}
+        payload["mode"]=json!("text");let (status,_,bytes)=f.request("o","PUT","/api/sources/s1/overlay",payload).await;
+        assert_eq!(status,400);assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],"missing_overlay_bitmap");
+        f.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn overlays_operator_contract_previews_cascade_and_restart() {
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;
+        let payload=crate::overlay_store::tests::payload();
+        for role in ["r","s","unknown"] {for (method,path) in [("GET","/api/sources/overlays"),("PUT","/api/sources/s1/overlay"),("DELETE","/api/sources/s1/overlay")] {
+            let status=f.request(role,method,path,payload.clone()).await.0;assert_eq!(status,if role=="unknown" {401} else {403});
+        }}
+        assert_eq!(f.request("o","PUT","/api/sources/s1/overlay",payload.clone()).await.0,404);
+        assert_eq!(f.request("o","DELETE","/api/sources/s1/overlay",json!({})).await.0,404);
+        f.json("o","POST","/api/sources",json!({"source_id":"s1","alias":"one","endpoint":{"host":"sender"}})).await;
+        for (key,value) in [("width",json!(0)),("width",json!(641)),("height",json!(641)),("bgra_b64",json!("!!!!")),("bgra_b64",json!("AB==")),("bgra_b64",json!("AA=="))] {
+            let mut invalid=payload.clone();invalid[key]=value;assert_eq!(f.request("o","PUT","/api/sources/s1/overlay",invalid).await.0,400);
+        }
+        let mut missing=payload.clone();for k in ["width","height","bgra_b64"] {missing.as_object_mut().unwrap().remove(k);}
+        let (status,_,body)=f.request("o","PUT","/api/sources/s1/overlay",missing.clone()).await;assert_eq!(status,400);assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"],"missing_overlay_bitmap");
+        let saved=f.json("o","PUT","/api/sources/s1/overlay",payload.clone()).await;assert_eq!(saved["overlay"]["has_bitmap"],true);
+        let listed=f.json("o","GET","/api/sources/overlays",json!({})).await;assert_eq!(saved["revision"],listed["revision"]);
+        f.json("o","PUT","/api/sources/s1/overlay",missing).await;
+        f.json("o","PUT","/api/layout/draft",parsed(&LayoutSpec::single("s1").unwrap().to_json())).await;
+        f.json("o","POST","/api/layout/apply",json!({})).await;
+        f.app.output_manager.select_tv2_source(Some("s1".into()));
+        for path in ["/api/preview/tv1.bmp","/api/preview/tv2.bmp","/api/preview/source/s1.bmp"] {
+            let (status,_,bytes)=f.request("o","GET",path,json!({})).await;assert_eq!(status,200);
+            // 960x540 top-down BGRA; the 25% width square is 240 pixels high.
+            let offset=54+300*960*4;assert_eq!(&bytes[offset..offset+4],&[0,0,255,255]);
+        }
+        f.server.shutdown().await.unwrap();drop(f);
+        let mut f=Fixture::open(&dir.0).await;assert_eq!(f.app.overlays.snapshot_for_source_preview("s1").len(),1);
+        let deleted=f.json("o","DELETE","/api/sources/s1/overlay",json!({})).await;assert_eq!(deleted["deleted"],true);
+        f.json("o","PUT","/api/sources/s1/overlay",payload).await;
+        f.json("o","DELETE","/api/sources/s1",json!({})).await;
+        assert!(!f.app.overlays.contains("s1"));assert!(!std::fs::read_dir(dir.0.join("overlays")).unwrap().flatten().any(|e|e.file_name().to_string_lossy().ends_with(".bgra")));
+        f.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
     async fn tv3_local_window_routes_enforce_binding_role_and_roundtrip() {
         use crate::local_window::{LocalWindowDriver, SavedPlacement, WindowIdentity};
         #[derive(Default)]
@@ -918,6 +1056,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_program_select_restricted_to_active_tv1_online_sources() {
+        let dir = StateDir::new();
+        let mut f = Fixture::open(&dir.0).await;
+        for id in ["s1", "s2", "s3"] {
+            f.json("o", "POST", "/api/sources", json!({"source_id":id,"alias":id,"endpoint":{"host":"sender"}})).await;
+            if id != "s2" {
+                let connected = f.json("o", "POST", &format!("/api/sources/{id}/connect"), json!({})).await;
+                let sink = f.backend.sink(connected["session_id"].as_u64().unwrap()).unwrap();
+                assert!(sink.push_frame(FrameInput {remote_display:0,width:2,height:2,stride:8,format:PixelFormat::Bgra8,bytes:vec![255;16]}, Instant::now()));
+            }
+        }
+        let mut layout = parsed(&LayoutSpec::quad_2x2(["s1","s2","s1","s2"]).unwrap().to_json());
+        layout["regions"].as_array_mut().unwrap().truncate(2);
+        f.json("o", "PUT", "/api/layout/draft", layout).await;
+        f.json("o", "POST", "/api/layout/apply", json!({})).await;
+        let rotated = f.json("s", "POST", "/api/control/recognition_session/rotate", json!({})).await;
+        let token = rotated["recognition_token"].as_str().unwrap();
+        f.json("o", "POST", "/api/control/arm", json!({})).await;
+        let fence = f.json(token, "GET", "/api/control/fence", json!({})).await;
+        for (id, error) in [("s3", "source_not_in_tv1_layout"), ("s2", "source_offline")] {
+            let (status, _, body) = f.request(token, "POST", "/api/proposals", proposal(&fence,"program",id,json!({"source_id":id}))).await;
+            assert_eq!(status, 400);
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error":error}));
+        }
+        let (status, _, body) = f.request(token, "POST", "/api/proposals", proposal(&fence,"program","auto-s1",json!({"source_id":"s1"}))).await;
+        assert_eq!(status, 200);
+        let original = serde_json::from_slice::<Value>(&body).unwrap();
+        assert_eq!(original["status"], "completed");
+        assert_eq!(f.app.output_manager.tv2_source().as_deref(), Some("s1"));
+        // Remove s1 from active TV1 layout and disconnect it; retrying the same request_id must still replay the prior receipt.
+        let single_s2 = parsed(&LayoutSpec::single("s2").unwrap().to_json());
+        f.json("o", "PUT", "/api/layout/draft", single_s2).await;
+        f.json("o", "POST", "/api/layout/apply", json!({})).await;
+        f.json("o", "POST", "/api/sources/s1/disconnect", json!({})).await;
+        let (status, _, body) = f.request(token, "POST", "/api/proposals", proposal(&fence,"program","auto-s1",json!({"source_id":"s1"}))).await;
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), original);
+        // Reusing request_id with a different payload must still return 409 conflict.
+        let (status, _, _) = f.request(token, "POST", "/api/proposals", proposal(&fence,"program","auto-s1",json!({"source_id":"s3"}))).await;
+        assert_eq!(status, 409);
+        let (status, _, body) = f.request("o", "POST", "/api/program/select", json!({"request_id":"manual-s3","source_id":"s3"})).await;
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["status"], "completed");
+        f.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
     async fn four_source_layout_program_ir_previews_and_restart() {
         let dir = StateDir::new();
         let mut f = Fixture::open(&dir.0).await;
@@ -998,5 +1182,33 @@ mod tests {
         assert_ne!(status["boot_epoch"], armed["boot_epoch"]);
         assert_eq!(reopened.backend.start_count(), 0, "restoration must not reconnect receivers");
         reopened.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn preview_accepts_gzip_header_parsing_and_compression() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let mut h = http::HeaderMap::new();
+        assert!(!accepts_gzip(&h));
+        h.insert(ACCEPT_ENCODING, "deflate, br".parse().unwrap());
+        assert!(!accepts_gzip(&h));
+        h.insert(ACCEPT_ENCODING, "gzip;q=0".parse().unwrap());
+        assert!(!accepts_gzip(&h));
+        h.insert(ACCEPT_ENCODING, "br, GZIP; q=0.8".parse().unwrap());
+        assert!(accepts_gzip(&h));
+
+        let dir = StateDir::new();
+        let mut f = Fixture::open(&dir.0).await;
+        let plain = f.app.preview("/api/preview/tv1.bmp", false);
+        let gz = f.app.preview("/api/preview/tv1.bmp", true);
+        assert_eq!(plain.status, 200);
+        assert_eq!(gz.status, 200);
+        assert!(gz.headers.iter().any(|(k, v)| k == "Content-Encoding" && v == "gzip"));
+        assert!(gz.headers.iter().any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+        assert!(gz.headers.iter().any(|(k, v)| k == "Vary" && v == "Accept-Encoding"));
+        assert!(gz.body.len() < plain.body.len());
+        let mut decoded = Vec::new();
+        GzDecoder::new(&gz.body[..]).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, plain.body);
+        f.server.shutdown().await.unwrap();
     }
 }

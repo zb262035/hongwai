@@ -58,6 +58,7 @@ impl PartialEq for RegionCacheKey {
 impl Eq for RegionCacheKey {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RenderKey {
+    overlay_revision: u64,
     bounds: OutputRect,
     spec_key: SpecKey,
     region_states: Vec<RegionCacheKey>,
@@ -72,6 +73,7 @@ fn render_canvas(
     spec: &LayoutSpec,
     pool: &crate::session_pool::SessionPoolInner,
     now: Instant,
+    overlays: &crate::overlay_store::OverlayStore,
 ) -> Result<Arc<CanvasBuffer>, CompositorError> {
     let mut sources = BTreeMap::new();
     let region_states = spec.regions.iter().map(|region| {
@@ -91,12 +93,13 @@ fn render_canvas(
         SpecKey::Layout(revision) => *revision,
         SpecKey::Program(_) => 0,
     };
-    let key = RenderKey { bounds, spec_key, region_states };
+    let (overlay_revision, overlays_map)=overlays.snapshot_for_role(role);
+    let key = RenderKey { overlay_revision, bounds, spec_key, region_states };
     if let Some((cached_key, cached)) = cache.get(&role) {
         if cached_key == &key { return Ok(cached.clone()); }
     }
     let config = CompositorConfig { scale_mode: ScaleMode::Bilinear, ..Default::default() };
-    let report = Compositor::compose_layout(bounds.width, bounds.height, spec, revision, &sources, &config)?;
+    let report = Compositor::compose_layout_with_overlays(bounds.width, bounds.height, spec, revision, &sources, &config, &overlays_map)?;
     let canvas = Arc::new(report.canvas);
     cache.insert(role, (key, canvas.clone()));
     Ok(canvas)
@@ -111,7 +114,7 @@ pub struct OutputController {
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 impl OutputController {
-    pub fn start(layout:Arc<LayoutManager>, outputs:Arc<OutputManager>, pool:Arc<crate::session_pool::SessionPoolInner>, enumerate:OutputEnumerator, config:OutputControllerConfig) -> std::io::Result<Self> {
+    pub fn start(overlays:Arc<crate::overlay_store::OverlayStore>, layout:Arc<LayoutManager>, outputs:Arc<OutputManager>, pool:Arc<crate::session_pool::SessionPoolInner>, enumerate:OutputEnumerator, config:OutputControllerConfig) -> std::io::Result<Self> {
         if config.frame_interval.is_zero() || config.topology_poll_interval.is_zero() { return Err(std::io::Error::other("invalid_output_interval")); }
         let signal=Arc::new((Mutex::new(Signal::default()),Condvar::new()));
         let status=Arc::new(Mutex::new(BTreeMap::new()));
@@ -167,7 +170,7 @@ impl OutputController {
                                     .unwrap_or(LayoutSpec{name:"waiting".into(),regions:vec![]});
                                 (SpecKey::Program(source),spec)
                             };
-                            match render_canvas(&mut cache,role,p.bounds,spec_key,&spec,&pool,now) {
+                            match render_canvas(&mut cache,role,p.bounds,spec_key,&spec,&pool,now,&overlays) {
                                 Ok(cached)=>if w.present(cached.clone()).is_err() {error=Some("output_present_failed".into());},
                                 Err(_)=>error=Some("output_compose_failed".into()),
                             }
@@ -219,7 +222,22 @@ mod tests {
         loop {let s=c.status_json();if predicate(&s) {return s;}assert!(Instant::now()<deadline,"{s}");thread::sleep(Duration::from_millis(10));}
     }
     #[test]
+    fn overlay_revision_invalidates_static_canvas_and_preserves_cache_hits() {
+        let d=crate::overlay_store::tests::Dir::new();let overlays=crate::overlay_store::OverlayStore::open(&d.0);
+        let pool=SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),Arc::new(MockReceiverBackend::default()),None);
+        let spec=LayoutSpec::single("camera").unwrap();let bounds=OutputRect{x:0,y:0,width:20,height:12};let mut cache=CanvasCache::new();let now=Instant::now();
+        for role in [OutputRole::Tv1Layout,OutputRole::Tv2Program] {
+            let a=render_canvas(&mut cache,role,bounds,SpecKey::Layout(1),&spec,&pool.inner,now,&overlays).unwrap();
+            let same=render_canvas(&mut cache,role,bounds,SpecKey::Layout(1),&spec,&pool.inner,now,&overlays).unwrap();assert!(Arc::ptr_eq(&a,&same));
+            overlays.put("camera",serde_json::from_value(crate::overlay_store::tests::payload()).unwrap()).unwrap();
+            let b=render_canvas(&mut cache,role,bounds,SpecKey::Layout(1),&spec,&pool.inner,now,&overlays).unwrap();assert!(!Arc::ptr_eq(&a,&b));assert_eq!(b.pixel_at(0,7),[0,0,255,255]);
+            let same=render_canvas(&mut cache,role,bounds,SpecKey::Layout(1),&spec,&pool.inner,now,&overlays).unwrap();assert!(Arc::ptr_eq(&b,&same));
+            overlays.remove("camera").unwrap();
+        }
+    }
+    #[test]
     fn bilinear_static_frames_are_cached_until_disconnected() {
+        let d=crate::overlay_store::tests::Dir::new();let overlays=crate::overlay_store::OverlayStore::open(&d.0);
         let registry=Arc::new(SourceRegistry::default());
         let frames=Arc::new(FrameDistributor::new());
         let backend=Arc::new(MockReceiverBackend::default());
@@ -249,11 +267,11 @@ mod tests {
             } else {
                 SpecKey::Program(Some("camera".into()))
             };
-            let first=render_canvas(&mut cache,role,bounds,key.clone(),&spec,&pool.inner,now).unwrap();
+            let first=render_canvas(&mut cache,role,bounds,key.clone(),&spec,&pool.inner,now,&overlays).unwrap();
             // The center is interpolated; nearest-neighbor would be white.
             assert_eq!(first.pixel_at(1,1),[128,128,128,255]);
             assert_eq!(registry.snapshot("camera",later).unwrap().status,SourceStatus::Receiving);
-            let retained=render_canvas(&mut cache,role,bounds,key.clone(),&spec,&pool.inner,later).unwrap();
+            let retained=render_canvas(&mut cache,role,bounds,key.clone(),&spec,&pool.inner,later,&overlays).unwrap();
             assert!(Arc::ptr_eq(&first,&retained));
             assert_eq!(cache[&role].0.region_states.iter().map(|r| (r.source_id.as_str(),r.state_tag,r.frame_seq)).collect::<Vec<_>>(),vec![("camera",1,1)]);
 
@@ -261,12 +279,12 @@ mod tests {
                 SpecKey::Layout(revision)=>SpecKey::Layout(revision+1),
                 SpecKey::Program(_)=>SpecKey::Program(None),
             };
-            let changed=render_canvas(&mut cache,role,bounds,changed_key,&spec,&pool.inner,later).unwrap();
+            let changed=render_canvas(&mut cache,role,bounds,changed_key,&spec,&pool.inner,later,&overlays).unwrap();
             assert!(!Arc::ptr_eq(&retained,&changed));
             let moved=OutputRect {x:1,..bounds};
-            let resized=render_canvas(&mut cache,role,moved,key.clone(),&spec,&pool.inner,later).unwrap();
+            let resized=render_canvas(&mut cache,role,moved,key.clone(),&spec,&pool.inner,later,&overlays).unwrap();
             assert!(!Arc::ptr_eq(&changed,&resized));
-            let restored=render_canvas(&mut cache,role,bounds,key,&spec,&pool.inner,later).unwrap();
+            let restored=render_canvas(&mut cache,role,bounds,key,&spec,&pool.inner,later,&overlays).unwrap();
             assert!(!Arc::ptr_eq(&resized,&restored));
         }
         assert!(sink.push_frame(FrameInput {
@@ -275,7 +293,7 @@ mod tests {
         },later));
         for role in [OutputRole::Tv1Layout,OutputRole::Tv2Program] {
             let (old_key,old_canvas)=cache[&role].clone();
-            let updated=render_canvas(&mut cache,role,bounds,old_key.spec_key,&spec,&pool.inner,later).unwrap();
+            let updated=render_canvas(&mut cache,role,bounds,old_key.spec_key,&spec,&pool.inner,later,&overlays).unwrap();
             assert!(!Arc::ptr_eq(&old_canvas,&updated));
             assert_eq!(updated.pixel_at(1,1),[255;4]);
             assert_eq!(cache[&role].0.region_states.iter().map(|r| (r.source_id.as_str(),r.state_tag,r.frame_seq)).collect::<Vec<_>>(),vec![("camera",1,2)]);
@@ -285,17 +303,17 @@ mod tests {
         for role in [OutputRole::Tv1Layout,OutputRole::Tv2Program] {
             let (live_key,live)=cache[&role].clone();
             // Disconnect and the latest frame have exactly the same Instant.
-            let stale=render_canvas(&mut cache,role,bounds,live_key.spec_key.clone(),&spec,&pool.inner,later).unwrap();
+            let stale=render_canvas(&mut cache,role,bounds,live_key.spec_key.clone(),&spec,&pool.inner,later,&overlays).unwrap();
             assert!(!Arc::ptr_eq(&live,&stale));
             assert_eq!(cache[&role].0.region_states.iter().map(|r| (r.source_id.as_str(),r.state_tag,r.frame_seq)).collect::<Vec<_>>(),vec![("camera",2,2)]);
             assert_eq!(stale.pixel_at(1,1),CompositorConfig::default().stale_bgra);
-            let retained=render_canvas(&mut cache,role,bounds,live_key.spec_key,&spec,&pool.inner,later+Duration::from_secs(1)).unwrap();
+            let retained=render_canvas(&mut cache,role,bounds,live_key.spec_key,&spec,&pool.inner,later+Duration::from_secs(1),&overlays).unwrap();
             assert!(Arc::ptr_eq(&stale,&retained));
         }
         registry.unregister("camera").unwrap();
         for role in [OutputRole::Tv1Layout,OutputRole::Tv2Program] {
             let (stale_key,stale)=cache[&role].clone();
-            let waiting=render_canvas(&mut cache,role,bounds,stale_key.spec_key,&spec,&pool.inner,later).unwrap();
+            let waiting=render_canvas(&mut cache,role,bounds,stale_key.spec_key,&spec,&pool.inner,later,&overlays).unwrap();
             assert!(!Arc::ptr_eq(&stale,&waiting));
             assert_eq!(cache[&role].0.region_states.iter().map(|r| (r.source_id.as_str(),r.state_tag,r.frame_seq)).collect::<Vec<_>>(),vec![("camera",0,0)]);
             assert_eq!(waiting.pixel_at(1,1),CompositorConfig::default().waiting_bgra);
@@ -304,6 +322,7 @@ mod tests {
 
     #[test]
     fn recreated_source_with_same_sequence_invalidates_canvas_cache() {
+        let d=crate::overlay_store::tests::Dir::new();let overlays=crate::overlay_store::OverlayStore::open(&d.0);
         let registry=Arc::new(SourceRegistry::default());
         let frames=Arc::new(FrameDistributor::new());
         let backend=Arc::new(MockReceiverBackend::default());
@@ -320,7 +339,7 @@ mod tests {
         let mut cache=CanvasCache::new();
         let role=OutputRole::Tv2Program;
         let key=SpecKey::Program(Some("camera".into()));
-        let first=render_canvas(&mut cache,role,bounds,key.clone(),&spec,&pool.inner,now).unwrap();
+        let first=render_canvas(&mut cache,role,bounds,key.clone(),&spec,&pool.inner,now,&overlays).unwrap();
         assert_eq!(first.pixel_at(0,0),[0,0,255,255]);
         assert_eq!(cache[&role].0.region_states[0].frame_seq,1);
         pool.disconnect("camera","test").unwrap();
@@ -332,7 +351,7 @@ mod tests {
             remote_display:0,width:1,height:1,stride:4,format:PixelFormat::Bgra8,bytes:vec![0,255,0,255],
         },now));
         // No intermediate render: the cache still retains the old frame at seq 1.
-        let recreated=render_canvas(&mut cache,role,bounds,key,&spec,&pool.inner,now).unwrap();
+        let recreated=render_canvas(&mut cache,role,bounds,key,&spec,&pool.inner,now,&overlays).unwrap();
         assert_eq!(cache[&role].0.region_states[0].frame_seq,1);
         assert!(!Arc::ptr_eq(&first,&recreated));
         assert_eq!(recreated.pixel_at(0,0),[0,255,0,255]);
@@ -340,6 +359,7 @@ mod tests {
 
     #[test]
     fn hidden_windows_compose_hotplug_resize_and_join() {
+        let d=crate::overlay_store::tests::Dir::new();let overlays=Arc::new(crate::overlay_store::OverlayStore::open(&d.0));
         let backend=Arc::new(MockReceiverBackend::default());
         let frames=Arc::new(FrameDistributor::new());
         let pool=SessionPool::new(Arc::new(SourceRegistry::default()),frames.clone(),backend.clone(),None);
@@ -351,7 +371,7 @@ mod tests {
         let outputs=Arc::new(OutputManager::default());
         outputs.bind(OutputRole::Tv1Layout,&output(1),"TV1").unwrap();outputs.bind(OutputRole::Tv2Program,&output(2),"TV2").unwrap();outputs.select_tv2_source(Some("camera".into()));
         let topology=Arc::new(Mutex::new(vec![output(1),output(2)]));let t=topology.clone();
-        let c=OutputController::start(layout,outputs.clone(),pool.inner.clone(),Arc::new(move||Ok(t.lock().unwrap().clone())),OutputControllerConfig{mode:OutputWindowMode::Hidden,frame_interval:Duration::from_millis(10),topology_poll_interval:Duration::from_millis(50),..Default::default()}).unwrap();
+        let c=OutputController::start(overlays,layout,outputs.clone(),pool.inner.clone(),Arc::new(move||Ok(t.lock().unwrap().clone())),OutputControllerConfig{mode:OutputWindowMode::Hidden,frame_interval:Duration::from_millis(10),topology_poll_interval:Duration::from_millis(50),..Default::default()}).unwrap();
         let live=wait(&c,|s|["tv1_layout","tv2_program"].iter().all(|r|s["roles"][r]["frames_presented"].as_u64().unwrap_or(0)>=1));
         for role in ["tv1_layout","tv2_program"] {let s=&live["roles"][role];assert_eq!(s["window_open"],true);assert_eq!(s["binding_state"],"active");assert!(matches!(s["presenter_backend"].as_str(),Some("d3d11-bgra"|"gdi-dib")));assert_eq!(s["last_error"],Value::Null);}
         topology.lock().unwrap().remove(0);c.reconcile_now();

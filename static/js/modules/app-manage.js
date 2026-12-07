@@ -852,78 +852,7 @@ async function loadAllPrompts() {
     }
 }
 
-// --- COM 口 ---
-async function refreshComPorts(showAll = false) {
-    try {
-        const url = showAll ? '/api/com_ports_all' : '/api/com_ports';
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const select = document.getElementById('com-select');
-        if (!select) return;
-        select.innerHTML = '';
-
-        const ports = showAll
-            ? (data.ports || []).map(p => p.device)
-            : (data.ports || []);
-
-        if (ports.length === 0) {
-            const opt = document.createElement('option');
-            opt.value = '';
-            opt.innerText = showAll ? '无可用COM口' : '未检测到红外设备，点击"全部"查看';
-            select.appendChild(opt);
-        } else {
-            ports.forEach(port => {
-                const opt = document.createElement('option');
-                opt.value = port;
-                opt.innerText = port;
-                select.appendChild(opt);
-            });
-        }
-
-        if (data.status) {
-            updateComStatus(data.status);
-        }
-    } catch (e) {
-        console.error('Failed to load COM ports:', e);
-        const select = document.getElementById('com-select');
-        if (select) select.innerHTML = '<option value="">加载失败</option>';
-    }
-}
-
-function updateComStatus(status) {
-    const el = document.getElementById('com-status');
-    if (!el) return;
-    if (status.is_bound) {
-        el.innerText = `已连接: ${status.current_port}`;
-        el.style.color = 'var(--success)';
-    } else {
-        el.innerText = '未连接';
-        el.style.color = 'var(--text-tertiary)';
-    }
-}
-
-async function bindCom() {
-    const port = document.getElementById('com-select').value;
-    if (!port) return showToast('请选择COM口', 'warn');
-    const res = await post('/api/bind_com', { port });
-    if (res.status === 'success') {
-        updateComStatus({ is_bound: true, current_port: port });
-        refreshComPorts();
-    } else {
-        showToast(res.error || res.message || '绑定失败', 'error');
-    }
-}
-
-async function unbindCom() {
-    const res = await post('/api/unbind_com', {});
-    if (res.status === 'success') {
-        updateComStatus({ is_bound: false, current_port: null });
-        refreshComPorts();
-    }
-}
-
-// --- 用户管理 ---
+// --- 讲者管理 ---
 async function loadUsers() {
     const select = document.getElementById('user-select');
     if (!select) return;
@@ -1028,7 +957,7 @@ async function loadVpMatrix() {
         const sm = document.getElementById('vp-stat-model');
         if (su) su.innerText = users.length;
         if (st2) st2.innerText = total;
-        if (sm) sm.innerText = VP_MODEL_NAMES[currentModel] || currentModel;
+        if (sm) sm.innerText = VP_MODEL_NAMES[currentModel] || currentModel || '主声纹模型';
     } catch (e) {
         console.error('Failed to load voiceprint matrix:', e);
         tbody.innerHTML = '<tr><td colspan="5">加载失败</td></tr>';
@@ -1079,7 +1008,7 @@ async function deleteUser() {
     }
 }
 
-// 改名: 声纹文件/提示词/红外绑定/PPT绑定/演示台词随用户名一并迁移
+// 改名: 声纹文件/提示词/PPT绑定/演示台词随用户名一并迁移
 async function renameUser() {
     const username = document.getElementById('user-select').value;
     if (!username) { showToast('请先选择用户', 'warn'); return; }
@@ -1120,161 +1049,41 @@ function loadUserContext() {
     loadVoiceprintStatus();
 }
 
-// --- 提示词与红外编码（可编辑表格） ---
-// 每行: 提示词 | 红外编码(行内可改) | 保存 / 测试 / 删除
-// 后端 bind_ir_code 是 UPSERT 语义，重复绑定即编辑，无需先删后绑
-let _promptIrRows = [];  // [{prompt, irCode}]
-
-async function loadPrompts() { loadPromptIrTable(); }  // 兼容旧调用名
-
+// --- 讲者 TV2 切屏口令 ---
+let _promptIrRows = [];
+async function loadPrompts() { return loadPromptIrTable(); }
 async function loadPromptIrTable() {
     const tbody = document.querySelector('#prompt-ir-table tbody');
     if (!tbody) return;
     if (!currentUser) {
-        tbody.innerHTML = '<tr><td colspan="3">请先选择用户</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="2">请先选择讲者</td></tr>';
         return;
     }
-    tbody.innerHTML = '<tr><td colspan="3">加载中...</td></tr>';
     try {
-        const [promptsRes, irRes] = await Promise.all([
-            fetch(`/api/prompts/${currentUser}`).then(r => r.json()),
-            fetch(`/api/ir_codes/${currentUser}`).then(r => r.json()),
-        ]);
-        const prompts = promptsRes.prompts || [];
-        const irCodes = irRes.ir_codes || {};
-        // irCode 不再直接显示在表格里，通过 查看/编辑 按钮访问
-        _promptIrRows = prompts.map(p => ({
-            prompt: p, irCode: irCodes[p] || '', editing: false, expanded: false
-        }));
+        const res = await getJSON(`/api/prompts/${encodeURIComponent(currentUser)}`);
+        _promptIrRows = ((res && res.prompts) || []).map(prompt => ({prompt}));
         renderPromptIrTable();
     } catch (e) {
-        console.error('Failed to load prompt IR table:', e);
-        tbody.innerHTML = '<tr><td colspan="3">加载失败</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="2">加载失败</td></tr>';
     }
 }
-
 function renderPromptIrTable() {
     const tbody = document.querySelector('#prompt-ir-table tbody');
     if (!tbody) return;
-    if (!_promptIrRows.length) {
-        tbody.innerHTML = '<tr><td colspan="3">暂无提示词，请在上方添加</td></tr>';
-        return;
-    }
     tbody.innerHTML = '';
+    if (!_promptIrRows.length) {
+        tbody.innerHTML = '<tr><td colspan="2">暂无切屏口令，请在上方添加</td></tr>';
+    }
     _promptIrRows.forEach((row, i) => {
-        const bytes = row.irCode ? row.irCode.replace(/\s/g, '').length / 2 : 0;
         const tr = document.createElement('tr');
-
-        // 红外码列：默认只显示绑定状态，不显示码本身
-        let irCell;
-        if (row.editing) {
-            irCell = `<input type="text" id="ir-edit-input" value="${escapeHtml(row.irCode)}" ` +
-                     `placeholder="粘贴或输入 HEX 编码" style="width:100%">`;
-        } else {
-            irCell = bytes
-                ? `<span style="color:var(--success)">● 已绑定（${bytes} 字节）</span>`
-                : `<span style="color:var(--warn)">○ 未绑定</span>`;
-        }
-
-        // 操作列：编辑态显示 保存/取消；常规态显示 查看/编辑/测试/删除
-        let actions;
-        if (row.editing) {
-            actions =
-                `<button onclick="saveIrCode(${i})" class="primary">保存</button> ` +
-                `<button onclick="cancelIrEdit(${i})" class="secondary">取消</button>`;
-        } else {
-            actions =
-                `<button onclick="viewIrCode(${i})" class="secondary" ${bytes ? '' : 'disabled'}>查看</button> ` +
-                `<button onclick="editIrCode(${i})">编辑</button> ` +
-                `<button onclick="testIrForRow(${i})" class="secondary" ${bytes ? '' : 'disabled'}>测试</button> ` +
-                `<button onclick="deletePromptByIndex(${i})" class="danger" title="删除提示词">✕</button>`;
-        }
-
-        tr.innerHTML =
-            `<td><strong>${escapeHtml(row.prompt)}</strong></td>` +
-            `<td style="min-width:180px">${irCell}</td>` +
-            `<td style="white-space:nowrap">${actions}</td>`;
+        tr.innerHTML = `<td><strong>${escapeHtml(row.prompt)}</strong></td><td><button onclick="deletePromptByIndex(${i})" class="danger">删除口令</button></td>`;
         tbody.appendChild(tr);
-
-        // 查看态：在下方展开一行显示完整编码
-        if (row.expanded && row.irCode) {
-            const detail = document.createElement('tr');
-            const pretty = row.irCode.replace(/\s/g, '').replace(/(..)/g, '$1 ').trim();
-            detail.innerHTML =
-                `<td colspan="3" style="background:rgba(59,130,246,.05)">` +
-                `<div style="font-size:0.8rem;color:var(--text-secondary,#888);margin-bottom:4px">` +
-                `共 ${bytes} 字节（点击「查看」收起）</div>` +
-                `<div style="max-height:120px;overflow:auto;word-break:break-all;` +
-                `font-family:monospace;font-size:0.8rem;user-select:all">${escapeHtml(pretty)}</div>` +
-                `</td>`;
-            tbody.appendChild(detail);
-        }
     });
 }
-
-// 查看：展开/收起完整编码
-function viewIrCode(i) {
-    const row = _promptIrRows[i];
-    if (!row) return;
-    row.expanded = !row.expanded;
-    renderPromptIrTable();
-}
-
-// 编辑：进入编辑态（同时只允许一行编辑）
-function editIrCode(i) {
-    _promptIrRows.forEach(r => { r.editing = false; r.expanded = false; });
-    if (_promptIrRows[i]) _promptIrRows[i].editing = true;
-    renderPromptIrTable();
-    document.getElementById('ir-edit-input')?.focus();
-}
-
-function cancelIrEdit(i) {
-    if (_promptIrRows[i]) _promptIrRows[i].editing = false;
-    renderPromptIrTable();
-}
-
 function deletePromptByIndex(i) {
     const row = _promptIrRows[i];
     if (row) deletePrompt(row.prompt);
 }
-
-async function saveIrCode(idx) {
-    const row = _promptIrRows[idx];
-    if (!row || !currentUser) return;
-    const input = document.getElementById('ir-edit-input');
-    const code = input ? input.value.trim() : '';
-    if (!code) return showToast('请填写红外编码', 'warn');
-    try {
-        const res = await post('/api/bind_ir_code', {
-            username: currentUser, prompt: row.prompt, ir_code: code
-        });
-        if (res.status === 'success') {
-            await loadPromptIrTable();  // 重新加载（显示新的绑定状态）
-            showToast(`「${row.prompt}」红外编码已保存`, 'success', 3000);
-        } else {
-            showToast('保存失败: ' + (res.error || res.detail || '未知错误'), 'error');
-        }
-    } catch (e) {
-        showToast('保存失败: ' + e.message, 'error');
-    }
-}
-
-async function testIrForRow(idx) {
-    const row = _promptIrRows[idx];
-    if (!row || !row.irCode) return;
-    try {
-        const res = await post('/api/test_ir', { ir_code: row.irCode });
-        if (res.status !== 'success') {
-            showToast('发送失败: ' + (res.error || res.detail || '请确认已绑定 COM 口'), 'error');
-        } else {
-            showToast(`已发射「${row.prompt}」的编码 (${row.irCode.replace(/\s/g,'').length/2} 字节)`, 'success', 3000);
-        }
-    } catch (e) {
-        showToast('发送失败: ' + e.message, 'error');
-    }
-}
-
-// --- 提示词（渲染逻辑见 loadPromptIrTable） ---
 
 async function addPrompt() {
     if (!currentUser) {
@@ -1299,7 +1108,7 @@ async function addPrompt() {
 
 async function deletePrompt(prompt) {
     if (!currentUser) return;
-    if (!confirm(`确定删除提示词「${prompt}」？\n关联的红外码绑定也会一并删除。`)) return;
+    if (!confirm(`确定删除提示词「${prompt}」？\n该讲者将不再使用此切屏口令。`)) return;
     try {
         const res = await post('/api/delete_prompt', { username: currentUser, prompt });
         if (res.status === 'success') {
@@ -1313,3 +1122,577 @@ async function deletePrompt(prompt) {
     }
 }
 
+
+// Voice-to-Director controls: same-origin cookie authentication via fetch.
+async function loadSpeakerVideoState() {
+    if (!document.getElementById('director-voice-card')) return;
+    try {
+        const [state, users] = await Promise.all([
+            speakerVideoRequest('/api/speaker_video/bindings', 'GET'),
+            speakerVideoRequest('/api/users', 'GET')
+        ]);
+        document.getElementById('sv-mode').value = state.mode;
+        document.getElementById('tv3-speaker-gate-cb').checked = !!state.tv3_speaker_gate;
+        const select = document.getElementById('sv-username');
+        const previous = select.value;
+        select.replaceChildren();
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = users.users.length ? '请选择说话人' : '请先注册用户';
+        select.appendChild(placeholder);
+        users.users.forEach(username => {
+            const option = document.createElement('option');
+            option.value = username;
+            option.textContent = username;
+            select.appendChild(option);
+        });
+        select.value = previous;
+        const body = document.getElementById('sv-bindings-body');
+        body.replaceChildren();
+        (state.bindings || []).forEach(binding => {
+            const row = document.createElement('tr');
+            [binding.username, binding.source_id, binding.enabled ? '启用' : '停用'].forEach(value => {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                row.appendChild(cell);
+            });
+            const actions = document.createElement('td');
+            const button = document.createElement('button');
+            button.className = 'danger';
+            button.textContent = '删除';
+            button.addEventListener('click', () => deleteSpeakerVideoBinding(binding.username));
+            actions.appendChild(button);
+            row.appendChild(actions);
+            body.appendChild(row);
+        });
+        const modes = {off: '关闭', shadow: '影子测试（仅记日志）', live: '正式自动切 TV2'};
+        const currentSpeaker = state.tracker?.current_speaker || '';
+        document.getElementById('sv-tracker-status').textContent =
+            `当前确认说话人：${currentSpeaker || '暂无'} · TV2 模式：${modes[state.mode] || state.mode}`;
+        document.querySelectorAll('.mode-seg-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.mode === state.mode);
+        });
+        const heroSp = document.getElementById('hero-current-speaker');
+        if (heroSp) {
+            heroSp.textContent = currentSpeaker ? `🎙 当前确认说话人：${currentSpeaker}` : '🎙 当前确认说话人：暂无';
+            heroSp.classList.toggle('active', !!currentSpeaker);
+        }
+        const step2Text = document.getElementById('step2-text');
+        const step2Pill = document.getElementById('step2-pill');
+        if (step2Text) {
+            const shortMode = {off: 'TV2 关闭', shadow: 'TV2 影子测试', live: 'TV2 自动切屏'}[state.mode] || state.mode;
+            step2Text.textContent = `${shortMode}${state.tv3_speaker_gate ? ' · TV3声纹门控' : ''}`;
+        }
+        if (step2Pill) {
+            step2Pill.classList.toggle('ready', state.mode !== 'off' || !!state.tv3_speaker_gate);
+        }
+    } catch (e) {
+        document.getElementById('sv-tracker-status').textContent = '联动状态加载失败，请刷新重试';
+        showToast('加载失败: ' + e.message, 'error');
+    }
+}
+
+async function speakerVideoRequest(url, method, data) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+        const options = {
+            method,
+            credentials: 'same-origin',
+            cache: 'no-store',
+            signal: controller.signal
+        };
+        if (data !== undefined) {
+            options.headers = {'Content-Type': 'application/json'};
+            options.body = JSON.stringify(data);
+        }
+        const response = await fetch(url, options);
+        if (response.status === 401) {
+            if (typeof window !== 'undefined' && window.location && typeof window.location.assign === 'function') {
+                window.location.assign('/auth');
+            }
+            throw new Error('登录已失效，请重新输入控制令牌');
+        }
+        let result = {};
+        try { result = await response.json(); } catch (_) {}
+        if (!response.ok) throw new Error(result.error || result.detail || result.message || `HTTP ${response.status}`);
+        return result;
+    } finally { clearTimeout(timer); }
+}
+
+async function saveAutoVideoMode() {
+    try {
+        await speakerVideoRequest('/api/speaker_video/mode', 'PUT', {mode: document.getElementById('sv-mode').value});
+        await loadSpeakerVideoState();
+    } catch (e) { showToast('保存失败: ' + e.message, 'error'); }
+}
+
+async function setAutoVideoModeQuick(mode) {
+    const sel = document.getElementById('sv-mode');
+    if (sel) sel.value = mode;
+    document.querySelectorAll('.mode-seg-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mode === mode);
+    });
+    try {
+        await speakerVideoRequest('/api/speaker_video/mode', 'PUT', {mode});
+        const labels = {off: '已关闭 TV2 自动切屏', shadow: '已切换为影子测试（仅记日志）', live: '已开启正式自动切 TV2'};
+        showToast(labels[mode] || '已更新模式', 'success');
+        await loadSpeakerVideoState();
+    } catch (e) {
+        showToast('切换模式失败: ' + e.message, 'error');
+        await loadSpeakerVideoState();
+    }
+}
+
+function openDirectorConsole() {
+    const proto = location.protocol === 'https:' ? 'https:' : 'http:';
+    window.open(`${proto}//${location.hostname}:35890/director.html`, '_blank');
+}
+
+function toggleAudioTrackForm(forceOpen) {
+    const drawer = document.getElementById('mt-form-drawer');
+    if (!drawer) return;
+    drawer.hidden = typeof forceOpen === 'boolean' ? !forceOpen : !drawer.hidden;
+}
+
+async function toggleTv3SpeakerGate() {
+    const cb = document.getElementById('tv3-speaker-gate-cb');
+    const enabled = cb.checked;
+    cb.disabled = true;
+    try {
+        await speakerVideoRequest('/api/presentation/voice_gate', 'PUT', {enabled});
+        await loadSpeakerVideoState();
+    } catch (e) {
+        cb.checked = !enabled;
+        showToast('保存失败: ' + e.message, 'error');
+    } finally { cb.disabled = false; }
+}
+
+async function saveSpeakerVideoBinding() {
+    const username = document.getElementById('sv-username').value.trim();
+    const sourceId = document.getElementById('sv-source-id').value.trim();
+    const enabled = document.getElementById('sv-enabled').checked;
+    if (!username || !sourceId) return showToast('请选择说话人并填写视频源 ID', 'warn');
+    try {
+        await speakerVideoRequest(`/api/speaker_video/bindings/${encodeURIComponent(username)}`, 'PUT', {source_id: sourceId, enabled});
+        await loadSpeakerVideoState();
+    } catch (e) { showToast('保存失败: ' + e.message, 'error'); }
+}
+
+async function deleteSpeakerVideoBinding(username) {
+    try {
+        await speakerVideoRequest(`/api/speaker_video/bindings/${encodeURIComponent(username)}`, 'DELETE');
+        await loadSpeakerVideoState();
+    } catch (e) { showToast('删除失败: ' + e.message, 'error'); }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    if (document.getElementById('director-voice-card')) loadSpeakerVideoState();
+    if (document.getElementById('audio-tracks-card')) {
+        refreshAudioTrackDevices(false);
+        loadAudioTracks();
+        if (typeof trackedSetInterval === 'function') {
+            trackedSetInterval(() => {
+                if (!document.hidden && document.getElementById('audio-tracks-card')) {
+                    refreshAudioTrackStatusesOnly();
+                }
+            }, 1500);
+        }
+    }
+});
+
+// --- Open Multi-Track Audio Input UI ---
+let _audioTrackDevices = [];
+let _audioTrackState = {tracks: [], statuses: [], available_adapters: ['sounddevice', 'browser'], bleed_config: null};
+let _audioTrackUsers = [];
+
+function onAudioTrackAdapterChange() {
+    const adapter = document.getElementById('mt-adapter')?.value || 'sounddevice';
+    const isLocal = adapter === 'sounddevice';
+    const devSel = document.getElementById('mt-device-select');
+    const chSel = document.getElementById('mt-channel-mode');
+    if (devSel) devSel.disabled = !isLocal;
+    if (chSel) chSel.disabled = !isLocal;
+}
+
+async function refreshAudioTrackDevices(forceRefresh = false) {
+    const sel = document.getElementById('mt-device-select');
+    if (!sel) return;
+    try {
+        const data = await speakerVideoRequest(`/api/audio_tracks/devices?refresh=${forceRefresh ? 'true' : 'false'}`, 'GET');
+        _audioTrackDevices = data.devices || [];
+        const previous = sel.value;
+        sel.replaceChildren();
+        const defOpt = document.createElement('option');
+        defOpt.value = '';
+        defOpt.textContent = _audioTrackDevices.length ? '系统默认麦克风' : '未检测到输入设备';
+        sel.appendChild(defOpt);
+        _audioTrackDevices.forEach(d => {
+            const opt = document.createElement('option');
+            opt.value = JSON.stringify({name: d.name, hostapi: d.hostapi, index: d.index});
+            opt.textContent = `${d.name} · ${d.max_input_channels}ch · ${Math.round(d.default_samplerate / 1000)}kHz · ${d.hostapi}`;
+            sel.appendChild(opt);
+        });
+        if (previous) sel.value = previous;
+    } catch (e) {
+        showToast('扫描音频设备失败: ' + e.message, 'error');
+    }
+}
+
+function renderAudioTrackCandidates(selected = []) {
+    const box = document.getElementById('mt-candidates');
+    if (!box) return;
+    const picked = new Set(selected);
+    box.replaceChildren();
+    if (!_audioTrackUsers.length) {
+        const span = document.createElement('span');
+        span.textContent = '暂无已注册用户（默认全局声纹）';
+        box.appendChild(span);
+        return;
+    }
+    _audioTrackUsers.forEach(username => {
+        const label = document.createElement('label');
+        label.style.display = 'inline-flex';
+        label.style.alignItems = 'center';
+        label.style.gap = '4px';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.name = 'mt-candidate-user';
+        cb.value = username;
+        cb.checked = picked.has(username);
+        const text = document.createElement('span');
+        text.textContent = username;
+        label.appendChild(cb);
+        label.appendChild(text);
+        box.appendChild(label);
+    });
+}
+
+function getSelectedTrackCandidates() {
+    return Array.from(document.querySelectorAll('input[name="mt-candidate-user"]:checked')).map(el => el.value);
+}
+
+function resetAudioTrackForm() {
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = v; };
+    setVal('mt-track-id', '');
+    setVal('mt-label', '');
+    setVal('mt-adapter', 'sounddevice');
+    setVal('mt-device-select', '');
+    setVal('mt-channel-mode', 'mono');
+    setVal('mt-gain', '1.0');
+    setChk('mt-verify-vp', false);
+    setChk('mt-enabled', true);
+    renderAudioTrackCandidates([]);
+    onAudioTrackAdapterChange();
+}
+
+function editAudioTrack(track) {
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = v; };
+    setVal('mt-track-id', track.track_id || '');
+    setVal('mt-label', track.label || '');
+    setVal('mt-adapter', track.adapter || 'sounddevice');
+    setVal('mt-channel-mode', track.channel_mode || 'mono');
+    setVal('mt-gain', String(track.gain ?? 1.0));
+    setChk('mt-verify-vp', !!track.verify_voiceprint);
+    setChk('mt-enabled', track.enabled !== false);
+    const devSel = document.getElementById('mt-device-select');
+    if (devSel) {
+        const match = _audioTrackDevices.find(d => d.name === track.device_name && (!track.hostapi || d.hostapi === track.hostapi));
+        devSel.value = match ? JSON.stringify({name: match.name, hostapi: match.hostapi, index: match.index}) : '';
+    }
+    renderAudioTrackCandidates(track.candidate_users || []);
+    onAudioTrackAdapterChange();
+    toggleAudioTrackForm(true);
+}
+
+function formatTrackRouting(track) {
+    const users = track.candidate_users || [];
+    if (!users.length) return '全局声纹（全部用户）';
+    if (users.length === 1) return track.verify_voiceprint ? `单人声纹复核：${users[0]}` : `物理直通（0串人）：${users[0]}`;
+    return `分组声纹（${users.length}人）：${users.join(' / ')}`;
+}
+
+function renderAudioTracksTable() {
+    const body = document.getElementById('mt-tracks-body');
+    const summary = document.getElementById('mt-summary');
+    if (!body) return;
+    const tracks = _audioTrackState.tracks || [];
+    const statusById = new Map((_audioTrackState.statuses || []).map(s => [s.track_id, s]));
+    body.replaceChildren();
+    if (!tracks.length) {
+        const row = document.createElement('tr');
+        const cell = document.createElement('td');
+        cell.colSpan = 6;
+        const defaultStatus = statusById.get('default_server_mic');
+        cell.textContent = defaultStatus && defaultStatus.status === 'running'
+            ? `尚未配置自定义轨道，当前自动以单轨运行（${defaultStatus.device_resolved || '默认麦'} · 电平 ${defaultStatus.level || 0}%）`
+            : '尚未配置多轨（启动服务器录音时将自动兼容默认单麦克风；可直接在上方添加 2~N 路 USB 麦或分轨）';
+        row.appendChild(cell);
+        body.appendChild(row);
+    } else {
+        const stateNames = {running: '运行中', stopped: '已停止', reconnecting: '重连中', error: '异常'};
+        tracks.forEach(track => {
+            const st = statusById.get(track.track_id) || {};
+            const row = document.createElement('tr');
+
+            const cId = document.createElement('td');
+            const strong = document.createElement('strong');
+            strong.textContent = track.label || track.track_id;
+            const sub = document.createElement('div');
+            sub.style.fontSize = '0.8em';
+            sub.style.opacity = '0.75';
+            sub.textContent = `${track.track_id}${track.enabled ? '' : ' (已停用)'}`;
+            cId.appendChild(strong);
+            cId.appendChild(sub);
+            row.appendChild(cId);
+
+            const cDev = document.createElement('td');
+            cDev.textContent = track.adapter === 'sounddevice'
+                ? `${track.adapter} · ${track.device_name || st.device_resolved || '系统默认'}`
+                : track.adapter;
+            row.appendChild(cDev);
+
+            const cCh = document.createElement('td');
+            cCh.textContent = `${track.channel_mode} · ${Number(track.gain || 1).toFixed(1)}x`;
+            row.appendChild(cCh);
+
+            const cMode = document.createElement('td');
+            cMode.textContent = formatTrackRouting(track);
+            row.appendChild(cMode);
+
+            const cLive = document.createElement('td');
+            const statusText = stateNames[st.status] || '已停止';
+            const meterWrap = document.createElement('div');
+            meterWrap.className = 'live-meter';
+            meterWrap.style.width = '90px';
+            meterWrap.style.display = 'inline-block';
+            meterWrap.style.verticalAlign = 'middle';
+            meterWrap.style.marginRight = '6px';
+            const fill = document.createElement('div');
+            fill.className = 'live-meter-fill';
+            fill.style.width = `${Math.max(0, Math.min(100, Number(st.level || 0)))}%`;
+            meterWrap.appendChild(fill);
+            cLive.appendChild(meterWrap);
+
+            const info = document.createElement('span');
+            let detail = `${statusText}`;
+            if (st.status === 'running') {
+                detail += ` · 信噪比 ${Number(st.snr_db || 0).toFixed(1)} 分贝 · 识别 ${st.utterances_count || 0} 句`;
+            } else if (st.last_error) {
+                detail += '（设备待重连）';
+            }
+            info.textContent = detail;
+            cLive.appendChild(info);
+            if (st.clipping) {
+                const clip = document.createElement('span');
+                clip.textContent = ' 音量过载，请调低增益';
+                clip.style.color = 'var(--danger, #ef4444)';
+                clip.style.fontWeight = 'bold';
+                cLive.appendChild(clip);
+            }
+            row.appendChild(cLive);
+
+            const cAct = document.createElement('td');
+            const editBtn = document.createElement('button');
+            editBtn.className = 'secondary';
+            editBtn.textContent = '编辑';
+            editBtn.style.marginRight = '4px';
+            editBtn.addEventListener('click', () => editAudioTrack(track));
+            const delBtn = document.createElement('button');
+            delBtn.className = 'danger';
+            delBtn.textContent = '删除';
+            delBtn.addEventListener('click', () => deleteAudioTrackItem(track.track_id));
+            cAct.appendChild(editBtn);
+            cAct.appendChild(delBtn);
+            row.appendChild(cAct);
+            body.appendChild(row);
+        });
+    }
+    if (summary) {
+        const runningCount = (_audioTrackState.statuses || []).filter(s => s.status === 'running').length;
+        summary.textContent = `已配置 ${tracks.length} 路麦克风 · 运行中 ${runningCount} 路`;
+        const step1Text = document.getElementById('step1-text');
+        const step1Pill = document.getElementById('step1-pill');
+        if (step1Text) {
+            step1Text.textContent = runningCount > 0 ? `${runningCount} 轨收音中` : (tracks.length ? `已配 ${tracks.length} 轨（待开启）` : '默认单麦就绪');
+        }
+        if (step1Pill) step1Pill.classList.toggle('ready', runningCount > 0 || tracks.length > 0);
+        const step3Text = document.getElementById('step3-text');
+        const step3Pill = document.getElementById('step3-pill');
+        const listeningNow = !!_audioTrackState.is_server_listening;
+        if (step3Text) step3Text.textContent = listeningNow ? '监听运行中' : '待启动';
+        if (step3Pill) step3Pill.classList.toggle('ready', listeningNow);
+    }
+}
+
+async function loadAudioTracks() {
+    if (!document.getElementById('audio-tracks-card')) return;
+    try {
+        const [data, users] = await Promise.all([
+            speakerVideoRequest('/api/audio_tracks', 'GET'),
+            speakerVideoRequest('/api/users', 'GET')
+        ]);
+        _audioTrackState = data;
+        _audioTrackUsers = users.users || [];
+        const adapterSel = document.getElementById('mt-adapter');
+        if (adapterSel && Array.isArray(data.available_adapters) && data.available_adapters.length) {
+            const cur = adapterSel.value;
+            adapterSel.replaceChildren();
+            data.available_adapters.forEach(name => {
+                const opt = document.createElement('option');
+                opt.value = name;
+                opt.textContent = name === 'sounddevice' ? '本机麦克风设备' : name === 'browser' ? '浏览器麦克风' : name;
+                adapterSel.appendChild(opt);
+            });
+            if (data.available_adapters.includes(cur)) adapterSel.value = cur;
+        }
+        if (data.bleed_config) {
+            const bEn = document.getElementById('mt-bleed-enabled');
+            const bWin = document.getElementById('mt-bleed-window');
+            const bSnr = document.getElementById('mt-bleed-snr');
+            if (bEn) bEn.checked = !!data.bleed_config.enabled;
+            if (bWin) bWin.value = String(data.bleed_config.window_ms ?? 200);
+            if (bSnr) bSnr.value = String(data.bleed_config.snr_margin_db ?? 6.0);
+        }
+        renderAudioTrackCandidates(getSelectedTrackCandidates());
+        renderAudioTracksTable();
+        onAudioTrackAdapterChange();
+    } catch (e) {
+        const summary = document.getElementById('mt-summary');
+        if (summary) summary.textContent = '多轨状态加载失败，请刷新重试';
+    }
+}
+
+let _modelBadgePollTick = 0;
+
+async function loadAllModelsNow() {
+    const btn = document.getElementById('load-all-models-btn');
+    if (btn) { btn.disabled = true; btn.textContent = '装载中…'; }
+    try {
+        await Promise.all([
+            speakerVideoRequest('/api/load_asr_model', 'POST', {}),
+            speakerVideoRequest('/api/load_voiceprint_model', 'POST', {}),
+        ]);
+        if (typeof loadASRModels === 'function') await loadASRModels();
+        if (typeof updateVpDeviceBadge === 'function') await updateVpDeviceBadge();
+        if (typeof refreshModelStates === 'function') await refreshModelStates();
+        showToast('ASR 与声纹模型已装载完成', 'success');
+    } catch (e) {
+        showToast('装载模型失败: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '⚡ 装载模型'; }
+    }
+}
+
+async function refreshAudioTrackStatusesOnly() {
+    try {
+        const [data, sv] = await Promise.all([
+            speakerVideoRequest('/api/audio_tracks', 'GET'),
+            document.getElementById('director-voice-card') ? speakerVideoRequest('/api/speaker_video/bindings', 'GET') : Promise.resolve(null),
+        ]);
+        _audioTrackState = data;
+        renderAudioTracksTable();
+        if (sv) {
+            const currentSpeaker = sv.tracker?.current_speaker || '';
+            const heroSp = document.getElementById('hero-current-speaker');
+            if (heroSp) {
+                heroSp.textContent = currentSpeaker ? `🎙 当前说话人：${currentSpeaker}` : '🎙 当前说话人：暂无';
+                heroSp.classList.toggle('active', !!currentSpeaker);
+            }
+            const modes = {off: '关闭', shadow: '试运行（仅记录）', live: '正式自动切屏'};
+            const svStatus = document.getElementById('sv-tracker-status');
+            if (svStatus) svStatus.textContent = `当前确认说话人：${currentSpeaker || '暂无'} · 切屏模式：${modes[sv.mode] || sv.mode}`;
+        }
+        // Auto-refresh ASR / Voiceprint badges if either is still showing 未装载
+        _modelBadgePollTick += 1;
+        const asrBadge = document.getElementById('model-device');
+        const vpBadge = document.getElementById('vp-device');
+        const asrLoaded = asrBadge && asrBadge.textContent && !asrBadge.textContent.includes('未装载') && asrBadge.textContent !== '--';
+        const vpLoaded = vpBadge && vpBadge.textContent && !vpBadge.textContent.includes('未装载') && vpBadge.textContent !== '--';
+        const loadBtn = document.getElementById('load-all-models-btn');
+        if (loadBtn && !loadBtn.disabled) loadBtn.style.display = (asrLoaded && vpLoaded) ? 'none' : '';
+        if ((!asrLoaded || !vpLoaded) && _modelBadgePollTick % 2 === 0) {
+            if (typeof loadASRModels === 'function') loadASRModels();
+            if (typeof updateVpDeviceBadge === 'function') updateVpDeviceBadge();
+        }
+    } catch (_) {}
+}
+
+async function saveAudioTrack() {
+    const trackId = (document.getElementById('mt-track-id')?.value || '').trim();
+    const label = (document.getElementById('mt-label')?.value || '').trim() || trackId;
+    const adapter = document.getElementById('mt-adapter')?.value || 'sounddevice';
+    const channelMode = document.getElementById('mt-channel-mode')?.value || 'mono';
+    const gain = Number(document.getElementById('mt-gain')?.value || '1.0');
+    const verifyVoiceprint = !!document.getElementById('mt-verify-vp')?.checked;
+    const enabled = !!document.getElementById('mt-enabled')?.checked;
+    const candidateUsers = getSelectedTrackCandidates();
+    if (!trackId) return showToast('请填写轨道 ID（字母/数字/_/-）', 'warn');
+
+    let deviceName = '', hostapi = '', deviceIndex = null;
+    const rawDev = document.getElementById('mt-device-select')?.value || '';
+    if (adapter === 'sounddevice' && rawDev) {
+        try {
+            const parsed = JSON.parse(rawDev);
+            deviceName = parsed.name || '';
+            hostapi = parsed.hostapi || '';
+            deviceIndex = typeof parsed.index === 'number' ? parsed.index : null;
+        } catch (_) {}
+    }
+    try {
+        await speakerVideoRequest(`/api/audio_tracks/${encodeURIComponent(trackId)}`, 'PUT', {
+            track_id: trackId,
+            label,
+            adapter,
+            device_name: deviceName,
+            device_index: deviceIndex,
+            hostapi,
+            channel_mode: channelMode,
+            gain,
+            candidate_users: candidateUsers,
+            verify_voiceprint: verifyVoiceprint,
+            enabled,
+        });
+        showToast(`轨道「${label}」已保存`, 'success');
+        await loadAudioTracks();
+    } catch (e) {
+        showToast('保存轨道失败: ' + e.message, 'error');
+    }
+}
+
+async function deleteAudioTrackItem(trackId) {
+    try {
+        await speakerVideoRequest(`/api/audio_tracks/${encodeURIComponent(trackId)}`, 'DELETE');
+        showToast(`轨道 ${trackId} 已删除`, 'success');
+        await loadAudioTracks();
+    } catch (e) {
+        showToast('删除轨道失败: ' + e.message, 'error');
+    }
+}
+
+async function saveBleedConfig() {
+    const enabled = !!document.getElementById('mt-bleed-enabled')?.checked;
+    const windowMs = parseInt(document.getElementById('mt-bleed-window')?.value || '200', 10);
+    const snrMarginDb = parseFloat(document.getElementById('mt-bleed-snr')?.value || '6.0');
+    try {
+        await speakerVideoRequest('/api/audio_tracks/bleed_config', 'PUT', {
+            enabled, window_ms: windowMs, snr_margin_db: snrMarginDb
+        });
+        showToast('跨轨防串音配置已保存', 'success');
+        await loadAudioTracks();
+    } catch (e) {
+        showToast('保存防串音失败: ' + e.message, 'error');
+    }
+}
+
+async function reloadRunningAudioTracks() {
+    try {
+        const res = await speakerVideoRequest('/api/audio_tracks/reload', 'POST', {});
+        showToast(res.message || '多轨监听已重载', 'success');
+        await loadAudioTracks();
+    } catch (e) {
+        showToast('重载失败: ' + e.message, 'error');
+    }
+}

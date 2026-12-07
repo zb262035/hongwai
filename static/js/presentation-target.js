@@ -9,7 +9,14 @@
   }
   const button = document.createElement('button'); button.type = 'button'; button.textContent = '应用目标';
   const status = document.createElement('span'); status.setAttribute('role', 'status');
-  bar.append(label, select, button, status); document.body.prepend(bar);
+  bar.append(label, select, button, status);
+  const slot = document.getElementById('presentation-target-slot');
+  if (slot) {
+    bar.style.borderRadius = '8px';
+    slot.replaceChildren(bar);
+  } else {
+    document.body.prepend(bar);
+  }
   async function refresh() {
     try {
       const response = await fetch('/api/presentation/target');

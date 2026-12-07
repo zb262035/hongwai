@@ -33,6 +33,9 @@ def free_port():
 @unittest.skipUnless(BINARY.is_file(), 'build hongwai-director first')
 class DualServicePresentationSync(unittest.TestCase):
     def setUp(self):
+        context = patch('app.storage.get_tv3_speaker_gate', return_value=False)
+        context.start()
+        self.addCleanup(context.stop)
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / 'data')
         self.addCleanup(self.temp.cleanup)
         port, deck_port = free_port(), free_port()

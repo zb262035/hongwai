@@ -25,3 +25,13 @@ Thumbs.db
 # Separate Git checkout for the pinned RustDesk P0 experiment.
 /rustdesk-p0/
 dist/
+
+# Desktop shell & cast sender build artifacts / runtime WebView2 cache
+desktop-shell/bin/
+desktop-shell/obj/
+desktop-shell/publish/
+cast-sender/bin/
+cast-sender/obj/
+cast-sender/publish/
+webview2/
+

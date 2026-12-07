@@ -27,3 +27,4 @@ pub mod presentation;
 
 #[cfg(windows)]
 pub mod com_worker;
+pub mod overlay_store;

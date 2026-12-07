@@ -187,20 +187,24 @@ class PackageWinSenderTests(unittest.TestCase):
     def test_launcher_password_transport(self):
         self.build()
         launcher = (self.folder / "start-sender.bat").read_text(encoding="utf-8")
-        for token in ["--password-stdin", "Read-Host", "AsSecureString", "SecureStringToBSTR",
-                      "PtrToStringBSTR", "ZeroFreeBSTR", "$secret.Dispose()", "finally", "pause",
-                      "21118", "65535", "TryParse", "setlocal DisableDelayedExpansion",
+        for token in ["pause", "21118", "65535", "TryParse",
+                      "setlocal DisableDelayedExpansion", "chcp 65001 >nul",
+                      'cd /d "%~dp0"', "exit /b %SENDER_EXIT%",
                       "Read-Host '监听端口 [回车默认 21118]'", "$portText -eq ''",
                       "$portText -notmatch '^[0-9]+$'", "$port -lt 1", "$port -gt 65535",
-                      "Read-Host '本次会话密码 (至少6位)' -AsSecureString",
-                      "[Console]::OutputEncoding = $OutputEncoding = New-Object System.Text.UTF8Encoding($false)"]:
+                      "& '.\\hongwai-sender.exe' --port $port; exit $LASTEXITCODE",
+                      "[Console]::OutputEncoding = [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)"]:
             self.assertIn(token, launcher)
-        for token in ["%~1", "%1", "SENDER_PORT", "set /p"]:
+        for token in ["--password-stdin", "|", "%~1", "%1", "SENDER_PORT", "set /p",
+                      "AsSecureString", "SecureStringToBSTR"]:
             self.assertNotIn(token, launcher)
         command = next(line for line in launcher.splitlines() if line.startswith("powershell.exe"))
         self.assertNotIn("%", command)
         self.assertNotIn("start-sender.bat 21119", pack.GUIDE)
         self.assertIn("直连局域网模式无传输层加密，请仅在受信任的局域网内使用。", pack.GUIDE)
+        self.assertIn("无回显输入", pack.GUIDE)
+        self.assertNotIn("掩码输入", pack.GUIDE)
+        self.assertNotIn("123456", launcher)
         self.assertNotIn("--password ", launcher)
         self.assertNotRegex(launcher.lower(), r"(?:password|secret)\s*=\s*['\"]")
         self.assertNotIn("Set-Content", launcher)

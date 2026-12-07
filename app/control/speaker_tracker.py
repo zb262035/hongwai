@@ -22,6 +22,7 @@ class SpeakerStatus(str, Enum):
 
 
 class EvidenceSource(str, Enum):
+    TRACK_PINNED = "track_pinned"
     VOICEPRINT = "voiceprint"
     TEXT_RESCUE = "text_rescue"
     SESSION_SMOOTH = "session_smooth"
@@ -41,6 +42,7 @@ class IdentityEvidence:
     model_name: str = ""
     source: EvidenceSource = EvidenceSource.VOICEPRINT
     evidence_id: str = ""
+    track_id: Optional[str] = None
 
     @property
     def effective_margin(self) -> float:
@@ -78,6 +80,7 @@ class SpeakerTracker:
                  hold_s: float = 3.0, stale_timeout_s: float = 15.0,
                  max_evidence_age_s: Optional[float] = None,
                  candidate_gap_s: Optional[float] = 6.0, dedup_capacity: int = 256,
+                 allow_pinned_track: bool = False, pinned_confirm_hits: int = 1,
                  clock: Callable[[], float] = time.monotonic):
         params = (accept_threshold, min_margin, switch_threshold, switch_min_margin,
                   confirm_duration_s, hold_s, stale_timeout_s)
@@ -92,6 +95,12 @@ class SpeakerTracker:
                 raise ValueError("evidence age and candidate gap must be positive and finite")
         if not isinstance(dedup_capacity, int) or isinstance(dedup_capacity, bool) or dedup_capacity < 1:
             raise ValueError("dedup_capacity must be a positive integer")
+        if type(pinned_confirm_hits) is not int or pinned_confirm_hits < 1:
+            raise ValueError("pinned_confirm_hits must be a positive integer")
+        if type(allow_pinned_track) is not bool:
+            raise ValueError("allow_pinned_track must be boolean")
+        self._allow_pinned_track = allow_pinned_track
+        self._pinned_confirm_hits = pinned_confirm_hits
         self._max_evidence_age_s = max_evidence_age_s
         self._candidate_gap_s = candidate_gap_s
         self._dedup_capacity = dedup_capacity
@@ -157,7 +166,8 @@ class SpeakerTracker:
                     evidence.top2_score, evidence.effective_margin))
                     or evidence.ended_at < evidence.started_at):
                 return decision("invalid_evidence")
-            if evidence.source != EvidenceSource.VOICEPRINT:
+            pinned = self._allow_pinned_track and evidence.source == EvidenceSource.TRACK_PINNED
+            if evidence.source != EvidenceSource.VOICEPRINT and not pinned:
                 return decision("non_voiceprint_source_rejected")
             if ((evidence.audio_id and evidence.audio_id in self._seen_audio_ids)
                     or (evidence.evidence_id and evidence.evidence_id in self._seen_evidence_ids)):
@@ -202,7 +212,8 @@ class SpeakerTracker:
             self._candidate_last_at = now
             self._hits += 1
             self._duration += evidence.duration_s
-            if self._hits >= self._confirm_hits and self._duration >= self._confirm_duration_s:
+            req_hits = self._pinned_confirm_hits if pinned else self._confirm_hits
+            if self._hits >= req_hits and self._duration >= self._confirm_duration_s:
                 self._current = candidate
                 self._confirmed_at = now
                 self._last_confirmed_refresh = now

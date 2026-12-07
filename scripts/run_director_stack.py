@@ -15,7 +15,9 @@ import time
 from typing import Optional
 from urllib import request
 
-ROOT = Path(__file__).resolve().parents[1]
+from scripts.import_models_pack import safe_install_path
+
+ROOT = Path(__file__).absolute().parents[1]
 ROLES = ('operator', 'supervisor', 'recognition', 'bridge', 'control')
 
 
@@ -65,6 +67,11 @@ def default_binary():
     return release if release.is_file() else ROOT / 'director-runtime/target/debug/hongwai-director.exe'
 
 
+def default_python():
+    portable = ROOT / 'python-env/python.exe'
+    return portable if portable.is_file() else Path('C:/hongwai-next-tools/python-env/python.exe')
+
+
 @dataclass
 class StackConfig:
     director_port: int = 35890
@@ -72,7 +79,7 @@ class StackConfig:
     recognition_port: int = 35889
     manual_port: int = 35888
     director_bin: Path = field(default_factory=default_binary)
-    python_exe: Path = Path('C:/hongwai-next-tools/python-env/python.exe')
+    python_exe: Path = field(default_factory=default_python)
     state_dir: Path = ROOT / 'data/director'
     deck_root: Path = ROOT / 'data/decks'
     log_dir: Path = ROOT / 'logs/director-stack'
@@ -90,16 +97,21 @@ class StackConfig:
     liveness_failure_threshold: int = 3
 
     def __post_init__(self):
-        if ROOT != Path('C:/hongwai-next').resolve() or not Path.cwd().resolve().is_relative_to(ROOT):
-            raise ValueError('Run only inside C:/hongwai-next')
+        root = safe_install_path(ROOT)
+        if not safe_install_path(Path.cwd()).is_relative_to(root):
+            raise ValueError('Run only inside application root')
+        data_home = os.environ.get('HONGWAI_DESKTOP_DATA_DIR')
+        if not data_home and os.environ.get('LOCALAPPDATA'):
+            data_home = str(Path(os.environ['LOCALAPPDATA'])/'HongwaiStudio')
+        allowed = [root] + ([safe_install_path(data_home)] if data_home else [])
+        def stack_path(value, runtime=False):
+            path = safe_install_path(value)
+            if not any(path != base and path.is_relative_to(base) for base in (allowed if runtime else [root])):
+                raise ValueError('Stack paths must stay inside application or authorized data directory')
+            return path
         for name in ('director_bin', 'state_dir', 'deck_root', 'log_dir'):
-            path = Path(getattr(self, name)).resolve()
-            if not path.is_relative_to(ROOT):
-                raise ValueError('Stack paths must stay inside isolated workspace')
-            setattr(self, name, path)
-        self.python_exe = Path(self.python_exe).resolve()
-        if any(self.python_exe.is_relative_to(Path(p).resolve()) for p in ('C:/hongwai', 'C:/hongwai-next-rustdesk')):
-            raise ValueError('Protected Python interpreter')
+            setattr(self, name, stack_path(getattr(self, name), name != 'director_bin'))
+        self.python_exe = safe_install_path(self.python_exe)
         ports = [self.director_port, self.deck_port, self.recognition_port, self.manual_port]
         if len(set(ports)) != 4 or any(type(p) is not int or not 1 <= p <= 65535 for p in ports):
             raise ValueError('Four distinct valid ports required')
@@ -115,10 +127,7 @@ class StackConfig:
                 if not value or not str(value).strip():
                     raise ValueError('RustDesk requires isolated DLL and profile paths')
             if value is not None:
-                path = Path(value).resolve()
-                if path == ROOT or not path.is_relative_to(ROOT):
-                    raise ValueError('Stack paths must stay strictly inside isolated workspace')
-                setattr(self, name, path)
+                setattr(self, name, stack_path(value, name == 'rustdesk_profile_dir'))
         for value in (self.max_consecutive_restart_failures, self.liveness_failure_threshold):
             if type(value) is not int or value < 1:
                 raise ValueError('Failure thresholds must be positive integers')
@@ -224,6 +233,8 @@ class DirectorStackSupervisor:
         roles = ('recognition', 'control') if recognition else ('operator', 'supervisor', 'recognition', 'bridge')
         env.update({f'HONGWAI_{r.upper()}_TOKEN': self.config.tokens[r] for r in roles})
         env['PYTHONIOENCODING'] = 'utf-8'
+        if os.environ.get('HONGWAI_DESKTOP_DATA_DIR'):
+            env['HONGWAI_DESKTOP_DATA_DIR'] = str(safe_install_path(os.environ['HONGWAI_DESKTOP_DATA_DIR']))
         if not recognition and self.config.receiver_backend == 'rustdesk':
             env['HONGWAI_RUSTDESK_DLL'] = str(self.config.rustdesk_dll)
             env['HONGWAI_RUSTDESK_PROFILE_DIR'] = str(self.config.rustdesk_profile_dir)
@@ -354,6 +365,10 @@ class DirectorStackSupervisor:
 
 
 def main(argv=None):
+    try:
+        from scripts.director_shutdown_pipe import ShutdownPipe, pipe_name
+    except ModuleNotFoundError:
+        from director_shutdown_pipe import ShutdownPipe, pipe_name
     parser = argparse.ArgumentParser(description=__doc__)
     for name, default in [('director', 35890), ('deck', 35891), ('recognition', 35889), ('manual', 35888)]:
         parser.add_argument('--' + name + '-port', type=int, default=default)
@@ -361,12 +376,15 @@ def main(argv=None):
     parser.add_argument('--com-mode', choices=('live', 'mock', 'disabled'), default='live')
     parser.add_argument('--receiver-backend', choices=('mock', 'rustdesk'), default='mock')
     parser.add_argument('--preload-models', action='store_true')
+    parser.add_argument('--python-exe', type=Path, default=default_python())
+    parser.add_argument('--director-bin', type=Path, default=default_binary())
     for name in ('rustdesk-dll', 'rustdesk-profile-dir'):
         parser.add_argument('--' + name, type=Path)
     for name, default in [('state-dir', ROOT/'data/director'), ('deck-root', ROOT/'data/decks'), ('log-dir', ROOT/'logs/director-stack')]:
         parser.add_argument('--' + name, type=Path, default=default)
     parser.add_argument('--check-only', action='store_true')
     parser.add_argument('--tokens-from-stdin', action='store_true')
+    parser.add_argument('--shutdown-pipe', type=pipe_name)
     args = vars(parser.parse_args(argv))
     try:
         if args.pop('tokens_from_stdin'):
@@ -374,23 +392,33 @@ def main(argv=None):
     except ValueError:
         parser.error('Invalid stdin credentials')
     check = args.pop('check_only')
+    shutdown_name = args.pop('shutdown_pipe')
+    if shutdown_name and os.name != 'nt':
+        parser.error('--shutdown-pipe requires Windows')
     config = StackConfig(**args)
     if check:
         print(json.dumps({k: str(v) for k, v in vars(config).items() if k != 'tokens'}, indent=2))
         return 0
     supervisor = DirectorStackSupervisor(config)
+    pipe = None
     try:
+        if shutdown_name:
+            pipe = ShutdownPipe(shutdown_name, supervisor)
         supervisor.start()
         if sys.stdout.isatty():
             sys.stdout.write(format_operator_tty_banner(config))
             sys.stdout.flush()
-        while supervisor.running:
-            time.sleep(.2)
-        return 1
+        while supervisor.running and not supervisor._stop.wait(.2):
+            pass
+        if pipe:
+            pipe.thread.join(timeout=30)
+        return 0 if supervisor._stop.is_set() is True else 1
     except KeyboardInterrupt:
         return 0
     finally:
         supervisor.stop()
+        if pipe:
+            pipe.close()
 
 
 if __name__ == '__main__':

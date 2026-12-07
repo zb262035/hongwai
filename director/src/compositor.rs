@@ -9,6 +9,19 @@
 use crate::{ConsumerFrameState, FitMode, FrameError, LayoutError, LayoutSpec, NormalizedRect, PixelFormat, VideoFrameBuffer};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayBitmap { pub width:u32, pub height:u32, pub bgra:Vec<u8> }
+impl OverlayBitmap {
+    pub fn new(width:u32,height:u32,bgra:Vec<u8>)->Result<Self,CompositorError> {let b=Self{width,height,bgra};b.validate()?;Ok(b)}
+    pub fn validate(&self)->Result<(),CompositorError> {
+        if !(1..=640).contains(&self.width) || !(1..=640).contains(&self.height) || self.width*self.height>65536 || self.bgra.len()!=self.width as usize*self.height as usize*4 {return Err(CompositorError::InvalidOverlay)} Ok(())
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionOverlay {pub bitmap:Arc<OverlayBitmap>,pub x_permille:u16,pub y_permille:u16,pub width_permille:u16,pub opacity:u8}
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanvasBuffer { pub width:u32, pub height:u32, pub bgra:Vec<u8> }
@@ -37,7 +50,7 @@ impl Default for CompositorConfig {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompositorError {
-    InvalidCanvasDimensions, InvalidLayout(LayoutError), InvalidFrame(FrameError),
+    InvalidOverlay, InvalidCanvasDimensions, InvalidLayout(LayoutError), InvalidFrame(FrameError),
     UnsupportedPixelFormat(PixelFormat), SourceMismatch {expected:String,actual:String},
 }
 impl fmt::Display for CompositorError {fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {write!(f,"{self:?}")}}
@@ -70,7 +83,14 @@ fn put(canvas:&mut CanvasBuffer,x:u32,y:u32,pixel:[u8;4]) {
     let offset=(y as usize*canvas.width as usize+x as usize)*4;canvas.bgra[offset..offset+4].copy_from_slice(&pixel);
 }
 fn fill(canvas:&mut CanvasBuffer,rect:Rect,pixel:[u8;4]) {
-    for y in rect.y..rect.y+rect.h {for x in rect.x..rect.x+rect.w {put(canvas,x,y,pixel);}}
+    let width=canvas.width as usize;
+    let row_bytes=rect.w as usize*4;
+    for y in rect.y..rect.y+rect.h {
+        let start=(y as usize*width+rect.x as usize)*4;
+        for out in canvas.bgra[start..start+row_bytes].chunks_exact_mut(4) {
+            out.copy_from_slice(&pixel);
+        }
+    }
 }
 fn placeholder(canvas:&mut CanvasBuffer,rect:Rect,color:[u8;4]) {
     fill(canvas,rect,color);
@@ -83,6 +103,9 @@ fn placeholder(canvas:&mut CanvasBuffer,rect:Rect,color:[u8;4]) {
 pub struct Compositor;
 impl Compositor {
     pub fn compose_layout(canvas_w:u32,canvas_h:u32,layout:&LayoutSpec,revision:u64,sources:&BTreeMap<String,ConsumerFrameState>,config:&CompositorConfig)->Result<CompositeReport,CompositorError> {
+        Self::compose_layout_with_overlays(canvas_w,canvas_h,layout,revision,sources,config,&BTreeMap::new())
+    }
+    pub fn compose_layout_with_overlays(canvas_w:u32,canvas_h:u32,layout:&LayoutSpec,revision:u64,sources:&BTreeMap<String,ConsumerFrameState>,config:&CompositorConfig,overlays:&BTreeMap<String,RegionOverlay>)->Result<CompositeReport,CompositorError> {
         let length=canvas_len(canvas_w,canvas_h)?;
         layout.validate().map_err(CompositorError::InvalidLayout)?;
         let mut canvas=CanvasBuffer {width:canvas_w,height:canvas_h,bgra:vec![0;length]};
@@ -111,6 +134,7 @@ impl Compositor {
                     }
                 },
             };
+            if rect.w>0 && rect.h>0 {if let Some(overlay)=overlays.get(&region.source_id) {render_overlay(&mut canvas,rect,overlay)?;}}
             regions.push((region.region_id,status));
         }
         Ok(CompositeReport {canvas,layout_revision:revision,regions})
@@ -167,6 +191,34 @@ fn render(canvas:&mut CanvasBuffer,mut dst:Rect,frame:&VideoFrameBuffer,fit:FitM
         fill(canvas,Rect {y:dst.y,h:dst.h,w:dst.x-region.x,..region},background);
         fill(canvas,Rect {x:dst.x+dst.w,y:dst.y,h:dst.h,w:region.x+region.w-dst.x-dst.w},background);
     }
+    let is_bgra_or_rgba=matches!(frame.format,PixelFormat::Bgra8|PixelFormat::Rgba8);
+    if dst.w==frame.width && dst.h==frame.height && is_bgra_or_rgba {
+        let row_bytes=dst.w as usize*4;
+        let swap_rb=frame.format==PixelFormat::Rgba8;
+        for y in 0..dst.h as usize {
+            let input=y*frame.stride as usize;
+            let output=((dst.y as usize+y)*canvas.width as usize+dst.x as usize)*4;
+            let dst_row=&mut canvas.bgra[output..output+row_bytes];
+            let src_row=&frame.bytes[input..input+row_bytes];
+            if swap_rb {
+                for (out,src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    out.copy_from_slice(&[src[2],src[1],src[0],255]);
+                }
+            } else {
+                dst_row.copy_from_slice(src_row);
+                for alpha in dst_row.iter_mut().skip(3).step_by(4) {
+                    *alpha=255;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if scale_mode==ScaleMode::Bilinear && is_bgra_or_rgba
+        && frame.width as u64==dst.w as u64*2 && frame.height as u64==dst.h as u64*2
+    {
+        render_half_fast(canvas,dst,frame,frame.format==PixelFormat::Rgba8);
+        return Ok(());
+    }
     let (dw,dh)=(dst.w as u64,dst.h as u64);
     let mut ax=SampleAxis {origin_numerator:0,span:sw,denominator:2*dw,limit:sw};
     let mut ay=SampleAxis {origin_numerator:0,span:sh,denominator:2*dh,limit:sh};
@@ -211,6 +263,29 @@ fn render(canvas:&mut CanvasBuffer,mut dst:Rect,frame:&VideoFrameBuffer,fit:FitM
         },
     }
     Ok(())
+}
+
+// At exactly half size the bilinear kernel has four equal weights (128*128 each).
+fn render_half_fast(canvas:&mut CanvasBuffer,dst:Rect,frame:&VideoFrameBuffer,swap_rb:bool) {
+    let channels=if swap_rb {[2,1,0]} else {[0,1,2]};
+    let output_width=dst.w as usize*4;
+    let input_width=output_width*2;
+    let stride=frame.stride as usize;
+    for y in 0..dst.h as usize {
+        let top=frame.bytes[y*2*stride..y*2*stride+input_width].chunks_exact(8);
+        let bottom_start=(y*2+1)*stride;
+        let bottom=frame.bytes[bottom_start..bottom_start+input_width].chunks_exact(8);
+        let start=((dst.y as usize+y)*canvas.width as usize+dst.x as usize)*4;
+        let output=canvas.bgra[start..start+output_width].chunks_exact_mut(4);
+        for ((pixel,a),b) in output.zip(top).zip(bottom) {
+            for (dst_c,&src_c) in channels.iter().enumerate() {
+                let sum=u16::from(a[src_c])+u16::from(a[src_c+4])
+                    +u16::from(b[src_c])+u16::from(b[src_c+4]);
+                pixel[dst_c]=((sum+2)/4) as u8;
+            }
+            pixel[3]=255;
+        }
+    }
 }
 
 /// Windows 32-bit BI_RGB BMP, top-down BGRA rows (no row padding required).
@@ -421,5 +496,152 @@ mod tests {
         let mut epsilon=layout;epsilon.regions[0].rect.w+=0.5e-9;
         assert!(Compositor::compose_layout(1,1,&epsilon,0,&BTreeMap::new(),&config).is_ok());
         assert!(encode_bmp_bgra(&CanvasBuffer {width:1,height:1,bgra:vec![]}).is_empty());
+    }
+    #[test]
+    fn fast_paths_match_same_size_and_half_size_for_bgra_and_rgba() {
+        // 1x same-size BGRA forces alpha=255; RGBA swaps R/B and forces alpha=255.
+        let bgra_in=frame("b",2,2,&[[10,20,30,0],[40,50,60,128],[70,80,90,1],[100,110,120,255]]);
+        let bgra_out=bilinear(2,2,bgra_in,FitMode::Contain);
+        assert_eq!(bgra_out.pixel_at(0,0),[10,20,30,255]);
+        assert_eq!(bgra_out.pixel_at(1,1),[100,110,120,255]);
+
+        let rgba_in=Arc::new(VideoFrameBuffer {
+            source_id:"r".into(),remote_display:0,frame_seq:1,width:2,height:2,stride:8,
+            format:PixelFormat::Rgba8,received_at:Instant::now(),
+            bytes:vec![30,20,10,0, 60,50,40,128, 90,80,70,1, 120,110,100,255],
+        });
+        let rgba_out=bilinear(2,2,rgba_in,FitMode::Contain);
+        assert_eq!(rgba_out.bgra,bgra_out.bgra);
+
+        // 2x half-size bilinear average (matches (p0+p1+p2+p3+2)/4 with R/B swap for RGBA).
+        let bgra_4x2=frame("b2",4,2,&[
+            [0,10,20,0],[4,14,24,0],[100,200,50,0],[102,202,52,0],
+            [2,12,22,0],[6,16,26,0],[100,200,50,0],[102,202,52,0],
+        ]);
+        let half_b=bilinear(2,1,bgra_4x2,FitMode::Contain);
+        assert_eq!(half_b.pixel_at(0,0),[3,13,23,255]);
+        assert_eq!(half_b.pixel_at(1,0),[101,201,51,255]);
+
+        let rgba_4x2=Arc::new(VideoFrameBuffer {
+            source_id:"r2".into(),remote_display:0,frame_seq:2,width:4,height:2,stride:16,
+            format:PixelFormat::Rgba8,received_at:Instant::now(),
+            bytes:vec![
+                20,10,0,0, 24,14,4,0, 50,200,100,0, 52,202,102,0,
+                22,12,2,0, 26,16,6,0, 50,200,100,0, 52,202,102,0,
+            ],
+        });
+        let half_r=bilinear(2,1,rgba_4x2,FitMode::Contain);
+        assert_eq!(half_r.bgra,half_b.bgra);
+    }
+}
+
+// Interpolate premultiplied channels and alpha independently in Q8 coordinates.
+fn render_overlay(canvas:&mut CanvasBuffer,rect:Rect,o:&RegionOverlay)->Result<(),CompositorError> {
+    o.bitmap.validate()?;
+    let b=&o.bitmap;
+    let mut w=((rect.w as u64*o.width_permille.clamp(50,1000) as u64+500)/1000).max(1).min(rect.w as u64) as u32;
+    let mut h=((w as u64*b.height as u64+b.width as u64/2)/b.width as u64).max(1) as u32;
+    let max_h=rect.h.max(1);
+    if h>max_h {h=max_h;w=((h as u64*b.width as u64+b.height as u64/2)/b.height as u64).max(1).min(w as u64).min(rect.w as u64) as u32;}
+    let dx=rect.x+(((rect.w-w) as u64*o.x_permille.min(1000) as u64+500)/1000) as u32;
+    let dy=rect.y+(((rect.h-h) as u64*o.y_permille.min(1000) as u64+500)/1000) as u32;
+    let ax=SampleAxis{origin_numerator:0,span:b.width as u64,denominator:2*w as u64,limit:b.width as u64};
+    let ay=SampleAxis{origin_numerator:0,span:b.height as u64,denominator:2*h as u64,limit:b.height as u64};
+    for y in 0..h {let (y0,y1,wy)=ay.bilinear(y);
+        for x in 0..w {let (x0,x1,wx)=ax.bilinear(x);
+            let weights=[(256-wx)*(256-wy),wx*(256-wy),(256-wx)*wy,wx*wy];
+            let offsets=[(y0*b.width as usize+x0)*4,(y0*b.width as usize+x1)*4,(y1*b.width as usize+x0)*4,(y1*b.width as usize+x1)*4];
+            let alpha:u64=offsets.iter().zip(weights).map(|(&i,v)|b.bgra[i+3] as u64*v as u64).sum();
+            let opacity=o.opacity.clamp(51,255) as u64;
+            let eff=(alpha*opacity+32768*255)/(65536*255);
+            if eff==0 {continue;}
+            let dst=((dy+y) as usize*canvas.width as usize+(dx+x) as usize)*4;
+            for c in 0..3 {
+                let premul:u64=offsets.iter().zip(weights).map(|(&i,v)|b.bgra[i+c] as u64*b.bgra[i+3] as u64*v as u64).sum();
+                let color=(premul+alpha/2)/alpha;
+                canvas.bgra[dst+c]=((color*eff+canvas.bgra[dst+c] as u64*(255-eff)+127)/255) as u8;
+            }
+            canvas.bgra[dst+3]=255;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    fn overlay(pixel:[u8;4])->RegionOverlay {RegionOverlay{bitmap:Arc::new(OverlayBitmap::new(1,1,pixel.to_vec()).unwrap()),x_permille:0,y_permille:0,width_permille:250,opacity:255}}
+    #[test]
+    fn positions_corners_center_and_tiny_bounds() {
+        for (rw,rh) in [(20,12),(2,2),(1,1)] {
+            for x in [0,500,1000] {for y in [0,500,1000] {
+                let mut c=CanvasBuffer{width:rw+4,height:rh+4,bgra:vec![0;((rw+4)*(rh+4)*4) as usize]};
+                let mut o=overlay([9,87,201,255]);o.x_permille=x;o.y_permille=y;
+                render_overlay(&mut c,Rect{x:2,y:2,w:rw,h:rh},&o).unwrap();
+                let w=((rw*250+500)/1000).max(1);let h=w.min(rh.max(1));let w=w.min(h);
+                let dx=2+((rw-w)*x as u32+500)/1000;let dy=2+((rh-h)*y as u32+500)/1000;
+                assert_eq!(c.pixel_at(dx,dy),[9,87,201,255]);
+                for yy in 0..c.height {for xx in 0..c.width {if xx<2||xx>=2+rw||yy<2||yy>=2+rh {assert_eq!(c.pixel_at(xx,yy),[0;4]);}}}
+            }}
+        }
+    }
+    #[test]
+    fn blend_scaling_and_premultiplied_transparent_edges() {
+        for transparent in [[0,0,0,0],[255,255,255,0]] {
+            let mut o=overlay([0,0,255,255]);o.width_permille=500;
+            o.bitmap=Arc::new(OverlayBitmap::new(2,1,[transparent,[0,0,255,255]].concat()).unwrap());
+            let mut c=CanvasBuffer{width:8,height:8,bgra:[0,0,255,255].repeat(64)};
+            render_overlay(&mut c,Rect{x:0,y:0,w:8,h:8},&o).unwrap();
+            assert!(c.bgra.chunks_exact(4).all(|p|p==[0,0,255,255]),"no dark/white fringes over red");
+        }
+        for opacity in [51,128,255] {for alpha in [0,128,255] {
+            let mut o=overlay([200,100,50,alpha]);o.opacity=opacity;
+            let mut c=CanvasBuffer{width:8,height:8,bgra:[20,40,60,255].repeat(64)};
+            render_overlay(&mut c,Rect{x:0,y:0,w:8,h:8},&o).unwrap();
+            let a=(alpha as u32*opacity as u32+127)/255;
+            let expected=[(200*a+20*(255-a)+127)/255,(100*a+40*(255-a)+127)/255,(50*a+60*(255-a)+127)/255,255];
+            assert_eq!(c.pixel_at(0,0),expected.map(|n|n as u8));
+        }}
+    }
+    #[test]
+    fn empty_map_compatibility_and_placeholder_overlays() {
+        let spec=LayoutSpec::single("s").unwrap();let config=CompositorConfig::default();
+        let frame=Arc::new(VideoFrameBuffer{source_id:"s".into(),frame_seq:1,width:1,height:1,stride:4,format:PixelFormat::Bgra8,bytes:vec![1,2,3,255],remote_display:0,received_at:std::time::Instant::now()});
+        let unsupported=Arc::new(VideoFrameBuffer{source_id:"s".into(),remote_display:0,frame_seq:2,width:2,height:2,stride:2,format:PixelFormat::Nv12,received_at:std::time::Instant::now(),bytes:vec![0;6]});
+        for state in [ConsumerFrameState::Waiting,ConsumerFrameState::Stale{frame_seq:1,age_ms:999,last_frame:frame.clone()},ConsumerFrameState::Unchanged{frame},ConsumerFrameState::Unchanged{frame:unsupported}] {
+            let sources=BTreeMap::from([("s".into(),state)]);
+            let old=Compositor::compose_layout(20,12,&spec,17,&sources,&config).unwrap();
+            assert_eq!(old,Compositor::compose_layout_with_overlays(20,12,&spec,17,&sources,&config,&BTreeMap::new()).unwrap());
+            let map=BTreeMap::from([("s".into(),overlay([9,87,201,255]))]);
+            let c=Compositor::compose_layout_with_overlays(20,12,&spec,17,&sources,&config,&map).unwrap().canvas;
+            assert_eq!(c.pixel_at(0,0),[9,87,201,255]);
+        }
+    }
+    #[test]
+    fn fullscreen_transparent_overlay_and_vertical_labels_stay_in_bounds() {
+        let mut o=overlay([200,100,50,128]);o.width_permille=1000;
+        let mut c=CanvasBuffer{width:16,height:16,bgra:[20,40,60,255].repeat(256)};
+        render_overlay(&mut c,Rect{x:0,y:0,w:16,h:16},&o).unwrap();
+        // A square bitmap covers the whole square region, including all four edges.
+        assert!(c.bgra.chunks_exact(4).all(|p|p==[110,70,55,255]));
+        o.bitmap=Arc::new(OverlayBitmap::new(100,600,[9,87,201,255].repeat(60000)).unwrap());
+        for (rw,rh,expected_w) in [(100,600,100),(20,12,2),(2,2,1),(1,1,1)] {
+            for x in [0,500,1000] {for y in [0,500,1000] {
+                o.x_permille=x;o.y_permille=y;
+                let mut c=CanvasBuffer{width:rw+4,height:rh+4,bgra:[0,0,0,255].repeat(((rw+4)*(rh+4)) as usize)};
+                render_overlay(&mut c,Rect{x:2,y:2,w:rw,h:rh},&o).unwrap();
+                let changed=c.bgra.chunks_exact(4).filter(|p|*p==[9,87,201,255]).count();
+                assert_eq!(changed,(expected_w*rh) as usize);
+                for yy in 0..c.height {for xx in 0..c.width {if xx<2||xx>=2+rw||yy<2||yy>=2+rh {assert_eq!(c.pixel_at(xx,yy),[0,0,0,255]);}}}
+            }}
+        }
+        assert!(OverlayBitmap::new(100,640,vec![0;256000]).is_ok());
+        assert!(OverlayBitmap::new(110,600,vec![0;264000]).is_err());
+    }
+    #[test]
+    fn bitmap_rejects_bad_sizes_and_lengths() {
+        for (w,h) in [(0,1),(1,0),(641,1),(1,641),(640,640)] {assert!(OverlayBitmap::new(w,h,vec![]).is_err());}
+        assert!(OverlayBitmap::new(1,1,vec![0;3]).is_err());
+        assert!(OverlayBitmap::new(640,100,vec![0;256000]).is_ok());
     }
 }

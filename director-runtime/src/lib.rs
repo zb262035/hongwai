@@ -28,3 +28,8 @@ pub mod presentation;
 #[cfg(windows)]
 pub mod com_worker;
 pub mod overlay_store;
+
+#[cfg(windows)]
+pub mod lan_cast_backend;
+#[cfg(windows)]
+pub mod lan_cast_ingress;

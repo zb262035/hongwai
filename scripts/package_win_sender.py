@@ -11,8 +11,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 README_NAME = "README-Windows发送端说明.txt"
 PAYLOAD = sorted(["hongwai-sender.exe", "start-sender.bat", README_NAME,
-                  "LICENSE-AGPL-3.0.txt"])
+                  "LICENSE-AGPL-3.0.txt", "HongwaiSenderTray.exe"])
 FILES = sorted(PAYLOAD + ["SHA256SUMS.txt"])
+LEGACY_PAYLOAD = sorted(set(PAYLOAD) - {"HongwaiSenderTray.exe"})
+LEGACY_FILES = sorted(LEGACY_PAYLOAD + ["SHA256SUMS.txt"])
 STAMP = (2026, 1, 1, 0, 0, 0)
 
 LAUNCHER = r'''@echo off
@@ -58,33 +60,43 @@ def is_link_or_reparse(path):
         getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def validate_contents(contents, payload):
+    if b"GNU AFFERO GENERAL PUBLIC LICENSE" not in contents["LICENSE-AGPL-3.0.txt"]:
+        raise ValueError("License must contain GNU AFFERO GENERAL PUBLIC LICENSE")
+    manifest = "".join(f"{digest(contents[item])}  {item}\n" for item in payload)
+    if contents["SHA256SUMS.txt"] != manifest.encode("utf-8"):
+        raise ValueError("SHA256SUMS.txt verification failed")
+
+
 def validate_previous_package(staging):
     message = "Refusing to overwrite existing non-package directory"
     if is_link_or_reparse(staging) or not staging.is_dir():
         raise ValueError(message)
     children = list(staging.iterdir())
-    if (sorted(p.name for p in children) != FILES
+    names = sorted(p.name for p in children)
+    if (names not in (FILES, LEGACY_FILES)
             or any(is_link_or_reparse(p) or not p.is_file() for p in children)):
         raise ValueError(message)
-    contents = {item: (staging / item).read_bytes() for item in FILES}
-    if b"GNU AFFERO GENERAL PUBLIC LICENSE" not in contents["LICENSE-AGPL-3.0.txt"]:
-        raise ValueError(message)
-    manifest = "".join(f"{digest(contents[item])}  {item}\n" for item in PAYLOAD)
-    if contents["SHA256SUMS.txt"] != manifest.encode("utf-8"):
-        raise ValueError(message)
+    try:
+        validate_contents({item: (staging / item).read_bytes() for item in names},
+                          PAYLOAD if names == FILES else LEGACY_PAYLOAD)
+    except ValueError as error:
+        raise ValueError(message) from error
 
 
-def verify_zip(path, name):
+def verify_zip(path, name, allow_legacy=False):
     with zipfile.ZipFile(path) as archive:
-        expected = [name + "/" + item for item in FILES]
-        if sorted(archive.namelist()) != sorted(expected):
-            raise ValueError("Zip must contain exactly the five required files")
-        contents = {item: archive.read(name + "/" + item) for item in FILES}
-    if b"GNU AFFERO GENERAL PUBLIC LICENSE" not in contents["LICENSE-AGPL-3.0.txt"]:
-        raise ValueError("License must contain GNU AFFERO GENERAL PUBLIC LICENSE")
-    manifest = "".join(f"{digest(contents[item])}  {item}\n" for item in PAYLOAD)
-    if contents["SHA256SUMS.txt"] != manifest.encode("utf-8"):
-        raise ValueError("SHA256SUMS.txt verification failed")
+        names = sorted(archive.namelist())
+        files = FILES
+        if allow_legacy and names == sorted(name + "/" + item for item in LEGACY_FILES):
+            files = LEGACY_FILES
+        if names != sorted(name + "/" + item for item in files):
+            raise ValueError("Zip must contain exactly the six required files")
+        if any(i.is_dir() or i.flag_bits & 1 or
+               ((i.external_attr >> 16) & 0o170000) == 0o120000 for i in archive.infolist()):
+            raise ValueError("Zip contains invalid file entries")
+        contents = {item: archive.read(name + "/" + item) for item in files}
+    validate_contents(contents, PAYLOAD if files == FILES else LEGACY_PAYLOAD)
     return contents
 
 
@@ -93,6 +105,7 @@ def main(argv=None):
     preferred = ROOT / "rustdesk-p0/target/sender-build/release/hongwai-sender.exe"
     parser.add_argument("--sender-exe", type=Path, default=preferred if preferred.is_file()
                         else ROOT / "rustdesk-p0/target/release/hongwai-sender.exe")
+    parser.add_argument("--tray-exe", type=Path, default=ROOT / "win-sender-tray/publish/HongwaiSenderTray.exe")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--package-name", default="hongwai-sender-win-x64")
     parser.add_argument("--verify-only", action="store_true")
@@ -105,6 +118,7 @@ def main(argv=None):
                 any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" for c in name)):
             raise ValueError("Unsafe package name")
         sender = inside(args.sender_exe)
+        tray = inside(args.tray_exe)
         output = inside(args.output_dir)
         protected = ROOT / "rustdesk-p0"
         if output == protected or output.is_relative_to(protected):
@@ -117,14 +131,14 @@ def main(argv=None):
             if is_link_or_reparse(zip_entry) or not zip_entry.is_file():
                 raise ValueError("Refusing to overwrite unrelated existing zip")
             try:
-                verify_zip(zip_entry, name)
+                verify_zip(zip_entry, name, allow_legacy=True)
             except (OSError, ValueError, zipfile.BadZipFile):
                 raise ValueError("Refusing to overwrite unrelated existing zip") from None
         staging = inside(staging_entry)
         zip_path = inside(zip_entry)
         if staging != output / name or zip_path != output / (name + ".zip"):
             raise ValueError("Package destinations must not be redirected by links")
-        if sender == staging or sender.is_relative_to(staging) or sender == zip_path:
+        if any(source == staging or source.is_relative_to(staging) or source == zip_path for source in (sender, tray)):
             raise ValueError("Output would overwrite sender input")
         if not args.verify_only:
             if not sender.is_file():
@@ -132,6 +146,8 @@ def main(argv=None):
             with sender.open("rb") as stream:
                 if stream.read(2) != b"MZ":
                     raise ValueError("Sender executable is missing MZ PE header")
+            if not tray.is_file() or tray.read_bytes()[:2] != b"MZ":
+                raise ValueError("Tray executable is missing or missing MZ PE header")
             license_source = ROOT / "rustdesk-p0/LICENCE"
             license_path = inside(license_source)
             if license_source.is_symlink() or license_path != license_source.resolve():
@@ -150,6 +166,7 @@ def main(argv=None):
                 shutil.rmtree(staging)
             staging.mkdir(parents=True)
             shutil.copyfile(sender, staging / "hongwai-sender.exe")
+            shutil.copyfile(tray, staging / "HongwaiSenderTray.exe")
             shutil.copyfile(license_path, staging / "LICENSE-AGPL-3.0.txt")
             for filename, content in [("start-sender.bat", LAUNCHER), (README_NAME, GUIDE)]:
                 (staging / filename).write_bytes(content.replace("\n", "\r\n").encode("utf-8"))

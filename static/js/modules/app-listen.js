@@ -189,7 +189,7 @@ async function toggleListen() {
 
         stopAudio();
         btn.innerText = '开始监听';
-        btn.classList.remove('danger');
+        btn.classList.remove('danger', 'btn-state-on', 'btn-state-live');
         btn.disabled = false;
     }
 }
@@ -213,8 +213,9 @@ async function toggleServerListen() {
             if (res.error) throw new Error(res.error);
             isServerListening = true;
             isListening = true;
-            btn.innerText = '停止服务器录音';
-            btn.classList.add('danger');
+            btn.innerText = '● 正在收音（点此停止）';
+            btn.classList.remove('danger');
+            btn.classList.add('btn-state-live');
             if (logFetchInterval) trackedClearInterval(logFetchInterval);
             logFetchInterval = trackedSetInterval(fetchLogs, 300);
             serverVolumeInterval = trackedSetInterval(async () => {
@@ -229,7 +230,8 @@ async function toggleServerListen() {
             }, 200);
         } catch (e) {
             showToast('服务器录音启动失败: ' + e.message + '（需安装 sounddevice）', 'error');
-            btn.innerText = '服务器录音';
+            btn.innerText = '🎙 开始收音';
+            btn.classList.remove('danger', 'btn-state-on', 'btn-state-live');
         } finally {
             btn.disabled = false;
         }
@@ -253,7 +255,7 @@ async function toggleServerListen() {
         isServerListening = false;
         isListening = false;
         btn.innerText = '服务器录音';
-        btn.classList.remove('danger');
+        btn.classList.remove('danger', 'btn-state-on', 'btn-state-live');
         btn.disabled = false;
     }
 }

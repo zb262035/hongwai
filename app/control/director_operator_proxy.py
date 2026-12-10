@@ -24,6 +24,8 @@ from app.control_access import utc_now
 
 
 _MESSAGES = {
+    'invalid_cast_passphrase': '投屏口令格式不正确（须为 10~64 位常见可见字符，不含空格或 ? & # %）',
+    'reserved_credential_ref': '该密码组名称为系统保留名称，请换一个名称',
     'overlay_not_found': '该画面尚未保存标签图片',
     'missing_overlay_bitmap': '请先生成或上传画面标签',
     'invalid_overlay': '画面标签参数不正确',
@@ -87,6 +89,7 @@ class ProxyError(Exception):
 
 
 PANELS = {
+    'cast': '/api/cast/status',
     'overlays': '/api/sources/overlays',
     'status':'/api/control/status', 'sources':'/api/sources', 'layout':'/api/layout',
     'physical':'/api/outputs/physical', 'bindings':'/api/outputs/bindings',
@@ -121,14 +124,20 @@ def validate_write(method, path, payload):
     elif path in ('control/lock','control/resume','control/override') and method == 'POST':
         _obj(v, ('target',))
         if v['target'] not in ('program','layout','presentation','ir'): raise ProxyError('invalid_request',400)
-    elif path == 'sources' and method == 'POST':
-        _obj(v, ('source_id','alias','endpoint'))
-        _text(v['source_id'], identifier=True); _text(v['alias'])
+    elif (path == 'sources' and method == 'POST') or (re.fullmatch(r'sources/[A-Za-z0-9_-]{1,128}', path) and method == 'PUT'):
+        if method == 'POST':
+            _obj(v, ('source_id','alias','endpoint'))
+        else:
+            _obj(v, ('alias','endpoint'), ('source_id',))
+            if 'source_id' in v and v['source_id'] != path.split('/')[1]: raise ProxyError('invalid_request',400)
+        if 'source_id' in v: _text(v['source_id'], identifier=True)
+        _text(v['alias'])
         e = v['endpoint']; _obj(e, ('host','port','remote_display'), ('credential_ref',))
         _text(e['host'],253)
         if not re.fullmatch(r'[A-Za-z0-9_.:\-\[\]]+', e['host']): raise ProxyError('invalid_request',400)
         _integer(e['port'],1,65535); _integer(e['remote_display'],0,2**31-1)
         if e.get('credential_ref') is not None: _text(e['credential_ref'],128)
+        if e.get('credential_ref') == '__cast_passphrase__': raise ProxyError('reserved_credential_ref',400)
     elif re.fullmatch(r'sources/[A-Za-z0-9_-]{1,128}/overlay', path):
         if method == 'DELETE': _obj(v)
         elif method == 'PUT':
@@ -159,6 +168,12 @@ def validate_write(method, path, payload):
         expected = 'POST' if path.endswith(('/connect','/disconnect')) else 'DELETE'
         if method != expected: raise ProxyError('invalid_request',405)
         _obj(v)
+    elif path == 'cast/passphrase' and method == 'PUT':
+        _obj(v, ('passphrase',))
+        phrase = v['passphrase']
+        if not isinstance(phrase, str) or (phrase and (not 10 <= len(phrase) <= 64
+                or any(not 0x21 <= ord(c) <= 0x7e or c in '&?#%' for c in phrase))):
+            raise ProxyError('invalid_cast_passphrase',400)
     elif path == 'credentials' and method == 'POST':
         _obj(v, ('credential_ref','secret')); _text(v['credential_ref'],128); _text(v['secret'],4096)
     elif path.startswith('credentials/') and method == 'DELETE':
@@ -380,6 +395,9 @@ class DirectorOperatorProxy:
         data=await self._run('disarm' if path=='control/disarm' else 'control',
                              lambda:self._request(sid,s.auth_version,method,upstream,v))
         if not isinstance(data,dict): raise ProxyError('director_invalid_response',502)
+        if path=='cast/passphrase':
+            # Never publish a credential echoed by the upstream response.
+            data.pop('passphrase', None)
         if kind=='action':
             if data.get('status') not in ('submitted','completed','failed','unknown') or not isinstance(data.get('action_id'),str):
                 raise ProxyError('director_outcome_unknown',502)

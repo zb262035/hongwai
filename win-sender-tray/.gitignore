@@ -1,0 +1,6 @@
+﻿bin/
+obj/
+publish/
+smoke/bin/
+smoke/obj/
+sender-data/

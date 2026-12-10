@@ -93,26 +93,33 @@ impl SourceRegistry {
             reconnect_attempt: 0, next_retry_at: None, last_frame_seq: 0, last_frame_at: None, last_error: None });
         Ok(())
     }
+    /// Replace configuration only; runtime state and frame statistics survive.
+    pub fn update(&self, config: SourceConfig) -> Result<SourceConfig, RegistryError> {
+        if config.source_id.trim().is_empty() { return Err(RegistryError::InvalidSourceId); }
+        if config.endpoint.host.trim().is_empty() || config.endpoint.port == 0 { return Err(RegistryError::InvalidHost); }
+        let id=config.source_id.clone();
+        self.mutate(&id, |e| std::mem::replace(&mut e.config, config))
+    }
     pub fn unregister(&self, source_id: &str) -> Result<SourceConfig, RegistryError> {
         self.sources.lock().unwrap_or_else(|e| e.into_inner()).remove(source_id)
             .map(|e| e.config).ok_or_else(|| RegistryError::NotFound(source_id.into()))
     }
-    fn update<T>(&self, id: &str, f: impl FnOnce(&mut Entry) -> T) -> Result<T, RegistryError> {
+    fn mutate<T>(&self, id: &str, f: impl FnOnce(&mut Entry) -> T) -> Result<T, RegistryError> {
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         sources.get_mut(id).map(f).ok_or_else(|| RegistryError::NotFound(id.into()))
     }
-    pub fn update_alias(&self, id: &str, alias: String) -> Result<(), RegistryError> { self.update(id, |e| e.config.alias = alias) }
-    pub fn update_remote_display(&self, id: &str, remote_display: usize) -> Result<(), RegistryError> { self.update(id, |e| e.config.endpoint.remote_display = remote_display) }
-    pub fn mark_connecting(&self, id: &str) -> Result<(), RegistryError> { self.update(id, |e| e.status = SourceStatus::Connecting) }
+    pub fn update_alias(&self, id: &str, alias: String) -> Result<(), RegistryError> { self.mutate(id, |e| e.config.alias = alias) }
+    pub fn update_remote_display(&self, id: &str, remote_display: usize) -> Result<(), RegistryError> { self.mutate(id, |e| e.config.endpoint.remote_display = remote_display) }
+    pub fn mark_connecting(&self, id: &str) -> Result<(), RegistryError> { self.mutate(id, |e| e.status = SourceStatus::Connecting) }
     pub fn mark_connected(&self, id: &str) -> Result<(), RegistryError> {
-        self.update(id, |e| { e.status = SourceStatus::Connected; e.reconnect_attempt = 0; e.next_retry_at = None; e.last_error = None; })
+        self.mutate(id, |e| { e.status = SourceStatus::Connected; e.reconnect_attempt = 0; e.next_retry_at = None; e.last_error = None; })
     }
     pub fn mark_frame_received(&self, id: &str, frame_seq: u64, now: Instant) -> Result<(), RegistryError> {
-        self.update(id, |e| { e.status = SourceStatus::Receiving; e.last_frame_seq = frame_seq;
+        self.mutate(id, |e| { e.status = SourceStatus::Receiving; e.last_frame_seq = frame_seq;
             e.last_frame_at = Some(now); e.last_error = None; e.next_retry_at = None; })
     }
     pub fn mark_disconnected(&self, id: &str, error: Option<String>, now: Instant, jitter_unit: f64) -> Result<Duration, RegistryError> {
-        self.update(id, |e| {
+        self.mutate(id, |e| {
             let delay = self.policy.delay_for_attempt(e.reconnect_attempt, jitter_unit);
             e.reconnect_attempt = e.reconnect_attempt.saturating_add(1);
             // Unrepresentable Instant deadlines are bounded to the current instant.
@@ -153,6 +160,18 @@ impl SourceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn config_update_returns_old_and_preserves_runtime_state() {
+        let r=SourceRegistry::default();let now=Instant::now();
+        let original=SourceConfig{source_id:"s".into(),alias:"old".into(),endpoint:SourceEndpoint{host:"host".into(),..Default::default()}};
+        r.register(original.clone()).unwrap();r.mark_frame_received("s",42,now).unwrap();
+        let mut changed=original.clone();changed.alias="new".into();changed.endpoint.port=22222;
+        assert_eq!(r.update(changed.clone()).unwrap(),original);
+        let snapshot=r.snapshot("s",now).unwrap();assert_eq!(snapshot.status,SourceStatus::Receiving);assert_eq!(snapshot.last_frame_seq,42);assert_eq!(snapshot.endpoint,changed.endpoint);
+        changed.endpoint.port=0;assert!(r.update(changed.clone()).is_err());
+        changed.endpoint.port=21118;changed.source_id="absent".into();assert!(matches!(r.update(changed),Err(RegistryError::NotFound(_))));
+    }
+
     fn config(id: &str) -> SourceConfig { SourceConfig { source_id: id.into(), alias: id.into(), endpoint: SourceEndpoint { host: "sender".into(), ..SourceEndpoint::default() } } }
     #[test]
     fn validation_and_policy() {

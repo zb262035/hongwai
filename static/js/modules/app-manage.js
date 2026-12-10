@@ -440,25 +440,25 @@ async function refreshPresStatus() {
             const win = d.window ? ` · 前后${d.window}页` : ' · 不限页(只前进)';
             const nu = d.next_up;
             const anchor = d.deck_page ? ` · 进度:第${d.deck_page}页` : '';
-            const who = multi
-                ? `多角色 · 当前讲者: <b>${escapeHtml(d.speaker || '待声纹识别')}</b>`
-                : escapeHtml(d.user);
-            const prog = multi ? '' : ` · 已触发 <b>${Math.min(d.current + 1, d.total)}/${d.total}</b> 段`;
-            const nextTxt = nu
-                ? `下一关键字: <b>「${escapeHtml(nu.anchor)}」</b>· ${escapeHtml(nu.username || '?')} → 第${nu.page}页`
-                : '全部台词已播完';
-            el.innerHTML = `🟢 运行中 · ${who}${win}${anchor}${prog}` +
-                (d.last_matched ? ` · 最近命中: <b>${escapeHtml(d.last_matched.slice(0, 12))}</b>` : '') +
-                ` · ${nextTxt}` +
-                ` <a href="javascript:void(0)" onclick="presResyncPrompt()" style="margin-left:8px">重置进度</a>`;
+            const who = multi ? `多角色 · 当前说话人: ${d.speaker || '等待识别'}` : d.user;
+            const prog = multi ? '' : ` · 进度 ${Math.min(d.current + 1, d.total)}/${d.total} 段`;
+            const nextTxt = nu ? `下一目标: 「${nu.anchor}」（${nu.username || '全'} · 第${nu.page}页）` : '已到脚本末尾';
+            el.textContent = `● 运行中 · ${who}${win}${anchor}${prog}` +
+                (d.last_matched ? ` · 最近命中: ${d.last_matched.slice(0, 12)}` : '') + ` · ${nextTxt} `;
+            const resyncBtn = document.createElement('button');
+            resyncBtn.type = 'button';
+            resyncBtn.className = 'secondary small-btn';
+            resyncBtn.textContent = '重新同步';
+            resyncBtn.addEventListener('click', presResyncPrompt);
+            el.append(resyncBtn);
             el.style.color = 'var(--success)';
-            if (startBtn) startBtn.disabled = true;
-            if (stopBtn) stopBtn.disabled = false;
+            if (startBtn) { startBtn.disabled = true; startBtn.className = 'btn-state-on'; startBtn.textContent = '✓ 自动跟页运行中'; }
+            if (stopBtn) { stopBtn.disabled = false; stopBtn.className = 'btn-state-danger-outline'; stopBtn.textContent = '停止跟页'; }
         } else {
             el.innerText = d.total ? `未激活（脚本 ${d.total} 段就绪）` : '未激活（脚本为空）';
             el.style.color = '';
-            if (startBtn) startBtn.disabled = false;
-            if (stopBtn) stopBtn.disabled = true;
+            if (startBtn) { startBtn.disabled = false; startBtn.className = 'primary'; startBtn.textContent = '开启自动跟页'; }
+            if (stopBtn) { stopBtn.disabled = true; stopBtn.className = 'btn-state-danger-outline'; stopBtn.textContent = '停止跟页'; }
         }
         renderPresUsersProgress(d.users || []);
     } catch (e) { console.error(e); } finally {
@@ -619,6 +619,23 @@ async function refreshServerMics(forceRefresh) {
         if (!sel.options.length) {
             sel.innerHTML = '<option value="">无设备</option>';
         }
+        const updateMicButtons = () => {
+            const bindBtn = document.getElementById('server-mic-bind-btn');
+            const unbindBtn = document.getElementById('server-mic-unbind-btn');
+            const bound = d.current != null;
+            const same = bound && sel.value === String(d.current);
+            if (bindBtn) {
+                bindBtn.className = (same ? 'btn-state-on' : 'primary') + ' small-btn';
+                bindBtn.textContent = same ? '✓ 已绑定' : (bound ? '切换并绑定' : '绑定');
+                bindBtn.disabled = same || !sel.value;
+            }
+            if (unbindBtn) {
+                unbindBtn.className = 'btn-state-danger-outline small-btn';
+                unbindBtn.disabled = !bound;
+            }
+        };
+        sel.onchange = updateMicButtons;
+        updateMicButtons();
         const allBtn = document.getElementById('server-mic-all-btn');
         if (allBtn) allBtn.innerText = _serverMicShowAll ? '仅麦克风' : '全部';
         if (statusEl) {

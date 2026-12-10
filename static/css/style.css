@@ -257,7 +257,7 @@ button {
 }
 button:hover { background: var(--bg-hover); }
 button:active { transform: scale(0.97); }
-button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
+button:disabled:not(.btn-state-on) { opacity: 0.38; filter: grayscale(0.4); cursor: not-allowed; pointer-events: none; }
 
 button.primary { background: var(--accent-blue); color: #fff; border-color: transparent; }
 button.primary:hover { background: var(--accent-blue-hover); }
@@ -1814,6 +1814,11 @@ html *, html *::before, html *::after {
     font-size: 0.86rem;
     cursor: pointer;
 }
+.manual-check-row input[type="checkbox"] {
+    width: auto;
+    flex: 0 0 auto;
+    margin: 0;
+}
 .faq-list details {
     padding: 10px 14px;
     border-radius: 10px;
@@ -2076,3 +2081,58 @@ html *, html *::before, html *::after {
     font-size: 0.92rem;
     margin-bottom: 4px;
 }
+
+/* High-speed LAN Cast Panel (v20261207i) */
+.cast-addr-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+}
+.cast-ip-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 12px;
+    border-radius: 8px;
+    background: rgba(59, 130, 246, 0.14);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    color: var(--accent-blue);
+    font-size: 0.96rem;
+    letter-spacing: 0.3px;
+}
+
+.cast-active-badge { color: #166534; background: #dcfce7; border: 1px solid #86efac; border-radius: 999px; padding: 4px 9px; font-size: 12px; font-weight: 600; }
+/* Operator configuration checks and compact cast panel. */
+.studio-configuration-warning { background: #fff4cc; color: #604900; border: 1px solid #e6bc49; border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; }
+.studio-configuration-warning > div + div { margin-top: 6px; }
+.studio-reconnect-option { display: inline-flex; align-items: center; gap: 8px; width: auto; justify-content: flex-start; margin: 8px 0 16px; }
+#studio-cast-details[hidden], .studio-configuration-warning[hidden] { display: none; }
+
+.studio-reconnect-option input[type=checkbox] { width: auto; flex: 0 0 auto; margin: 0; }
+
+/* Semantic state buttons: keep confirmed state readable even when disabled. */
+button.btn-state-on {
+    background: #dcfce7; color: #15803d; border-color: #4ade80; font-weight: 600;
+}
+button.btn-state-on:hover { background: #bbf7d0; }
+button.btn-state-on:disabled {
+    background: #dcfce7; color: #15803d; border-color: #4ade80;
+    opacity: 0.92; filter: none; cursor: default; pointer-events: none;
+}
+button.btn-state-live {
+    background: #16a34a; color: #fff; border-color: #16a34a; font-weight: 600;
+    box-shadow: 0 0 0 3px #16a34a22, 0 3px 12px #16a34a40;
+}
+button.btn-state-live:hover { background: #15803d; border-color: #15803d; }
+button.btn-state-danger-outline {
+    background: #fef2f2; color: #dc2626; border-color: #fca5a5; font-weight: 600;
+}
+button.btn-state-danger-outline:hover { background: #fee2e2; }
+button.switch-tile.btn-state-on { box-shadow: 0 0 0 2px #4ade8040; }
+button.switch-tile.btn-state-on .tile-sub { color: #15803d; }

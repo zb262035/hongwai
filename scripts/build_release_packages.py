@@ -37,7 +37,7 @@ def archive(root, target):
             z.write(p, name)
 
 
-def build_app(root=ROOT, include_python_env=False):
+def build_app(root=ROOT, include_python_env=False, shell_publish_dir='publish'):
     root = safe_path(root/'scripts').parent
     out = safe_path(root/'dist/release')
     out.mkdir(parents=True, exist_ok=True)
@@ -46,7 +46,9 @@ def build_app(root=ROOT, include_python_env=False):
         files(dest)
         shutil.rmtree(dest)
     dest.mkdir()
-    copy_tree(root/'desktop-shell/publish', dest)
+    if shell_publish_dir not in ('publish', 'publish-next'):
+        raise ValueError('Invalid shell publish directory')
+    copy_tree(root/'desktop-shell'/shell_publish_dir, dest)
     for name in ('app', 'templates', 'static', 'scripts'):
         copy_tree(root/name, dest/name)
     for name in ('director-runtime/target/release/hongwai-director.exe', 'rustdesk-p0/target/release/librustdesk.dll', 'dist/hongwai-sender-win-x64.zip'):
@@ -54,6 +56,16 @@ def build_app(root=ROOT, include_python_env=False):
         dst = dest/name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+    cast_tools = ('dist/cast-tools/ffmpeg.exe', 'dist/cast-tools/FFmpeg-LICENSE.txt')
+    include_cast_tools = all(safe_path(root/name).is_file() for name in cast_tools)
+    optional = list(cast_tools) if include_cast_tools else []
+    optional.append('dist/hongwai-cast-sender-win-x64.zip')
+    for name in optional:
+        src = safe_path(root/name)
+        if src.is_file():
+            dst = dest/name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
     if not (dest/'HongwaiStudio.exe').is_file():
         raise ValueError('缺少自包含发布 HongwaiStudio.exe')
     for name in ('start-director-voice.bat', 'stop-director.bat'):
@@ -83,6 +95,8 @@ def build_app(root=ROOT, include_python_env=False):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst)
     notice = 'AGPL-3.0：动态加载 librustdesk.dll 不免除许可义务。对应源码及修改后的完整文件位于 corresponding-source/（含 rustdesk-p0/libs/hbb_common、director、director-runtime），应用 Python 源码位于 app/、scripts/。修改文件/补丁基线、提交、依赖及合规清单见 compliance/compliance-manifest.json；构建说明及硬件验收边界见 corresponding-source/docs/。完整修改文件可对清单基线生成补丁。分发前须复核源码、版权通知、第三方许可、网络交互源码访问及发送端能力限制；本构建不表示硬件验收或对外发布批准。\n'
+    if include_cast_tools:
+        notice += 'FFmpeg: ???????? dist/cast-tools/FFmpeg-LICENSE.txt?\n'
     (dest/'THIRD_PARTY_NOTICES.txt').write_text(notice, encoding='utf-8')
     if include_python_env:
         # Explicit read-only exception for the requested isolated environment.
@@ -163,14 +177,18 @@ def main():
     parser.add_argument('--include-python-env', action='store_true')
     parser.add_argument('--build-models-pack', action='store_true')
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--verify', action='store_true', help='Verify archives after building')
+    parser.add_argument('--shell-publish-dir', choices=('publish', 'publish-next'), default='publish')
     args = parser.parse_args()
     if args.verify_only:
         verify_release()
     else:
         if args.app_only or not args.build_models_pack:
-            print(build_app(include_python_env=args.include_python_env))
+            print(build_app(include_python_env=args.include_python_env, shell_publish_dir=args.shell_publish_dir))
         if args.build_models_pack:
             print(build_models())
+        if args.verify:
+            verify_release()
 
 if __name__ == '__main__':
     main()

@@ -48,6 +48,23 @@ class ReleasePackagesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             models.verify_tree(dest, 'SHA256SUMS.txt')
 
+    def test_optional_cast_tools_and_sender(self):
+        names = ('dist/cast-tools/ffmpeg.exe', 'dist/cast-tools/FFmpeg-LICENSE.txt',
+                 'dist/hongwai-cast-sender-win-x64.zip')
+        for name in names:
+            p = self.root/name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'cast-fixture')
+        dest = build.build_app(self.root)
+        with zipfile.ZipFile(dest.with_suffix('.zip')) as z:
+            for name in names: self.assertEqual(z.read(name), b'cast-fixture')
+            self.assertIn('FFmpeg-LICENSE.txt', z.read('THIRD_PARTY_NOTICES.txt').decode('utf-8'))
+        build.verify_release(self.root)
+        (self.root/names[1]).unlink()
+        dest = build.build_app(self.root)
+        self.assertFalse((dest/names[0]).exists())
+        self.assertTrue((dest/names[2]).exists())
+
     def test_models_roundtrip_and_tamper(self):
         archive = build.build_models(self.root)
         target = self.root/'installed'

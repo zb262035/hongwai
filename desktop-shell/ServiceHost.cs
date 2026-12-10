@@ -31,7 +31,7 @@ internal sealed class ServiceHost : IDisposable
             if (File.Exists(path)) return path;
         throw new InvalidOperationException("未找到 Python 解释器，请安装包含 python-env/python.exe 的完整发行包。");
     }
-    readonly string pipe = "HongwaiShutdown-" + Guid.NewGuid().ToString("N");
+    string pipe = "HongwaiShutdown-" + Guid.NewGuid().ToString("N");
     readonly CookieContainer cookies = new();
     readonly HttpClient http;
     Process? process;
@@ -39,6 +39,7 @@ internal sealed class ServiceHost : IDisposable
     string? control, operatorToken;
     bool stopping;
     int recognitionPid;
+    readonly SemaphoreSlim lifecycleGate = new(1);
     readonly SemaphoreSlim authGate = new(1);
     public bool ModelsMissing => !Directory.Exists(Path.Combine(Root, "models"));
     public string? Session => cookies.GetCookies(new Uri(Origin))["hongwai_next_session"]?.Value;
@@ -55,6 +56,27 @@ internal sealed class ServiceHost : IDisposable
 
     public async Task StartAsync()
     {
+        await lifecycleGate.WaitAsync();
+        try { await StartCoreAsync(); }
+        catch { await StopCoreAsync(); throw; }
+        finally { lifecycleGate.Release(); }
+    }
+    public async Task RestartAsync()
+    {
+        await lifecycleGate.WaitAsync();
+        try
+        {
+            await StopCoreAsync();
+            process?.Dispose(); process = null;
+            stopping = false; recognitionPid = 0;
+            pipe = "HongwaiShutdown-" + Guid.NewGuid().ToString("N");
+            await StartCoreAsync();
+        }
+        catch { await StopCoreAsync(); throw; }
+        finally { lifecycleGate.Release(); }
+    }
+    async Task StartCoreAsync()
+    {
         var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
         var occupied = listeners.Where(x => new[] {35888,35889,35890,35891}.Contains(x.Port)).Select(x => x.Port).Distinct().ToArray();
         if (occupied.Length > 0) throw new InvalidOperationException("端口已被现有服务占用：" + string.Join("、", occupied) + "。请先自行确认并关闭冲突服务；程序不会终止外部进程。");
@@ -70,14 +92,19 @@ internal sealed class ServiceHost : IDisposable
         { WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
           RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (string key in info.Environment.Keys.Where(k => k.StartsWith("HONGWAI_", StringComparison.OrdinalIgnoreCase)).ToArray()) info.Environment.Remove(key);
+        foreach (string key in new[] { "HONGWAI_CAST_FFMPEG", "HONGWAI_CAST_LISTEN", "HONGWAI_OUTPUT_FPS" })
+            if (Environment.GetEnvironmentVariable(key) is string value) info.Environment[key] = value;
+        string castFfmpeg = Path.Combine(AppRoot, "dist", "cast-tools", "ffmpeg.exe");
+        if (!info.Environment.ContainsKey("HONGWAI_CAST_FFMPEG") && File.Exists(castFfmpeg))
+            info.Environment["HONGWAI_CAST_FFMPEG"] = castFfmpeg;
         info.Environment["HONGWAI_DESKTOP_DATA_DIR"] = DataRoot;
         info.Environment["PYTHONIOENCODING"] = "utf-8";
-        foreach (var arg in new[] { "-m", "scripts.run_director_stack", "--tokens-from-stdin", "--shutdown-pipe", pipe,
+        foreach (var arg in new[] { "-m", "scripts.run_director_stack", "--tokens-from-stdin", "--restart-director", "--shutdown-pipe", pipe,
             "--python-exe", python, "--director-bin", Path.Combine(Root,"director-runtime","target","release","hongwai-director.exe"),
             "--state-dir", Path.Combine(DataRoot,"data","director"), "--deck-root", Path.Combine(DataRoot,"data","decks"),
             "--log-dir", Path.Combine(DataRoot,"logs","director-stack"), "--receiver-backend", "rustdesk", "--rustdesk-dll", Path.Combine(Root,"rustdesk-p0","target","release","librustdesk.dll"),
             "--rustdesk-profile-dir", Path.Combine(DataRoot,"data","field-rustdesk-profile") }) info.ArgumentList.Add(arg);
-        if (!ModelsMissing) info.ArgumentList.Add("--preload-models");
+        if (!ModelsMissing && Environment.GetEnvironmentVariable("HONGWAI_PRELOAD_MODELS") != "0") info.ArgumentList.Add("--preload-models");
         process = Process.Start(info) ?? throw new InvalidOperationException("无法启动监督进程。");
         // Children cannot be spawned until stdin EOF. Assign job before provisioning.
         if (!AssignProcessToJobObject(job, process.Handle))
@@ -122,6 +149,12 @@ internal sealed class ServiceHost : IDisposable
         return Task.FromResult(recognitionPid != 0 && owner != recognitionPid);
     }
     public async Task StopAsync()
+    {
+        await lifecycleGate.WaitAsync();
+        try { await StopCoreAsync(); }
+        finally { lifecycleGate.Release(); }
+    }
+    async Task StopCoreAsync()
     {
         if (stopping) return;
         stopping = true;

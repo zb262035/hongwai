@@ -20,7 +20,7 @@ pub struct OutputControllerConfig {
     pub presenter: PresenterPreference,
 }
 impl Default for OutputControllerConfig {
-    fn default() -> Self { Self { mode:OutputWindowMode::Visible, frame_interval:Duration::from_millis(33), topology_poll_interval:Duration::from_secs(1), presenter:PresenterPreference::default() } }
+    fn default() -> Self { Self { mode:OutputWindowMode::Visible, frame_interval:Duration::from_nanos(1_000_000_000 / 60), topology_poll_interval:Duration::from_secs(1), presenter:PresenterPreference::default() } }
 }
 #[derive(Clone, Debug)]
 pub struct OutputRuntimeStatus {
@@ -125,10 +125,13 @@ impl OutputController {
             let mut cache:CanvasCache=BTreeMap::new();
             let mut states=BTreeMap::new();
             let mut next_poll=Instant::now();
+            let mut next_frame=next_poll;
             loop {
                 let request={let guard=s.0.lock().unwrap_or_else(|e|e.into_inner()); if guard.stop {break;} guard.requested};
                 let now=Instant::now();
                 let reconcile=now>=next_poll || request>s.0.lock().unwrap_or_else(|e|e.into_inner()).completed;
+                let frame_due=now>=next_frame;
+                if frame_due { next_frame=advance_deadline(next_frame,now,config.frame_interval); }
                 let mut topology_error=None;
                 if reconcile {
                     let physical=match enumerate() { Ok(p)=>p,Err(_)=>{topology_error=Some("output_enumeration_failed".to_string());vec![]} };
@@ -161,6 +164,7 @@ impl OutputController {
                     }
                     if let Some((_,w))=windows.get(&role) {
                         if let BindingStatus::Bound(p)=state {
+                            if frame_due {
                             let (spec_key,spec)=if role==OutputRole::Tv1Layout {
                                 let (revision,spec)=layout.active();
                                 (SpecKey::Layout(revision),spec)
@@ -176,6 +180,7 @@ impl OutputController {
                             }
                         }
                     }
+                    }
                     let ws=windows.get(&role).map(|(_,w)|w.status());
                     snapshot.insert(role,OutputRuntimeStatus {binding_state,window_open:ws.as_ref().map_or(false,|w|w.alive),presenter_backend:ws.as_ref().map(|w|w.backend_name.into()),adapter_name:ws.as_ref().and_then(|w|w.adapter_name.clone()),frames_presented:ws.as_ref().map_or(0,|w|w.presented_frames),last_error:error.or_else(||ws.and_then(|w|w.last_error.map(|_|"output_window_error".into())))});
                 }
@@ -183,7 +188,9 @@ impl OutputController {
                 let mut guard=s.0.lock().unwrap_or_else(|e|e.into_inner());
                 guard.completed=request;s.1.notify_all();
                 if guard.stop {break;}
-                if guard.requested==request {let _=s.1.wait_timeout(guard,config.frame_interval.min(next_poll.saturating_duration_since(Instant::now()))).unwrap_or_else(|e|e.into_inner());}
+                let finished=Instant::now();
+                if finished>=next_frame {next_frame=advance_deadline(next_frame,finished,config.frame_interval);}
+                if guard.requested==request {let _=s.1.wait_timeout(guard,next_frame.min(next_poll).saturating_duration_since(Instant::now())).unwrap_or_else(|e|e.into_inner());}
             }
             drop(windows); // Joins every HWND owner before publishing closed status.
             for status in st.lock().unwrap_or_else(|e|e.into_inner()).values_mut() {status.window_open=false;}
@@ -220,6 +227,15 @@ mod tests {
     fn wait(c:&OutputController, predicate:impl Fn(&Value)->bool) -> Value {
         let deadline=Instant::now()+Duration::from_secs(10);
         loop {let s=c.status_json();if predicate(&s) {return s;}assert!(Instant::now()<deadline,"{s}");thread::sleep(Duration::from_millis(10));}
+    }
+    #[test]
+    fn output_controller_deadlines_skip_overruns_and_keep_phase() {
+        let interval=OutputControllerConfig::default().frame_interval;
+        assert_eq!(interval,Duration::from_nanos(1_000_000_000/60));
+        let start=Instant::now();let deadline=advance_deadline(start,start+interval*5+Duration::from_nanos(1),interval);
+        assert_eq!(deadline,start+interval*6);
+        assert_eq!(advance_deadline(deadline,deadline-Duration::from_nanos(1),interval),deadline+interval);
+        // Early wakeups do not call advance_deadline and therefore retain phase.
     }
     #[test]
     fn overlay_revision_invalidates_static_canvas_and_preserves_cache_hits() {
@@ -391,4 +407,9 @@ mod tests {
         for role in ["tv1_layout","tv2_program"] {assert_eq!(c.status_json()["roles"][role]["window_open"],false);}
         pool.disconnect("camera","test").unwrap();assert_eq!(backend.stop_count(),1);
     }
+}
+
+fn advance_deadline(deadline:Instant, now:Instant, interval:Duration)->Instant {
+    let steps=now.saturating_duration_since(deadline).as_nanos()/interval.as_nanos()+1;
+    deadline+Duration::from_nanos((steps*interval.as_nanos()).min(u64::MAX as u128) as u64)
 }

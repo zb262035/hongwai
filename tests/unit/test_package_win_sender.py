@@ -18,6 +18,8 @@ class PackageWinSenderTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.exe = self.base / "dummy.exe"
         self.exe.write_bytes(b"MZ" + b"\x00" * 128)
+        self.tray = self.base / "tray.exe"
+        self.tray.write_bytes(b"MZ fake tray")
         self.output = self.base / "output"
         self.name = "test-sender"
         self.folder = self.output / self.name
@@ -25,7 +27,7 @@ class PackageWinSenderTests(unittest.TestCase):
 
     def run_cli(self, *extra):
         return subprocess.run([sys.executable, str(pack.ROOT / "scripts/package_win_sender.py"),
-                               "--sender-exe", str(self.exe), "--output-dir", str(self.output),
+                               "--sender-exe", str(self.exe), "--tray-exe", str(self.tray), "--output-dir", str(self.output),
                                "--package-name", self.name, *extra],
                               capture_output=True, text=True, encoding="utf-8")
 
@@ -49,7 +51,8 @@ class PackageWinSenderTests(unittest.TestCase):
                 filename = info.filename.split("/", 1)[1]
                 self.assertEqual(archive.read(info), (self.folder / filename).read_bytes())
         lines = (self.folder / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(pack.FILES), 6)
         for line, filename in zip(lines, pack.PAYLOAD):
             self.assertEqual(line, hashlib.sha256((self.folder / filename).read_bytes()).hexdigest() + "  " + filename)
         self.assertEqual((self.folder / "LICENSE-AGPL-3.0.txt").read_bytes(),
@@ -105,6 +108,33 @@ class PackageWinSenderTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), pack.FILES)
         self.assertEqual((self.folder / "hongwai-sender.exe").read_bytes(), self.exe.read_bytes())
         self.assertEqual(self.run_cli("--verify-only").returncode, 0)
+
+    def test_legacy_upgrade_and_tampered_legacy_refused(self):
+        self.build()
+        (self.folder / "HongwaiSenderTray.exe").unlink()
+        manifest = "".join(f"{pack.digest((self.folder / f).read_bytes())}  {f}\n"
+                           for f in pack.LEGACY_PAYLOAD).encode()
+        (self.folder / "SHA256SUMS.txt").write_bytes(manifest)
+        with zipfile.ZipFile(self.zip, "w") as archive:
+            for f in pack.LEGACY_FILES:
+                archive.writestr(self.name + "/" + f, (self.folder / f).read_bytes())
+        legacy_zip = self.zip.read_bytes()
+        self.assertNotEqual(self.run_cli("--verify-only").returncode, 0)
+        (self.folder / "hongwai-sender.exe").write_bytes(b"tampered")
+        self.assertNotEqual(self.run_cli().returncode, 0)
+        self.assertEqual(self.zip.read_bytes(), legacy_zip)
+        with zipfile.ZipFile(self.zip) as archive:
+            (self.folder / "hongwai-sender.exe").write_bytes(archive.read(self.name + "/hongwai-sender.exe"))
+        self.build()
+        self.assertEqual(self.run_cli("--verify-only").returncode, 0)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), pack.FILES)
+
+    def test_invalid_tray_rejected_before_overwrite(self):
+        self.build()
+        before = self.zip.read_bytes()
+        self.tray.write_bytes(b"invalid")
+        self.assertNotEqual(self.run_cli().returncode, 0)
+        self.assertEqual(self.zip.read_bytes(), before)
 
     def test_spoofed_two_file_staging_and_unrelated_zip_are_refused(self):
         self.folder.mkdir(parents=True)
@@ -177,7 +207,7 @@ class PackageWinSenderTests(unittest.TestCase):
         for name in ["../escape", "..", ".", "bad/name", "bad\\name", "", "bad:name", "bad."]:
             with self.subTest(name=name):
                 self.assertNotEqual(self.run_cli("--package-name", name).returncode, 0)
-        for option in ["--sender-exe", "--output-dir"]:
+        for option in ["--sender-exe", "--tray-exe", "--output-dir"]:
             for path in ["C:/hongwai/file", "C:/hongwai-next-rustdesk/file", "C:/external/file", str(pack.ROOT)]:
                 with self.subTest(option=option, path=path):
                     self.assertNotEqual(self.run_cli(option, path).returncode, 0)

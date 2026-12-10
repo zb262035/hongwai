@@ -123,6 +123,7 @@ impl CredentialVault {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
+            .filter(|key|key.as_str()!="__cast_passphrase__")
             .cloned()
             .collect()
     }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub enum ReceiverStatusEvent { Connected, Fatal(&'static str), Ignored }
 pub fn classify_receiver_status(kind: &str, text: &str) -> ReceiverStatusEvent {
     match kind {
+        "cast_stream_closed" => ReceiverStatusEvent::Fatal("cast_stream_closed"),
         "connected" => ReceiverStatusEvent::Connected,
         "input-password" => ReceiverStatusEvent::Fatal("password_required"),
         "re-input-password" => ReceiverStatusEvent::Fatal("auth_failed"),
@@ -35,10 +36,14 @@ pub trait ReceiverBackend:Send+Sync {
     fn start_session(&self,session_id:u64,session_epoch:u64,config:&SourceConfig,secret:Option<&str>,sink:FrameSink)->Result<(),String>;
     fn stop_session(&self,session_id:u64)->Result<(),String>;
 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum BackendKind { Pull, LanCast }
+static NEXT:AtomicU64=AtomicU64::new(1);
+fn identity()->u64 { NEXT.fetch_add(1,Ordering::SeqCst) }
 #[derive(Clone,Copy)]
-struct Active {id:u64,epoch:u64,remote_display:usize,failed:bool}
+struct Active {backend:BackendKind,id:u64,epoch:u64,remote_display:usize,failed:bool}
 #[derive(Default)]
-struct Sessions {active:HashMap<String,Active>,retiring:HashMap<String,Active>,epochs:HashMap<String,u64>}
+struct Sessions {active:HashMap<String,Active>,retiring:HashMap<u64,(String,Active)>,epochs:HashMap<String,u64>}
 pub struct SessionPoolInner {pub registry:Arc<SourceRegistry>,pub frames:Arc<FrameDistributor>,sessions:Mutex<Sessions>,stale_epoch_dropped:AtomicU64,wrong_display_dropped:AtomicU64}
 impl SessionPoolInner {
     pub fn poll_source_for_render(&self, source_id: &str, consumer_id: &str, now: Instant) -> ConsumerFrameState {
@@ -118,12 +123,40 @@ impl FrameSink {
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct SessionPoolMetrics {pub stale_epoch_dropped:u64,pub wrong_display_dropped:u64}
 pub struct SessionPool {
-    pub inner:Arc<SessionPoolInner>,backend:Arc<dyn ReceiverBackend>,vault:Option<Arc<CredentialVault>>,
+    pub inner:Arc<SessionPoolInner>,backend:Arc<dyn ReceiverBackend>,push_backend:Mutex<Option<Arc<dyn ReceiverBackend>>>,vault:Option<Arc<CredentialVault>>,
     operations:Mutex<HashMap<String,Arc<Mutex<()>>>>,
 }
 impl SessionPool {
     pub fn new(registry:Arc<SourceRegistry>,frames:Arc<FrameDistributor>,backend:Arc<dyn ReceiverBackend>,vault:Option<Arc<CredentialVault>>)->Self {
-        Self {inner:Arc::new(SessionPoolInner {registry,frames,sessions:Mutex::new(Sessions::default()),stale_epoch_dropped:AtomicU64::new(0),wrong_display_dropped:AtomicU64::new(0)}),backend,vault,operations:Mutex::new(HashMap::new())}
+        Self {inner:Arc::new(SessionPoolInner {registry,frames,sessions:Mutex::new(Sessions::default()),stale_epoch_dropped:AtomicU64::new(0),wrong_display_dropped:AtomicU64::new(0)}),backend,push_backend:Mutex::new(None),vault,operations:Mutex::new(HashMap::new())}
+    }
+    pub fn set_push_backend(&self, backend:Arc<dyn ReceiverBackend>) {
+        *self.push_backend.lock().unwrap_or_else(|e|e.into_inner())=Some(backend);
+    }
+    pub fn with_push_backend(self, backend:Arc<dyn ReceiverBackend>)->Self {self.set_push_backend(backend);self}
+    fn stop_record(&self, record:Active)->Result<(),String> {
+        let backend=match record.backend {BackendKind::Pull=>self.backend.clone(),BackendKind::LanCast=>self.push_backend.lock().unwrap_or_else(|e|e.into_inner()).clone().ok_or("cast_backend_unavailable")?};
+        backend.stop_session(record.id)
+    }
+    /// A candidate has no admission to the active frame stream until promotion.
+    pub fn publisher_candidate(&self,source_id:&str)->FrameSink {
+        FrameSink {source_id:source_id.into(),session_id:identity(),session_epoch:identity(),inner:self.inner.clone()}
+    }
+    /// Called only after the decoder has validated a complete first frame.
+    pub fn promote_publisher(&self,sink:&FrameSink,first_frame:FrameInput,now:Instant)->Result<(),String> {
+        if !Arc::ptr_eq(&sink.inner,&self.inner) {return Err("invalid_candidate".into());}
+        if first_frame.remote_display != 0 || first_frame.format.min_buffer_len(first_frame.width,first_frame.height,first_frame.stride).map_or(true,|len|first_frame.bytes.len()<len) {return Err("invalid_cast_frame".into());}
+        let operation=self.operation(&sink.source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
+        if self.push_backend.lock().unwrap_or_else(|e|e.into_inner()).is_none() {return Err("cast_backend_unavailable".into());}
+        if self.inner.registry.snapshot(&sink.source_id,Instant::now()).is_none() {return Err("source_not_found".into());}
+        let old={let mut sessions=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
+            if sessions.epochs.get(&sink.source_id).map_or(false,|epoch|*epoch>=sink.session_epoch) {return Err("stale_candidate".into());}
+            sessions.epochs.insert(sink.source_id.clone(),sink.session_epoch);
+            let old=sessions.active.insert(sink.source_id.clone(),Active {backend:BackendKind::LanCast,id:sink.session_id,epoch:sink.session_epoch,remote_display:0,failed:false});
+            let frame=self.inner.frames.publish(&sink.source_id,first_frame,now).map_err(|_|"invalid_cast_frame")?;
+            self.inner.registry.mark_frame_received(&sink.source_id,frame.frame_seq,now).map_err(|_|"source_not_found")?;old};
+        if let Some(old)=old {if self.stop_record(old).is_err() {self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).retiring.insert(old.id,(sink.source_id.clone(),old));}}
+        Ok(())
     }
     pub fn metrics(&self)->SessionPoolMetrics {SessionPoolMetrics {stale_epoch_dropped:self.inner.stale_epoch_dropped.load(Ordering::Relaxed),wrong_display_dropped:self.inner.wrong_display_dropped.load(Ordering::Relaxed)}}
     fn operation(&self,id:&str)->Arc<Mutex<()>> {self.operations.lock().unwrap_or_else(|e|e.into_inner()).entry(id.into()).or_default().clone()}
@@ -131,20 +164,21 @@ impl SessionPool {
         let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
         let failed={
             let sessions=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
-            if let Some(s)=sessions.active.get(source_id) {if !s.failed {return Ok((s.id,s.epoch))}}
-            if sessions.retiring.contains_key(source_id) {return Err("session_stop_pending".into())}
+            if let Some(s)=sessions.active.get(source_id) {if !s.failed && s.backend==BackendKind::Pull {return Ok((s.id,s.epoch))}}
+            if sessions.retiring.values().any(|(source,_)|source==source_id) {return Err("session_stop_pending".into())}
             sessions.active.contains_key(source_id)
         };
         if failed {self.disconnect_locked(source_id)?;}
         let snapshot=self.inner.registry.snapshot(source_id,Instant::now()).ok_or("source_not_found")?;
         let config=SourceConfig {source_id:snapshot.source_id,alias:snapshot.alias,endpoint:snapshot.endpoint};
         let secret=match &config.endpoint.credential_ref {
+            Some(reference) if reference=="__cast_passphrase__"=>return Err("reserved_credential_ref".into()),
             Some(reference)=>Some(self.vault.as_ref().ok_or("credential_vault_unavailable")?.get(reference).map_err(|_|"credential_unavailable")?.ok_or("credential_not_found")?),None=>None,
         };
-        static NEXT:AtomicU64=AtomicU64::new(1);let id=NEXT.fetch_add(1,Ordering::Relaxed);
+        let id=identity();
         let epoch={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
-            let epoch=s.epochs.entry(source_id.into()).or_default();*epoch=epoch.checked_add(1).ok_or("session_epoch_exhausted")?;let epoch=*epoch;
-            s.active.insert(source_id.into(),Active {id,epoch,remote_display:config.endpoint.remote_display,failed:false});epoch};
+            let epoch=s.epochs.entry(source_id.into()).or_default();*epoch=identity();let epoch=*epoch;
+            s.active.insert(source_id.into(),Active {backend:BackendKind::Pull,id,epoch,remote_display:config.endpoint.remote_display,failed:false});epoch};
         if self.inner.registry.mark_connecting(source_id).is_err() {
             self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).active.remove(source_id);
             return Err("source_not_found".into());
@@ -152,7 +186,7 @@ impl SessionPool {
         let sink=FrameSink {source_id:source_id.into(),session_id:id,session_epoch:epoch,inner:self.inner.clone()};
         if self.backend.start_session(id,epoch,&config,secret.as_deref(),sink).is_err() {
             let active=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).active.remove(source_id);
-            if self.backend.stop_session(id).is_err() {if let Some(active)=active {self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).retiring.insert(source_id.into(),active);}}
+            if self.backend.stop_session(id).is_err() {if let Some(active)=active {self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).retiring.insert(active.id,(source_id.into(),active));}}
             let _=self.inner.registry.mark_disconnected(source_id,Some("backend_start_failed".into()),Instant::now(),0.0);return Err("backend_start_failed".into())
         }
         {
@@ -166,6 +200,22 @@ impl SessionPool {
     }
     // The callback owns config locking, unregister, durable persistence and
     // rollback. The source lifecycle lock spans teardown and that transaction.
+    /// operation -> config lock. Caller supplies the shared configuration lock.
+    pub fn update_source<F,E>(&self, source_id:&str, new_config:SourceConfig, config_lock:&Mutex<()>, persist_under_config_lock:F)->Result<bool,SessionPoolError>
+    where F:FnOnce()->Result<(),E> {
+        let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
+        let _config=config_lock.lock().unwrap_or_else(|e|e.into_inner());
+        let old=self.inner.registry.snapshot(source_id,Instant::now()).ok_or("source_not_found")?;
+        if new_config.source_id!=source_id || new_config.endpoint.host.trim().is_empty() || new_config.endpoint.port==0 {return Err("invalid_source".into());}
+        let disconnected=old.endpoint!=new_config.endpoint && self.active_session(source_id).map_or(false,|(kind,_,_)|kind==BackendKind::Pull);
+        if disconnected {self.disconnect_locked(source_id)?;}
+        let previous=self.inner.registry.update(new_config).map_err(|_|"invalid_source")?;
+        if persist_under_config_lock().is_err() {
+            self.inner.registry.update(previous).expect("config lock protects rollback");
+            return Err("source_persist_failed".into());
+        }
+        Ok(disconnected)
+    }
     pub fn remove_source<F,E>(&self,source_id:&str,_reason:&str,on_removed_under_config_lock:F)->Result<(),SessionPoolError>
     where F:FnOnce()->Result<(),E> {
         let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
@@ -177,22 +227,36 @@ impl SessionPool {
         let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
         self.disconnect_locked(source_id)
     }
+    pub fn active_session(&self,source_id:&str)->Option<(BackendKind,u64,u64)> {
+        self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).active.get(source_id).map(|s|(s.backend,s.id,s.epoch))
+    }
+    pub fn disconnect_if_current(&self,source_id:&str,id:u64)->Result<(),String> {
+        let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
+        let current=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).active.get(source_id).map_or(false,|s|s.id==id);
+        if current {self.disconnect_locked(source_id)}else{Ok(())}
+    }
+    pub fn disconnect_backend(&self,source_id:&str,backend:BackendKind)->Result<(),String> {
+        let operation=self.operation(source_id);let _operation=operation.lock().unwrap_or_else(|e|e.into_inner());
+        let matches=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).active.get(source_id).map_or(false,|s|s.backend==backend);
+        if matches {self.disconnect_locked(source_id)}else{Ok(())}
+    }
     fn disconnect_locked(&self,source_id:&str)->Result<(),String> {
-        let active={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
-            let epoch=s.epochs.entry(source_id.into()).or_default();*epoch=epoch.saturating_add(1);
-            s.active.remove(source_id).or_else(||s.retiring.remove(source_id))};
-        // Publish the fence and disconnected status before potentially slow teardown.
-        self.inner.registry.mark_disconnected(source_id,Some("session_disconnected".into()),Instant::now(),0.0).map_err(|_|"source_not_found")?;
-        let failed=active.map_or(false,|a| {
-            if self.backend.stop_session(a.id).is_err() {self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).retiring.insert(source_id.into(),a);true} else {false}
-        });
-        if failed {Err("backend_stop_failed".into())} else {Ok(())}
+        let records={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());
+            s.epochs.insert(source_id.into(),identity());
+            let mut records:Vec<_>=s.active.remove(source_id).into_iter().collect();
+            let ids:Vec<_>=s.retiring.iter().filter(|(_, (source,_))|source==source_id).map(|(id,_)|*id).collect();
+            for id in ids {if let Some((_,record))=s.retiring.remove(&id){records.push(record);}}records};
+        let found=self.inner.registry.mark_disconnected(source_id,Some("session_disconnected".into()),Instant::now(),0.0).is_ok();
+        let mut failed=false;
+        for record in records {if self.stop_record(record).is_err() {self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner()).retiring.insert(record.id,(source_id.into(),record));failed=true;}}
+        if !found {Err("source_not_found".into())}else if failed {Err("backend_stop_failed".into())}else{Ok(())}
+
     }
 }
 impl Drop for SessionPool {
     fn drop(&mut self) {
-        let sessions={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());let mut values=s.active.drain().map(|(_,v)|v).collect::<Vec<_>>();values.extend(s.retiring.drain().map(|(_,v)|v));values};
-        for session in sessions {let _=self.backend.stop_session(session.id);}
+        let sessions={let mut s=self.inner.sessions.lock().unwrap_or_else(|e|e.into_inner());let mut values=s.active.drain().map(|(_,v)|v).collect::<Vec<_>>();values.extend(s.retiring.drain().map(|(_,(_,v))|v));values};
+        for session in sessions {let _=self.stop_record(session);}
     }
 }
 #[derive(Default)]
@@ -214,6 +278,72 @@ mod tests {
     use super::*;
     use hongwai_director::{PixelFormat,SourceEndpoint};
     fn input()->FrameInput {FrameInput {remote_display:2,width:1,height:1,stride:4,format:PixelFormat::Bgra8,bytes:vec![0,0,255,255]}}
+    fn cast_frame()->FrameInput {let mut frame=input();frame.remote_display=0;frame}
+    #[test]
+    fn update_preserves_alias_connection_rolls_back_and_protects_cast() {
+        let registry=Arc::new(SourceRegistry::default());
+        let mut c=SourceConfig{source_id:"s".into(),alias:"old".into(),endpoint:SourceEndpoint{host:"sender".into(),remote_display:2,..Default::default()}};
+        registry.register(c.clone()).unwrap();let backend=Arc::new(MockReceiverBackend::default());
+        let pool=SessionPool::new(registry.clone(),Arc::new(FrameDistributor::new()),backend.clone(),None).with_push_backend(Arc::new(MockReceiverBackend::default()));
+        let lock=Mutex::new(());let (id,_)=pool.connect("s").unwrap();
+        backend.sink(id).unwrap().push_frame(input(),Instant::now());
+        c.alias="new".into();assert!(!pool.update_source("s",c.clone(),&lock,||Ok::<_,()>(())).unwrap());
+        assert_eq!(pool.active_session("s").unwrap().1,id);assert_eq!(registry.snapshot("s",Instant::now()).unwrap().last_frame_seq,1);
+        c.endpoint.host="other".into();c.endpoint.port=22222;
+        assert!(pool.update_source("s",c.clone(),&lock,||Ok::<_,()>(())).unwrap());assert_eq!(backend.stop_count(),1);
+        assert_eq!(registry.snapshot("s",Instant::now()).unwrap().source_id,"s");
+        let previous=c.clone();c.alias="failed".into();assert_eq!(pool.update_source("s",c.clone(),&lock,||Err::<(),_>(())).unwrap_err(),"source_persist_failed");
+        assert_eq!(registry.snapshot("s",Instant::now()).unwrap().alias,previous.alias);
+        let candidate=pool.publisher_candidate("s");pool.promote_publisher(&candidate,cast_frame(),Instant::now()).unwrap();
+        c.endpoint.remote_display=3;assert!(!pool.update_source("s",c.clone(),&lock,||Ok::<_,()>(())).unwrap());
+        assert_eq!(pool.active_session("s").unwrap().0,BackendKind::LanCast);assert!(candidate.push_frame(cast_frame(),Instant::now()));
+        assert_eq!(pool.update_source("missing",c,&lock,||Ok::<_,()>(())).unwrap_err(),"source_not_found");
+    }
+    #[test]
+    fn cast_cross_backend_replacement_fences_old_callbacks_and_retains_source() {
+        let registry=Arc::new(SourceRegistry::default());let frames=Arc::new(FrameDistributor::new());
+        let config=SourceConfig{source_id:"s".into(),alias:"original".into(),endpoint:SourceEndpoint{host:"sender".into(),remote_display:2,..Default::default()}};
+        registry.register(config.clone()).unwrap();let pull=Arc::new(MockReceiverBackend::default());let push=Arc::new(MockReceiverBackend::default());
+        let pool=Arc::new(SessionPool::new(registry.clone(),frames,pull.clone(),None).with_push_backend(push.clone()));
+        let (id,epoch)=pool.connect("s").unwrap();let old=pull.sink(id).unwrap();assert!(old.push_frame(input(),Instant::now()));
+        let candidate=pool.publisher_candidate("s");assert!(candidate.session_epoch>epoch);
+        assert!(!candidate.push_frame(input(),Instant::now()));assert!(old.push_frame(input(),Instant::now()));
+        pool.promote_publisher(&candidate,cast_frame(),Instant::now()).unwrap();assert_eq!(pull.stop_count(),1);
+        assert!(!old.report_status("error","password secret",Instant::now()));assert!(!old.push_frame(input(),Instant::now()));
+        let frame=|| {let mut frame=input();frame.remote_display=0;frame};assert!(candidate.push_frame(frame(),Instant::now()));
+        // Concurrent pull reconnect and candidate replacement serialize per source.
+        let next=pool.publisher_candidate("s");
+        let p=pool.clone();let t=std::thread::spawn(move||p.connect("s"));
+        let _=pool.promote_publisher(&next,cast_frame(),Instant::now());t.join().unwrap().unwrap();
+        pool.disconnect("s","operator").unwrap();assert!(!candidate.push_frame(frame(),Instant::now()));assert!(!next.push_frame(frame(),Instant::now()));
+        assert_eq!(registry.snapshot("s",Instant::now()).unwrap().alias,"original");
+        assert_eq!(registry.snapshot("s",Instant::now()).unwrap().status,SourceStatus::Disconnected);
+        assert!(push.stop_count()>=1);
+        assert!(pool.promote_publisher(&candidate,cast_frame(),Instant::now()).is_err());
+    }
+    #[test]
+    fn cast_first_frame_is_visible_while_old_backend_stop_is_blocked() {
+        struct BlockingStop { entered: std::sync::mpsc::Sender<()>, release: Mutex<std::sync::mpsc::Receiver<()>> }
+        impl ReceiverBackend for BlockingStop {
+            fn start_session(&self,_:u64,_:u64,_:&SourceConfig,_:Option<&str>,sink:FrameSink)->Result<(),String>{assert!(sink.push_frame(cast_frame(),Instant::now()));Ok(())}
+            fn stop_session(&self,_:u64)->Result<(),String>{
+                self.entered.send(()).unwrap();self.release.lock().unwrap().recv().unwrap();Ok(())
+            }
+        }
+        let (entered_tx,entered_rx)=std::sync::mpsc::channel();
+        let (release_tx,release_rx)=std::sync::mpsc::channel();
+        let registry=Arc::new(SourceRegistry::default());
+        registry.register(SourceConfig{source_id:"s".into(),alias:"kept".into(),endpoint:SourceEndpoint{host:"sender".into(),..Default::default()}}).unwrap();
+        let pool=Arc::new(SessionPool::new(registry.clone(),Arc::new(FrameDistributor::new()),Arc::new(BlockingStop{entered:entered_tx,release:Mutex::new(release_rx)}),None).with_push_backend(Arc::new(MockReceiverBackend::default())));
+        pool.connect("s").unwrap();
+        let candidate=pool.publisher_candidate("s");let now=Instant::now();
+        let p=pool.clone();let worker=std::thread::spawn(move||p.promote_publisher(&candidate,cast_frame(),now));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let state=pool.inner.poll_source_for_render("s","during-stop",now);
+        release_tx.send(()).unwrap();worker.join().unwrap().unwrap();
+        assert!(matches!(state,ConsumerFrameState::Fresh{frame,..} if frame.frame_seq==2 && frame.remote_display==0 && frame.bytes==cast_frame().bytes && frame.received_at==now));
+        assert_eq!(registry.snapshot("s",now).unwrap().status,SourceStatus::Receiving);
+    }
     #[test]
     fn status_codes_are_allowlisted() {
         for (text,code) in [("PASSWORD fake-secret","auth_failed"),("display secret","remote_display_unavailable"),("timed out","connection_timeout"),("timeout","connection_timeout"),("reset","peer_disconnected"),("closed","peer_disconnected"),("eof","peer_disconnected"),("direct","connection_refused"),("refused","connection_refused"),("unreachable","connection_refused"),("rejected","peer_rejected"),("declined","peer_rejected"),("not allowed","peer_rejected"),("fake-secret","receiver_error")] {

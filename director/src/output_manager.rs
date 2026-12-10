@@ -191,6 +191,10 @@ impl OutputManager {
             .tv2_source = source_id.clone();
         source_id
     }
+    pub fn select_tv2_if_empty(&self, source_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.tv2_source.is_none() { state.tv2_source = Some(source_id.into()); }
+    }
     pub fn tv2_source(&self) -> Option<String> {
         self.state
             .lock()
@@ -427,6 +431,14 @@ mod tests {
                 reason: "ambiguous_device_path".into()
             }
         );
+    }
+    #[test]
+    fn select_tv2_if_empty_preserves_selection() {
+        let m = OutputManager::default();
+        m.select_tv2_if_empty("a"); m.select_tv2_if_empty("b");
+        assert_eq!(m.tv2_source().as_deref(), Some("a"));
+        m.select_tv2_source(None); m.select_tv2_if_empty("b");
+        assert_eq!(m.tv2_source().as_deref(), Some("b"));
     }
     #[test]
     fn tv2_selection_is_independent_and_trimmed() {

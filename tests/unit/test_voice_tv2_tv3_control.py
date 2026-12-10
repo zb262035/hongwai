@@ -150,14 +150,13 @@ class VoiceDirectorStaticTests(unittest.TestCase):
         html = (root / 'templates' / 'index.html').read_text(encoding='utf-8')
         for marker in ('director-voice-card', 'tv3-speaker-gate-cb', 'sv-mode',
                        'audio-tracks-card', 'mt-tracks-table', 'mt-bleed-enabled',
-                       'guide-page', 'video-page', 'audio-page', 'studio-disarm-btn', 'overlay-editor-modal',
-                       'style.css?v=20261207h', 'app-manage.js?v=20261207c', 'app-studio.js?v=20261207h'):
+                       'guide-page', 'video-page', 'audio-page', 'studio-disarm-btn', 'overlay-editor-modal', 'studio-cast-card',
+                       'style.css?v=20261209e', 'app-manage.js?v=20261209c', 'app-listen.js?v=20261209c', 'app-studio.js?v=20261209e'):
             self.assertIn(marker, html)
         for marker in ('com-select', 'bindCom', '红外编码 (HEX)', '未绑定红外码或PPT',
                        'Operator token', 'Draft Preview', 'Add Source', 'DPAPI'):
             self.assertNotIn(marker, html)
-        for asset in ('app-core', 'app-listen'):
-            self.assertIn(f'{asset}.js?v=20261207b', html)
+        self.assertIn('app-core.js?v=20261207b', html)
         js = (root / 'static' / 'js' / 'modules' / 'app-manage.js').read_text(encoding='utf-8')
         self.assertIn("response.status === 401", js)
         self.assertIn("window.location.assign('/auth')", js)

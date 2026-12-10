@@ -52,6 +52,29 @@ class SupervisorUnitTests(unittest.TestCase):
         self.addCleanup(stack.stop)
         return stack
 
+    def test_cast_environment_and_bundled_ffmpeg(self):
+        stack = self.stack()
+        values = dict(HONGWAI_CAST_FFMPEG='custom-ffmpeg.exe', HONGWAI_CAST_LISTEN='127.0.0.1:21118', HONGWAI_OUTPUT_FPS='60')
+        with patch.dict('os.environ', values):
+            for key, value in values.items():
+                self.assertEqual(stack._env(False)[key], value)
+                self.assertNotIn(key, stack._env(True))
+        bundled = ROOT/'dist/cast-tools/ffmpeg.exe'
+        for exists, override in ((False, False), (True, False), (True, True)):
+            with self.subTest(exists=exists, override=override), \
+                 patch.dict('os.environ', values if override else {}, clear=True), \
+                 patch.object(Path, 'is_file', return_value=exists), \
+                 patch.object(stack, '_spawn') as spawn, \
+                 patch.object(stack, '_wait_ready', side_effect=RuntimeError('stop before readiness')), \
+                 patch.object(stack, 'stop'):
+                stack.director_proc = None
+                with self.assertRaises(RuntimeError): stack.start()
+                args = spawn.call_args.args[0]
+                self.assertEqual('--cast-ffmpeg' in args, exists and not override)
+                if exists and not override:
+                    self.assertEqual(args[args.index('--cast-ffmpeg')+1], str(bundled.absolute()))
+        stack.director_proc = None
+
     def test_rustdesk_paths_and_environment(self):
         with patch.dict('os.environ', {}, clear=True):
             for fields in ({}, {'rustdesk_dll': self.root/'receiver.dll'},
@@ -205,6 +228,56 @@ class SupervisorUnitTests(unittest.TestCase):
     def test_restart_failures_bounded(self):
         self.run_monitor(exhaust=True)
 
+    def test_director_exit_default_still_stops_stack(self):
+        stack = self.stack()
+        self.assertFalse(stack.config.restart_director)
+        stack.running = stack.healthy = True
+        stack.director_proc = Mock()
+        stack.director_proc.poll.return_value = 1
+        stack.rec_proc = Mock()
+        with patch.object(stack, '_start_director') as start, patch.object(stack, '_terminate') as terminate:
+            stack._monitor_loop()
+            start.assert_not_called()
+            terminate.assert_called_once_with(stack.rec_proc)
+        self.assertFalse(stack.running)
+        stack.director_proc = stack.rec_proc = None
+
+    def test_director_recovery_restarts_both_in_safe_order(self):
+        stack = self.stack(restart_director=True, director_restart_backoff_s=.001)
+        stack.running = stack.healthy = True
+        stack.director_proc = Mock()
+        stack.director_proc.poll.return_value = 1
+        stack.rec_proc = Mock()
+        events = []
+        def recovered():
+            events.append('recognition')
+            stack.director_proc.poll.return_value = None
+            stack._stop.set()
+        with patch.object(stack, '_terminate', side_effect=lambda p: events.append('stop-rec' if p is stack.rec_proc else 'stop-director')), \
+             patch.object(stack, '_start_director', side_effect=lambda: events.append('director-ready')), \
+             patch.object(stack, 'disarm_director', side_effect=lambda: events.append('disarm')), \
+             patch.object(stack, 'rotate_recognition_session', side_effect=lambda: events.append('rotate')), \
+             patch.object(stack, '_start_recognition', side_effect=recovered):
+            stack._monitor_loop()
+        self.assertEqual(events, ['stop-rec', 'stop-director', 'director-ready', 'disarm', 'rotate', 'recognition'])
+        self.assertTrue(stack.healthy)
+        self.assertEqual(stack.director_restarts, 1)
+        stack.director_proc = stack.rec_proc = None
+
+    def test_director_recovery_limit_stops_recognition(self):
+        stack = self.stack(restart_director=True, director_restart_backoff_s=.001)
+        stack.running = stack.healthy = True
+        stack.director_proc = Mock()
+        stack.director_proc.poll.return_value = 1
+        stack.rec_proc = Mock()
+        with patch.object(stack, '_terminate'), \
+             patch.object(stack, '_start_director', side_effect=RuntimeError('startup failed')) as start:
+            stack._monitor_loop()
+            self.assertEqual(start.call_count, 5)
+        self.assertFalse(stack.healthy)
+        self.assertFalse(stack.running)
+        stack.director_proc = stack.rec_proc = None
+
 
 @unittest.skipUnless(default_binary().is_file(), 'hongwai-director.exe is not built')
 class SupervisorFaultInjectionTests(unittest.TestCase):
@@ -345,6 +418,12 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(DirectorUnavailable, 'director_http_403'):
             self.recognition.submit_proposal(self.proposal(old_fence, 'old-session'))
         self.call('/api/control/resume', {'target': 'program'})
+        # Mock frames expire during Recognition restart. Automatic switching must
+        # still target a currently receiving source in the active TV1 layout.
+        self.call('/api/sources/src-a/disconnect', {})
+        self.call('/api/sources/src-a/connect', {})
+        self.wait_for(lambda: any(s['source_id'] == 'src-a' and s['status'] == 'receiving'
+                                 for s in self.call('/api/sources', method='GET')))
         fresh = self.recognition.fetch_fence()
         accepted = self.recognition.submit_proposal(self.proposal(fresh, 'fresh-session'))
         self.assertEqual(accepted['status'], 'completed')

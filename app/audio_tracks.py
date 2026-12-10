@@ -370,23 +370,38 @@ class SoundDeviceTrackAdapter(_StatusAdapter):
 
     @_portaudio_method
     def _resolve(self, track: AudioTrackConfig) -> tuple[int, dict]:
-        devices = self._sd.query_devices()
-        candidates = [(i, d) for i, d in enumerate(devices) if d['max_input_channels'] > 0]
-        def api(device: dict) -> str:
-            return self._sd.query_hostapis(device['hostapi'])['name']
-        if track.device_name:
-            named = [(i, d) for i, d in candidates if d['name'] == track.device_name
-                     and (api(d) != 'Windows WDM-KS' or track.hostapi == 'Windows WDM-KS')]
-            exact = [(i, d) for i, d in named if api(d) == track.hostapi]
-            preferred = [(i, d) for i, d in named if api(d) == 'Windows WASAPI']
-            if exact or preferred or named:
-                return (exact or preferred or named)[0]
-        index = track.device_index
-        if index is None and not track.device_name:
-            index = self._sd.default.device[0]
-        for i, device in candidates:
-            if i == index:
-                return i, device
+        def _find():
+            devices = self._sd.query_devices()
+            candidates = [(i, d) for i, d in enumerate(devices) if d['max_input_channels'] > 0]
+            def api(device: dict) -> str:
+                return self._sd.query_hostapis(device['hostapi'])['name']
+            if track.device_name:
+                named = [(i, d) for i, d in candidates if d['name'] == track.device_name
+                         and (api(d) != 'Windows WDM-KS' or track.hostapi == 'Windows WDM-KS')]
+                exact = [(i, d) for i, d in named if api(d) == track.hostapi]
+                preferred = [(i, d) for i, d in named if api(d) == 'Windows WASAPI']
+                if exact or preferred or named:
+                    return (exact or preferred or named)[0]
+            index = track.device_index
+            if index is None and not track.device_name:
+                index = self._sd.default.device[0]
+            for i, device in candidates:
+                if i == index:
+                    return i, device
+            return None
+
+        found = _find()
+        if found is not None:
+            return found
+        if not _active_stream_count and hasattr(self._sd, '_terminate') and hasattr(self._sd, '_initialize'):
+            try:
+                self._sd._terminate()
+                self._sd._initialize()
+            except Exception:
+                pass
+            found = _find()
+            if found is not None:
+                return found
         raise ValueError('input device not found')
 
     @_portaudio_method

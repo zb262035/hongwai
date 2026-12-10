@@ -149,6 +149,58 @@ class OperatorHTTPTests(unittest.TestCase):
         if bitmap: value.update(width=1,height=1,bgra_b64='AAD//w==')
         return value
 
+    def test_update_source_cookie_origin_validation_and_forwarding(self):
+        body={'alias':'Renamed','endpoint':{'host':'192.168.1.2','port':21128,'remote_display':1,'credential_ref':None}}
+        path='/api/director/sources/s1'
+        self.assertEqual(self.client.put(path,json=body,headers={'Origin':ORIGIN}).status_code,401)
+        self.login()
+        self.assertEqual(self.client.put(path,json=body,headers={'Origin':'http://evil.invalid'}).status_code,403)
+        r=self.client.put(path,json=body,headers={'Origin':ORIGIN})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(self.upstream.calls[-1][:2],('PUT','/api/sources/s1'))
+        self.assertEqual(self.upstream.calls[-1][3],body)
+        for extra in ({'source_id':'other'},{'secret':'no'},{'endpoint':dict(body['endpoint'],credential_ref='__cast_passphrase__')},{'endpoint':dict(body['endpoint'],port=0)}):
+            r=self.client.put(path,json=dict(body,**extra),headers={'Origin':ORIGIN})
+            self.assertEqual(r.status_code,400,r.text)
+        self.assertEqual(self.client.put('/api/director/sources/bad.id',json=body,headers={'Origin':ORIGIN}).status_code,400)
+
+    def test_cast_panel_and_passphrase_cookie_only(self):
+        self.login()
+        r = self.get('/api/director/overview?panels=cast')
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()['panels']['cast']['data'], {'ok': True})
+        self.assertTrue(any(c[1] == '/api/cast/status' for c in self.upstream.calls))
+        self.upstream.reply = lambda method, path, body: (200, {}, {'ok': True, **body})
+        for phrase in ('CastSecret123!', '', 'a'*10, 'z'*64):
+            r = self.client.put('/api/director/cast/passphrase', json={'passphrase': phrase}, headers={'Origin': ORIGIN})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertNotIn('passphrase', r.json()['data'])
+            if phrase: self.assertNotIn(phrase, r.text)
+            self.assertEqual(self.upstream.calls[-1][:2], ('PUT', '/api/cast/passphrase'))
+            self.assertEqual(self.upstream.calls[-1][3], {'passphrase': phrase})
+        self.client.cookies.clear()
+        r = self.client.put('/api/director/cast/passphrase', json={'passphrase': 'CastSecret123!'},
+                            headers={'Origin': ORIGIN, 'Authorization': 'Bearer '+CONTROL})
+        self.assertEqual(r.status_code, 403, r.text)
+
+    def test_cast_invalid_passphrases_and_origin(self):
+        self.login()
+        count = len(self.upstream.calls)
+        for phrase in ('a', 'a'*9, 'a'*65, 'a'*10+' ', 'a'*10+'&', 'a'*10+'?',
+                       'a'*10+'#', 'a'*10+'%', 'a'*10+chr(127), 'a'*10+'?',
+                       'a'*10+'\n', None, 123, [], {}):
+            with self.subTest(phrase=phrase):
+                r = self.client.put('/api/director/cast/passphrase', json={'passphrase': phrase}, headers={'Origin': ORIGIN})
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertEqual(r.json()['error']['code'], 'invalid_cast_passphrase')
+        for body in ({}, {'passphrase': '', 'extra': True}):
+            r = self.client.put('/api/director/cast/passphrase', json=body, headers={'Origin': ORIGIN})
+            self.assertEqual(r.status_code, 400)
+        for headers in ({}, {'Origin': 'http://evil.invalid'}):
+            r = self.client.put('/api/director/cast/passphrase', json={'passphrase': ''}, headers=headers)
+            self.assertEqual(r.status_code, 403)
+        self.assertEqual(len(self.upstream.calls), count)
+
     def test_overlay_panel_put_metadata_delete_and_cookie_only(self):
         self.login()
         r=self.get('/api/director/overview?panels=overlays')

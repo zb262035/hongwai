@@ -20,11 +20,14 @@
         tv2SourceId: null,
         physical: [],
         bindings: [],
+        outputDrafts: {},
+        speakerBindings: [],
         outputStatus: null,
         presentation: null,
         credentials: { available: false, refs: [] },
         overlays: {},
         overlayRevision: 0,
+        cast: null,
         tv3Windows: [],
         tv3Placed: null,
         tv3RestoreCount: 0,
@@ -35,6 +38,69 @@
     };
 
     const PREVIEWS = new Map();
+    const reconnectSources = new Map();
+    function preference(key, fallback) {
+        try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+    }
+    function savePreference(key, value) {
+        try { localStorage.setItem(key, value); } catch { /* Storage may be disabled. */ }
+    }
+    let castPanelOpen = preference('hongwai_cast_panel_open', 'false') === 'true';
+    let autoReconnect = preference('hongwai_auto_reconnect', 'true') !== 'false';
+    function sourceIsCasting(id) { return (STATE.cast?.slots || []).some(s => s.source_id === id && s.active); }
+    function reconnectState(id) {
+        if (!reconnectSources.has(id)) reconnectSources.set(id, { received: false, manual: false, attempts: 0, nextAt: 0, busy: false });
+        return reconnectSources.get(id);
+    }
+    function manualSourceAction(source, disconnect) {
+        const r = reconnectState(source.source_id);
+        r.manual = disconnect;
+        r.nextAt = 0;
+        if (!disconnect) r.attempts = 0;
+        return runDirectorWrite(`/api/director/sources/${encodeURIComponent(source.source_id)}/${disconnect ? 'disconnect' : 'connect'}`, 'POST', {}, disconnect ? `已断开「${source.alias}」` : `正在连接「${source.alias}」`);
+    }
+    function inspectReconnectSources() {
+        const ids = new Set(STATE.sources.map(s => s.source_id));
+        for (const id of reconnectSources.keys()) if (!ids.has(id)) reconnectSources.delete(id);
+        for (const s of STATE.sources) {
+            const r = reconnectState(s.source_id);
+            const casting = sourceIsCasting(s.source_id);
+            if (panelIsStale('sources') || panelIsStale('cast')) { r.nextAt = 0; continue; }
+            if (casting) { r.received = false; r.nextAt = 0; continue; }
+            if (s.status === 'receiving') {
+                if (!casting) r.received = true;
+                r.attempts = 0; r.nextAt = 0;
+                continue;
+            }
+            if (!autoReconnect || !r.received || r.manual || r.busy || r.attempts >= 5
+                || STATE.operatorState !== 'unlocked' || panelIsStale('sources') || panelIsStale('cast')
+                || ['auth_failed', 'password_required', 'session_disconnected', 'cast_stream_closed'].includes(s.last_error)) {
+                r.nextAt = 0; continue;
+            }
+            if (!['disconnected', 'stale', 'failed', 'error'].includes(s.status)) continue;
+            if (!r.nextAt) r.nextAt = Date.now() + [8000, 16000, 30000][Math.min(r.attempts, 2)];
+            if (Date.now() < r.nextAt) continue;
+            r.attempts++; r.busy = true;
+            r.nextAt = Date.now() + [8000, 16000, 30000][Math.min(r.attempts, 2)];
+            runDirectorWrite(`/api/director/sources/${encodeURIComponent(s.source_id)}/connect`, 'POST', {}, `正在温和重连「${s.alias}」`)
+                .catch(() => {}).finally(() => { r.busy = false; });
+        }
+    }
+    function renderConfigurationWarnings() {
+        const ids = new Set(STATE.sources.map(s => s.source_id));
+        const messages = [];
+        for (const b of [...STATE.bindings, ...STATE.speakerBindings]) {
+            if (b.source_id && !ids.has(b.source_id)) messages.push(`讲者『${b.username || b.speaker || b.role || '未知讲者'}』绑定的画面已不存在，声纹切屏会失败，请到『声纹与讲者』重新绑定。`);
+        }
+        if ((STATE.activeLayout?.regions || []).some(r => r.source_id && !ids.has(r.source_id))) messages.push('布局分区引用的画面已不存在，请到画面排版重新选择来源并应用布局。');
+        for (const s of STATE.sources) if (['password_required', 'auth_failed'].includes(s.last_error || s.status)) messages.push(`来源『${s.alias || s.source_id}』需要补选或核对连接密码。`);
+        for (const id of ['studio-warnings-main', 'studio-warnings-video']) {
+            const box = $(id);
+            if (!box) continue;
+            box.replaceChildren(); box.hidden = !messages.length;
+            for (const message of messages) box.append(el('div', message));
+        }
+    }
     let previewFps = 5;
     let previewTimer = null;
     let livePollTimer = null;
@@ -48,6 +114,10 @@
     };
 
     const ERROR_CODE_CN = {
+        password_required: '来源电脑需要连接密码，请先为此来源选择密码',
+        cast_stream_closed: '高速投屏已停止',
+        peer_restarting: '来源电脑正在重启连接',
+        peer_rejected: '来源电脑拒绝了连接',
         auth_failed: '连接密码不正确',
         peer_disconnected: '来源电脑已断开连接',
         connection_refused: '无法连接来源电脑（请检查发送端是否已启动及端口）',
@@ -313,6 +383,7 @@
             if (lockBtn) lockBtn.hidden = false;
             return;
         }
+        closeCastPassphraseDrawer();
         banner.hidden = false;
         if (form) form.hidden = false;
         if (lockBtn) lockBtn.hidden = true;
@@ -356,10 +427,14 @@
         }
         if (armBtn) {
             armBtn.disabled = !unlocked || STATE.armed;
-            armBtn.hidden = !unlocked || STATE.armed;
+            armBtn.hidden = !unlocked;
+            armBtn.textContent = STATE.armed ? '● 自动联动已开启' : '开启自动联动';
+            armBtn.className = (STATE.armed ? 'btn-state-live' : 'primary') + ' small-btn';
         }
         if (disarmBtn) {
-            disarmBtn.disabled = !unlocked;
+            disarmBtn.disabled = !unlocked || !STATE.armed;
+            disarmBtn.className = 'btn-state-danger-outline small-btn';
+            disarmBtn.textContent = '停止自动联动';
         }
     }
 
@@ -409,7 +484,7 @@
             const onAir = STATE.tv2SourceId === s.source_id;
             const tile = document.createElement('button');
             tile.type = 'button';
-            tile.className = 'switch-tile' + (onAir ? ' on-air' : '') + (!online ? ' offline' : '');
+            tile.className = 'switch-tile' + (onAir ? ' on-air btn-state-on' : '') + (!online ? ' offline' : '');
             tile.disabled = !online;
             tile.append(el('span', s.alias || s.source_id, 'tile-name'));
             const subText = onAir
@@ -568,13 +643,21 @@
         for (const s of STATE.sources) {
             const [stText, stTone] = SOURCE_STATUS_TEXT[s.status] || ['未知状态', 'warn'];
             const card = el('div', undefined, 'entity-card' + (stTone === 'ok' ? ' online' : (s.last_error ? ' warn' : '')));
+            const slot = (STATE.cast?.slots || []).find(slot => slot.source_id === s.source_id);
+            const fixed = /^win_[1-4]$/.test(s.source_id);
+            const slotNumber = slot?.slot || (fixed ? Number(s.source_id.slice(4)) : null);
+            const castPort = slot?.port || ((STATE.cast?.base_port || 22118) + slotNumber - 1);
+            const casting = slot?.active === true;
             const head = el('div', undefined, 'entity-head');
             head.append(el('span', s.alias || s.source_id, 'entity-title'));
             head.append(el('span', stText, `pill-state ${stTone}`));
+            if (casting) head.append(el('span', `高速投屏中 · 端口 ${castPort}`, 'cast-active-badge'));
             card.append(head);
 
             const metaLines = [
-                `地址：${s.endpoint.host}:${s.endpoint.port}`,
+                ...(casting ? [`当前接入：新版高速投屏（来自 ${slot.peer_ip || '未知'} → 本机端口 ${castPort}，无需点连接）`]
+                    : [fixed ? `可用方式：新版高速投屏（机位 ${slotNumber} · 本机端口 ${castPort}）或旧版直连` : '接入方式：旧版直连']),
+                `旧版直连地址：${s.endpoint.host}:${s.endpoint.port}`,
                 `远端屏幕编号：屏幕 ${s.endpoint.remote_display}`,
             ];
             if (s.status === 'receiving' && s.last_frame_age_ms != null) {
@@ -598,14 +681,17 @@
             card.append(meta);
 
             const acts = el('div', undefined, 'entity-actions');
-            const isOnline = s.status === 'receiving' || s.status === 'connecting';
-            const connBtn = el('button', isOnline ? '重新连接' : '连接画面', isOnline ? 'secondary small-btn' : 'primary small-btn');
+            const isReceiving = s.status === 'receiving';
+            const isConnecting = s.status === 'connecting';
+            const connLabel = casting ? '改用旧版直连' : (isReceiving ? '✓ 已连接（重连）' : (isConnecting ? '连接中…' : '旧版连接'));
+            const connClass = casting ? 'secondary small-btn' : (isReceiving ? 'btn-state-on small-btn' : (isConnecting ? 'secondary small-btn' : 'primary small-btn'));
+            const connBtn = el('button', connLabel, connClass);
             connBtn.type = 'button';
-            connBtn.addEventListener('click', () => runDirectorWrite(`/api/director/sources/${encodeURIComponent(s.source_id)}/connect`, 'POST', {}, `正在连接「${s.alias}」`));
-            const discBtn = el('button', '断开', 'secondary small-btn');
+            connBtn.addEventListener('click', () => manualSourceAction(s, false));
+            const discBtn = el('button', '断开连接', 'btn-state-danger-outline small-btn');
             discBtn.type = 'button';
-            discBtn.disabled = s.status === 'disconnected';
-            discBtn.addEventListener('click', () => runDirectorWrite(`/api/director/sources/${encodeURIComponent(s.source_id)}/disconnect`, 'POST', {}, `已断开「${s.alias}」`));
+            discBtn.disabled = !casting && s.status === 'disconnected';
+            discBtn.addEventListener('click', () => manualSourceAction(s, true));
             const ovBtn = el('button', '🏷 画面标签', 'secondary small-btn');
             ovBtn.type = 'button';
             ovBtn.addEventListener('click', () => openOverlayEditor(s.source_id, s.alias));
@@ -616,7 +702,10 @@
                     runDirectorWrite(`/api/director/sources/${encodeURIComponent(s.source_id)}`, 'DELETE', undefined, `已删除「${s.alias}」`);
                 }
             });
-            acts.append(connBtn, discBtn, ovBtn, delBtn);
+            const editBtn = el('button', '编辑', 'secondary small-btn');
+            editBtn.type = 'button';
+            editBtn.addEventListener('click', () => openSourceEditor(s));
+            acts.append(connBtn, discBtn, editBtn, ovBtn, delBtn);
             card.append(acts);
             list.append(card);
         }
@@ -675,11 +764,11 @@
         const grid = $('studio-outputs-grid');
         const warnBanner = $('studio-outputs-pending-warn');
         if (!grid) return;
-        grid.replaceChildren();
 
         if (STATE.mode !== 'stack' || STATE.operatorState !== 'unlocked') {
             if (warnBanner) warnBanner.hidden = true;
-            grid.append(el('div', '连接导播引擎后即可绑定三台电视与操作员屏幕', 'status-text'));
+            STATE.outputDrafts = {};
+            grid.replaceChildren(el('div', '连接导播引擎后即可绑定三台电视与操作员屏幕', 'status-text'));
             return;
         }
 
@@ -698,10 +787,26 @@
                 || STATE.physical.filter(p => p.device_path === b.device_path).length !== 1;
         });
         if (warnBanner) warnBanner.hidden = !hasPending;
+
+        // 复用卡片与下拉框 DOM，避免定时轮询销毁 <select> 导致菜单自动关闭或选中值被重置
+        const hasRoleCards = Boolean(grid.querySelector('[data-output-role]'));
+        if (!hasRoleCards) grid.replaceChildren();
+
+        let staleEl = grid.querySelector('[data-output-stale]');
         if (outputPanelStale) {
             const note = panelStaleNote('output_status') || panelStaleNote('bindings') || panelStaleNote('physical');
-            grid.append(el('div', `⚠️ ${note}`, 'status-text'));
+            if (!staleEl) {
+                staleEl = el('div', '', 'status-text');
+                staleEl.dataset.outputStale = '1';
+                grid.prepend(staleEl);
+            }
+            staleEl.textContent = `⚠️ ${note}`;
+        } else if (staleEl) {
+            staleEl.remove();
         }
+
+        const physSig = JSON.stringify(STATE.physical.map((p, idx) => [p.device_path, formatDisplayLabel(p, idx)]));
+        const validPaths = new Set(STATE.physical.map(p => p.device_path));
 
         for (const [role, title, desc] of ROLE_META) {
             const bound = bindings.find(b => b.role === role);
@@ -715,7 +820,7 @@
             let extraHint = '';
 
             if (bound) {
-                if (!matchedPhys || (statusObj && statusObj.binding_state === 'pending_rebind')) {
+                if (bound.pending_rebind || !matchedPhys || (statusObj && statusObj.binding_state === 'pending_rebind')) {
                     stateText = '屏幕缺失，请重绑';
                     stateTone = 'err';
                     cardClass = 'entity-card warn';
@@ -749,46 +854,125 @@
                 }
             }
 
-            const card = el('div', undefined, cardClass);
-            const head = el('div', undefined, 'entity-head');
-            head.append(el('span', title, 'entity-title'));
-            head.append(el('span', stateText, 'pill-state' + (stateTone ? ' ' + stateTone : '')));
-            card.append(head);
-            card.append(el('div', desc, 'entity-meta'));
-            if (extraHint) card.append(el('div', extraHint, 'entity-meta'));
+            let card = grid.querySelector(`[data-output-role="${role}"]`);
+            if (!card) {
+                card = el('div', undefined, cardClass);
+                card.dataset.outputRole = role;
 
-            const sel = document.createElement('select');
-            sel.setAttribute('aria-label', `${title}显示器选择`);
-            const empty = el('option', '-- 请选择本机已接显示器 --');
-            empty.value = '';
-            sel.append(empty);
-            STATE.physical.forEach((p, idx) => {
-                const o = el('option', formatDisplayLabel(p, idx));
-                o.value = p.device_path;
-                sel.append(o);
-            });
-            if (bound && matchedPhys) sel.value = bound.device_path;
-            card.append(sel);
+                const head = el('div', undefined, 'entity-head');
+                head.append(el('span', title, 'entity-title'));
+                const pill = el('span', stateText, 'pill-state' + (stateTone ? ' ' + stateTone : ''));
+                pill.dataset.rolePill = '1';
+                head.append(pill);
+                card.append(head);
+                card.append(el('div', desc, 'entity-meta'));
 
-            const acts = el('div', undefined, 'entity-actions');
-            const bindBtn = el('button', '绑定到此屏幕', 'primary small-btn');
-            bindBtn.type = 'button';
-            bindBtn.addEventListener('click', () => {
-                if (!sel.value) {
-                    feedback(`请先为「${title}」选择一块显示器`, 'warn');
-                    return;
+                const hintEl = el('div', extraHint, 'entity-meta');
+                hintEl.dataset.roleHint = '1';
+                hintEl.hidden = !extraHint;
+                card.append(hintEl);
+
+                const sel = document.createElement('select');
+                sel.dataset.roleSelect = '1';
+                sel.setAttribute('aria-label', `${title}显示器选择`);
+                sel.addEventListener('change', () => {
+                    STATE.outputDrafts[role] = sel.value;
+                    card.updateBindingButtons();
+                });
+                sel.addEventListener('blur', () => {
+                    if (sel.dataset.pendingRefresh === '1') {
+                        delete sel.dataset.pendingRefresh;
+                        renderPhysicalOutputs();
+                    }
+                });
+                card.append(sel);
+
+                const acts = el('div', undefined, 'entity-actions');
+                const bindBtn = el('button', '绑定到此屏幕', 'primary small-btn');
+                bindBtn.type = 'button';
+                bindBtn.dataset.roleBind = '1';
+                bindBtn.addEventListener('click', async () => {
+                    const chosen = sel.value;
+                    if (!chosen) {
+                        feedback(`请先为「${title}」选择一块显示器`, 'warn');
+                        return;
+                    }
+                    const res = await runDirectorWrite('/api/director/outputs/bind', 'POST', {
+                        role, device_path: chosen, alias: title,
+                    }, `已将「${title}」绑定到所选显示器`);
+                    if (res) delete STATE.outputDrafts[role];
+                });
+                const unbindBtn = el('button', '解绑', 'secondary small-btn');
+                unbindBtn.type = 'button';
+                unbindBtn.dataset.roleUnbind = '1';
+                unbindBtn.addEventListener('click', async () => {
+                    const res = await runDirectorWrite(`/api/director/outputs/bind/${encodeURIComponent(role)}`, 'DELETE', undefined, `已解除「${title}」绑定`);
+                    if (res) delete STATE.outputDrafts[role];
+                });
+                acts.append(bindBtn, unbindBtn);
+                card.append(acts);
+                grid.append(card);
+            }
+
+            card.className = cardClass;
+            const pill = card.querySelector('[data-role-pill]');
+            if (pill) {
+                pill.textContent = stateText;
+                pill.className = 'pill-state' + (stateTone ? ' ' + stateTone : '');
+            }
+            const hintEl = card.querySelector('[data-role-hint]');
+            if (hintEl) {
+                hintEl.textContent = extraHint;
+                hintEl.hidden = !extraHint;
+            }
+            const unbindBtn = card.querySelector('[data-role-unbind]');
+            if (unbindBtn) unbindBtn.disabled = !bound;
+
+            const sel = card.querySelector('[data-role-select]');
+            // Replace this callback on each poll so change events use current binding state.
+            card.updateBindingButtons = () => {
+                const bindBtn = card.querySelector('[data-role-bind]');
+                const changed = Boolean(sel.value && bound && sel.value !== bound.device_path);
+                const ready = Boolean(bound && stateTone === 'ok' && sel.value === bound.device_path);
+                bindBtn.disabled = ready;
+                bindBtn.className = (ready ? 'btn-state-on' : 'primary') + ' small-btn';
+                bindBtn.textContent = ready ? '✓ 已绑定' : (!bound ? '绑定到此屏幕' :
+                    (stateTone === 'err' ? '重新绑定' : (changed ? '切换并绑定' : '绑定到此屏幕')));
+                bindBtn.title = ready ? '当前已绑定此显示器，改选其他显示器后可切换' : (!sel.value ? '请先从下拉框选择显示器' : '点击绑定到所选显示器');
+                unbindBtn.className = 'btn-state-danger-outline small-btn';
+                unbindBtn.textContent = '解除绑定';
+                unbindBtn.disabled = !bound;
+            };
+            if (sel) {
+                const isFocused = document.activeElement === sel;
+                if (sel.dataset.optionsSig !== physSig) {
+                    if (isFocused) {
+                        sel.dataset.pendingRefresh = '1';
+                    } else {
+                        sel.replaceChildren();
+                        const empty = el('option', '-- 请选择本机已接显示器 --');
+                        empty.value = '';
+                        sel.append(empty);
+                        STATE.physical.forEach((p, idx) => {
+                            const o = el('option', formatDisplayLabel(p, idx));
+                            o.value = p.device_path;
+                            sel.append(o);
+                        });
+                        sel.dataset.optionsSig = physSig;
+                    }
                 }
-                runDirectorWrite('/api/director/outputs/bind', 'POST', {
-                    role, device_path: sel.value, alias: title,
-                }, `已将「${title}」绑定到所选显示器`);
-            });
-            const unbindBtn = el('button', '解绑', 'secondary small-btn');
-            unbindBtn.type = 'button';
-            unbindBtn.disabled = !bound;
-            unbindBtn.addEventListener('click', () => runDirectorWrite(`/api/director/outputs/bind/${encodeURIComponent(role)}`, 'DELETE', undefined, `已解除「${title}」绑定`));
-            acts.append(bindBtn, unbindBtn);
-            card.append(acts);
-            grid.append(card);
+                if (!isFocused) {
+                    const hasDraft = Object.prototype.hasOwnProperty.call(STATE.outputDrafts, role);
+                    const draftVal = hasDraft ? STATE.outputDrafts[role] : null;
+                    if (hasDraft && (draftVal === '' || validPaths.has(draftVal))) {
+                        sel.value = draftVal;
+                    } else {
+                        if (hasDraft) delete STATE.outputDrafts[role];
+                        sel.value = (bound && matchedPhys) ? bound.device_path : '';
+                    }
+                }
+            }
+            card.updateBindingButtons();
         }
     }
 
@@ -796,8 +980,11 @@
         const selects = [$('studio-tv3-win-select'), $('studio-tv3-win-select-main')].filter(Boolean);
         const statusEls = [$('studio-tv3-win-status'), $('studio-tv3-win-status-main')].filter(Boolean);
         const keyOf = w => JSON.stringify([w.hwnd, w.pid, w.thread_id, w.class_name]);
+        const winSig = JSON.stringify(STATE.tv3Windows.map(w => [keyOf(w), w.process_name, w.title, w.minimized]));
 
         for (const sel of selects) {
+            if (document.activeElement === sel) continue;
+            if (sel.dataset.optionsSig === winSig) continue;
             const prev = sel.value;
             sel.replaceChildren();
             const ph = el('option', '-- 选择要放到 TV3 的窗口（如 WPS 放映窗）--');
@@ -810,6 +997,7 @@
                 sel.append(o);
             }
             sel.value = STATE.tv3Windows.some(w => keyOf(w) === prev) ? prev : '';
+            sel.dataset.optionsSig = winSig;
         }
 
         const p = STATE.tv3Placed;
@@ -821,17 +1009,21 @@
     function syncSpeakerSourcePicker() {
         const picker = $('sv-source-picker');
         const input = $('sv-source-id');
-        if (!picker) return;
-        const current = input ? input.value : '';
-        picker.replaceChildren();
-        const ph = el('option', '-- 选择讲者对应的电脑画面 --');
-        ph.value = '';
-        picker.append(ph);
-        for (const s of STATE.sources) {
-            const o = el('option', `${s.alias}（${s.source_id}）`);
-            o.value = s.source_id;
-            picker.append(o);
+        if (!picker || document.activeElement === picker) return;
+        const srcSig = JSON.stringify(STATE.sources.map(s => [s.source_id, s.alias]));
+        if (picker.dataset.optionsSig !== srcSig) {
+            picker.replaceChildren();
+            const ph = el('option', '-- 选择讲者对应的电脑画面 --');
+            ph.value = '';
+            picker.append(ph);
+            for (const s of STATE.sources) {
+                const o = el('option', `${s.alias}（${s.source_id}）`);
+                o.value = s.source_id;
+                picker.append(o);
+            }
+            picker.dataset.optionsSig = srcSig;
         }
+        const current = input ? input.value : '';
         if (STATE.sources.some(s => s.source_id === current)) {
             picker.value = current;
         }
@@ -884,7 +1076,8 @@
         }
 
         const tracksText = $('step1-text')?.textContent || '检查中';
-        setReadinessPill('chk-sw-mic', tracksText, tracksText.includes('收音中') || tracksText.includes('已配') ? 'ok' : 'warn');
+        const micRunning = tracksText.includes('收音中') && !tracksText.includes('待开启');
+        setReadinessPill('chk-sw-mic', tracksText, micRunning ? 'ok' : 'warn');
         const asrTxt = $('model-device')?.textContent || '';
         const vpTxt = $('vp-device')?.textContent || '';
         const modelsOk = asrTxt && !asrTxt.includes('未装载') && asrTxt !== '--' && vpTxt && !vpTxt.includes('未装载') && vpTxt !== '--';
@@ -943,6 +1136,9 @@
             STATE.overlayRevision = panels.overlays.data.revision || 0;
             STATE.overlays = panels.overlays.data.overlays || {};
         }
+        if (panels.cast && panels.cast.data && typeof panels.cast.data === 'object') {
+            STATE.cast = panels.cast.data;
+        }
         if (panels.tv3_windows && panels.tv3_windows.data) {
             STATE.tv3Windows = panels.tv3_windows.data.windows || [];
             STATE.tv3Placed = panels.tv3_windows.data.placed || null;
@@ -957,6 +1153,7 @@
         renderTv1LayoutEditor();
         renderTv3Controls();
         renderSourcesPage();
+        renderCastPanel();
         renderCredentialsSection();
         renderPhysicalOutputs();
         renderTv3WindowsPicker();
@@ -971,6 +1168,7 @@
         renderTv1LayoutEditor();
         renderTv3Controls();
         renderSourcesPage();
+        renderCastPanel();
         renderCredentialsSection();
         renderPhysicalOutputs();
         renderTv3WindowsPicker();
@@ -994,9 +1192,13 @@
     async function refreshLivePanels() {
         if (STATE.livePollBusy || !isDirectorPollable()) return;
         STATE.livePollBusy = true;
-        const requested = ['status', 'sources', 'layout', 'presentation'];
+        const requested = ['status', 'sources', 'cast', 'layout', 'presentation'];
         try {
             const res = await studioFetch('/api/director/overview?panels=' + requested.join(','));
+            try {
+                const speakers = await studioFetch('/api/speaker_video/bindings');
+                STATE.speakerBindings = Array.isArray(speakers.bindings) ? speakers.bindings : [];
+            } catch { /* Keep the last confirmed binding snapshot. */ }
             applyOverviewPanels(res);
         } catch (err) {
             if (err.payload && err.payload.panels) {
@@ -1012,7 +1214,7 @@
     async function refreshHeavyPanels() {
         if (STATE.heavyPollBusy || !isDirectorPollable()) return;
         STATE.heavyPollBusy = true;
-        const requested = ['status', 'sources', 'overlays', 'layout', 'physical', 'bindings', 'output_status', 'credentials', 'tv3_windows', 'presentation'];
+        const requested = ['status', 'sources', 'overlays', 'cast', 'layout', 'physical', 'bindings', 'output_status', 'credentials', 'tv3_windows', 'presentation'];
         try {
             const res = await studioFetch('/api/director/overview?panels=' + requested.join(','));
             applyOverviewPanels(res);
@@ -1151,6 +1353,7 @@
         try {
             await studioFetch('/api/director/lock', { method: 'POST', body: {} });
             STATE.operatorState = 'locked';
+            closeCastPassphraseDrawer();
             clearPreviews();
             renderUnlockBanner();
             renderCommandBar();
@@ -1167,14 +1370,34 @@
         try {
             await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
         } catch (_) {}
+        closeCastPassphraseDrawer();
         clearPreviews();
         window.location.assign('/auth');
     }
 
-    async function submitAddSource(evt) {
+    let editingSourceId = null;
+    function openSourceEditor(source) {
+        editingSourceId = source?.source_id || null;
+        const endpoint = source?.endpoint || {};
+        $('src-dialog-title').textContent = source ? `编辑电脑画面 — ${source.alias}` : '添加电脑画面';
+        $('src-save').textContent = source ? '保存修改' : '保存并添加';
+        $('src-save-reconnect').hidden = !source;
+        for (const [id, value] of Object.entries({ 'src-alias': source?.alias || '', 'src-id': editingSourceId || '', 'src-host': endpoint.host || '', 'src-port': endpoint.port || 21128, 'src-remote-display': endpoint.remote_display ?? 0, 'src-cred-ref': endpoint.credential_ref || '' })) {
+            const node = $(id);
+            if (id === 'src-cred-ref' && value && !Array.from(node.options).some(o => o.value === value)) {
+                const option = el('option', value); option.value = value; node.append(option);
+            }
+            node.value = value;
+        }
+        $('src-id').disabled = !!source;
+        $('add-source-drawer').hidden = false;
+        $('src-alias').focus();
+    }
+    async function submitAddSource(evt, reconnect = false) {
         if (evt) evt.preventDefault();
         const alias = ($('src-alias')?.value || '').trim();
-        let sourceId = ($('src-id')?.value || '').trim();
+        const editId = editingSourceId;
+        let sourceId = editId || ($('src-id')?.value || '').trim();
         const host = ($('src-host')?.value || '').trim();
         const port = parseInt($('src-port')?.value || '21128', 10);
         const remoteDisplay = parseInt($('src-remote-display')?.value || '0', 10);
@@ -1186,12 +1409,14 @@
         if (!sourceId) {
             sourceId = 'src_' + (STATE.sources.length + 1) + '_' + Math.random().toString(36).slice(2, 5);
         }
-        const endpoint = { host, port, remote_display: remoteDisplay };
+        const endpoint = { host, port, remote_display: remoteDisplay, credential_ref: credRef || null };
         if (credRef) endpoint.credential_ref = credRef;
-        const ok = await runDirectorWrite('/api/director/sources', 'POST', {
+        const ok = await runDirectorWrite(editId ? `/api/director/sources/${encodeURIComponent(editId)}` : '/api/director/sources', editId ? 'PUT' : 'POST', {
             source_id: sourceId, alias, endpoint,
-        }, `已添加电脑画面「${alias}」`);
+        }, editId ? `已修改电脑画面「${alias}」` : `已添加电脑画面「${alias}」`);
         if (ok) {
+            if (editId && reconnect) await runDirectorWrite(`/api/director/sources/${encodeURIComponent(editId)}/connect`, 'POST', {}, `已重连「${alias}」`);
+            editingSourceId = null;
             if ($('src-alias')) $('src-alias').value = '';
             if ($('src-id')) $('src-id').value = '';
             if ($('src-host')) $('src-host').value = '';
@@ -1259,6 +1484,14 @@
         const mapped = (tabId === 'voiceprint' || tabId === 'usermanage') ? 'audio' : tabId;
         STATE.currentTab = mapped;
         const pages = ['guide', 'main', 'video', 'audio', 'ppt', 'htmlctrl'];
+        if (pages.includes(mapped)) {
+            try { sessionStorage.setItem('studio_active_tab', mapped); } catch (_) {}
+            try {
+                if (window.location.hash !== '#' + mapped) {
+                    history.replaceState(null, '', '#' + mapped);
+                }
+            } catch (_) {}
+        }
         for (const p of pages) {
             const node = $(`${p}-page`);
             if (node) node.style.display = (p === mapped) ? 'block' : 'none';
@@ -2140,10 +2373,196 @@
         });
     }
 
+    function renderCastPanel() {
+        renderConfigurationWarnings();
+        inspectReconnectSources();
+        const details = $('studio-cast-details');
+        if (details) details.hidden = !castPanelOpen;
+        const toggle = $('studio-cast-toggle');
+        if (toggle) {
+            toggle.textContent = castPanelOpen ? '收起' : '展开详情';
+            toggle.setAttribute('aria-expanded', String(castPanelOpen));
+        }
+        const count = (STATE.cast?.slots || []).filter(s => s.active).length;
+        const summary = $('studio-cast-summary');
+        if (summary) summary.textContent = count ? `已接入 ${count} 路` : '待机中，点击展开';
+        const reconnect = $('studio-auto-reconnect');
+        if (reconnect) reconnect.checked = autoReconnect;
+        const pill = $('studio-cast-state-pill');
+        const authPill = $('studio-cast-auth-pill');
+        const passBtn = $('studio-cast-pass-btn');
+        const addrBar = $('studio-cast-addr-bar');
+        const ipEl = $('studio-cast-lan-ip');
+        const grid = $('studio-cast-slots-grid');
+        if (!grid) return;
+        grid.replaceChildren();
+
+        if (STATE.mode !== 'stack' || STATE.operatorState !== 'unlocked') {
+            if (pill) { pill.textContent = '未连接导播'; pill.className = 'pill-state'; }
+            if (authPill) authPill.hidden = true;
+            if (passBtn) passBtn.hidden = true;
+            if (addrBar) addrBar.hidden = true;
+            grid.append(el('div', '连接导播引擎后即可查看高速局域网投屏机位状态', 'status-text'));
+            return;
+        }
+        const cast = STATE.cast;
+        if (!cast || !cast.available || !cast.enabled) {
+            if (pill) { pill.textContent = '未启用'; pill.className = 'pill-state warn'; }
+            if (authPill) authPill.hidden = true;
+            if (passBtn) passBtn.hidden = true;
+            if (addrBar) addrBar.hidden = true;
+            grid.append(el('div', '未检测到高速投屏接收组件或已关闭，当前继续使用传统直连方式。', 'status-text'));
+            return;
+        }
+
+        const slots = Array.isArray(cast.slots) ? cast.slots : [];
+        const activeCount = slots.filter(s => s && s.active).length;
+        if (pill) {
+            pill.textContent = activeCount > 0 ? `正在接收 ${activeCount} 路` : '已就绪 · 等待推流';
+            pill.className = 'pill-state ' + (activeCount > 0 ? 'ok' : '');
+        }
+        if (authPill) {
+            authPill.hidden = false;
+            authPill.textContent = cast.passphrase_configured ? '已设投屏口令' : '局域网免密模式';
+            authPill.className = 'pill-state ' + (cast.passphrase_configured ? 'ok' : 'warn');
+        }
+        if (passBtn) passBtn.hidden = false;
+        if (addrBar) addrBar.hidden = false;
+        const ips = (Array.isArray(cast.lan_ips) ? cast.lan_ips : [])
+            .filter(ip => typeof ip === 'string' && !ip.startsWith('127.'));
+        if (ipEl) {
+            ipEl.textContent = ips.length ? ips[0] : '未检测到局域网地址';
+            ipEl.title = ips.length > 1 ? `全部可用局域网地址：${ips.join(' / ')}` : '';
+        }
+
+        const castStale = panelStaleNote('cast');
+        if (castStale) grid.append(el('div', `⚠️ ${castStale}`, 'status-text'));
+
+        for (const s of slots) {
+            const isOnline = Boolean(s.active);
+            const card = el('div', undefined, 'entity-card' + (isOnline ? ' online' : ''));
+            const head = el('div', undefined, 'entity-head');
+            const displayAlias = s.alias || s.source_id || `机位 ${s.slot}`;
+            head.append(el('span', `机位 ${s.slot} · ${displayAlias}`, 'entity-title'));
+            const [stText, stTone] = SOURCE_STATUS_TEXT[s.status] || (isOnline ? ['接收中', 'ok'] : ['等待推流', '']);
+            head.append(el('span', isOnline ? stText : '等待推流', 'pill-state' + (isOnline && stTone ? ' ' + stTone : '')));
+            card.append(head);
+
+            const slotPort = Number.isInteger(s.port)
+                ? s.port
+                : (Number.isInteger(cast.base_port) && Number.isInteger(s.slot) ? cast.base_port + s.slot - 1 : null);
+            const meta = el('div', undefined, 'entity-meta');
+            meta.append(el('div', `接收端口：${slotPort != null ? slotPort : '未分配'}`));
+            if (isOnline && s.peer_ip) {
+                meta.append(el('div', `推送电脑：${s.peer_ip}`));
+            } else {
+                meta.append(el('div', '在演讲电脑选择此机位即可自动连入'));
+            }
+            card.append(meta);
+
+            const acts = el('div', undefined, 'entity-actions');
+            const ovBtn = el('button', '🏷 画面标签', 'secondary small-btn');
+            ovBtn.type = 'button';
+            ovBtn.addEventListener('click', () => openOverlayEditor(s.source_id, displayAlias));
+            acts.append(ovBtn);
+            if (isOnline) {
+                const discBtn = el('button', '断开此路', 'secondary small-btn');
+                discBtn.type = 'button';
+                discBtn.addEventListener('click', () => manualSourceAction({ source_id: s.source_id, alias: displayAlias }, true));
+                acts.append(discBtn);
+            }
+            card.append(acts);
+            grid.append(card);
+        }
+    }
+
+    function closeCastPassphraseDrawer() {
+        const input = $('cast-passphrase-input');
+        if (input) input.value = '';
+        const drawer = $('cast-passphrase-drawer');
+        if (drawer) drawer.hidden = true;
+    }
+
+    async function copyCastAddress() {
+        const ip = ($('studio-cast-lan-ip')?.textContent || '').trim();
+        if (!ip || ip === '--' || ip === '未检测到局域网地址' || ip.startsWith('127.')) {
+            return feedback('暂未检测到可用于异机投屏的局域网地址，请检查本机网络连接', 'warn');
+        }
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(ip);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = ip;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                ta.remove();
+            }
+            feedback(`已复制接收机地址：${ip}`, 'ok');
+        } catch (_) {
+            feedback(`请手动记下接收机地址：${ip}`, 'warn');
+        }
+    }
+
+    async function submitCastPassphrase(evt) {
+        if (evt) evt.preventDefault();
+        const input = $('cast-passphrase-input');
+        const value = (input ? input.value : '').trim();
+        if (input) input.value = '';
+        if (value.length < 10 || value.length > 64) {
+            return feedback('投屏口令长度须在 10 到 64 个字符之间', 'warn');
+        }
+        if (/[\s&?#%]/.test(value) || /[^\x21-\x7E]/.test(value)) {
+            return feedback('投屏口令仅支持常见英文/数字/符号，且不能包含空格或 ? & # %', 'warn');
+        }
+        const res = await runDirectorWrite('/api/director/cast/passphrase', 'PUT', { passphrase: value }, '已启用高速投屏口令（旧连接已断开）');
+        if (res) {
+            closeCastPassphraseDrawer();
+        }
+    }
+
+    async function clearCastPassphrase() {
+        if (!confirm('确定取消投屏口令并恢复「局域网免密模式」？当前已连接的高速投屏会立即断开。')) return;
+        const input = $('cast-passphrase-input');
+        if (input) input.value = '';
+        const res = await runDirectorWrite('/api/director/cast/passphrase', 'PUT', { passphrase: '' }, '已恢复高速投屏局域网免密模式');
+        if (res) {
+            closeCastPassphraseDrawer();
+        }
+    }
+
     window.studioActions = {
+        toggleCastPanel() {
+            castPanelOpen = !castPanelOpen;
+            savePreference('hongwai_cast_panel_open', String(castPanelOpen));
+            renderCastPanel();
+        },
+        setAutoReconnect(enabled) {
+            autoReconnect = enabled;
+            savePreference('hongwai_auto_reconnect', String(enabled));
+            for (const r of reconnectSources.values()) r.nextAt = 0;
+        },
         unlockDirector,
         lockDirectorSession,
         logoutStudioSession,
+        copyCastAddress,
+        submitCastPassphrase,
+        clearCastPassphrase,
+        closeCastPassphraseDrawer,
+        toggleCastPassphraseDrawer: () => {
+            const d = $('cast-passphrase-drawer');
+            if (!d) return;
+            if (!d.hidden) {
+                closeCastPassphraseDrawer();
+            } else {
+                const input = $('cast-passphrase-input');
+                if (input) input.value = '';
+                d.hidden = false;
+            }
+        },
         openOverlayEditor,
         closeOverlayEditor,
         saveOverlayNow,
@@ -2220,7 +2639,8 @@
         submitStoreCredential,
         toggleAddSourceDrawer: () => {
             const d = $('add-source-drawer');
-            if (d) d.hidden = !d.hidden;
+            if (d && !d.hidden) d.hidden = true;
+            else openSourceEditor(null);
         },
         tv3Prev: () => runDirectorWrite('/api/director/presentation/prev', 'POST', { request_id: makeUuid() }, 'TV3 上一页'),
         tv3Next: () => runDirectorWrite('/api/director/presentation/next', 'POST', { request_id: makeUuid() }, 'TV3 下一页'),
@@ -2251,6 +2671,11 @@
     };
 
     document.addEventListener('DOMContentLoaded', () => {
+        $('src-port')?.addEventListener('input', () => {
+            const port = Number($('src-port').value);
+            const hint = $('src-cast-port-hint');
+            if (hint) hint.hidden = !(port >= 22118 && port <= 22121);
+        });
         initManualChecklist();
         initOverlayEditorBindings();
         const fpsSel = $('studio-preview-fps');
@@ -2258,8 +2683,16 @@
 
         // 首次使用默认展示「快速上手」，之后默认直接进「现场导播」
         let guideSeen = false;
-        try { guideSeen = localStorage.getItem('studio_guide_seen') === '1'; } catch (_) {}
-        window.studioSwitchTab(guideSeen ? 'main' : 'guide');
+        let initialTab = null;
+        const validTabs = ['guide', 'main', 'video', 'audio', 'ppt', 'htmlctrl'];
+        try {
+            const hashTab = (window.location.hash || '').replace(/^#/, '');
+            const savedTab = sessionStorage.getItem('studio_active_tab');
+            if (validTabs.includes(hashTab)) initialTab = hashTab;
+            else if (validTabs.includes(savedTab)) initialTab = savedTab;
+            guideSeen = localStorage.getItem('studio_guide_seen') === '1';
+        } catch (_) {}
+        window.studioSwitchTab(initialTab || (guideSeen ? 'main' : 'guide'));
 
         loadCapabilitiesAndBoot();
         startPreviewLoop();
@@ -2267,7 +2700,7 @@
             if (!document.hidden && isDirectorPollable()) {
                 if (STATE.currentTab === 'main' || STATE.currentTab === 'guide') {
                     refreshLivePanels();
-                } else if (STATE.currentTab === 'video' && STATE.operatorState === 'unavailable') {
+                } else if (STATE.currentTab === 'video') {
                     refreshHeavyPanels();
                 }
             } else if (!document.hidden && STATE.currentTab === 'guide') {

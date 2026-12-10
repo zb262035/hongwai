@@ -1,5 +1,6 @@
 """Explicit same-origin operator endpoints; no generic reverse-proxy route."""
 import json
+import re
 
 from fastapi import APIRouter, Request
 from starlette.responses import JSONResponse, Response
@@ -155,7 +156,7 @@ def _fixed_handler(path):
 for _method,_path in (
     ('POST','control/disarm'),('POST','control/arm'),('POST','control/lock'),
     ('POST','control/resume'),('POST','control/override'),('POST','sources'),
-    ('POST','credentials'),('PUT','layout/draft'),('POST','layout/apply'),
+    ('PUT','cast/passphrase'),('POST','credentials'),('PUT','layout/draft'),('POST','layout/apply'),
     ('POST','layout/discard'),('POST','program/select'),('POST','outputs/bind'),
     ('POST','presentation/target'),('POST','presentation/bind_deck'),
     ('POST','presentation/prev'),('POST','presentation/next'),
@@ -173,6 +174,13 @@ async def source_connect(source_id:str,request:Request):
 @router.post('/sources/{source_id}/disconnect')
 async def source_disconnect(source_id:str,request:Request):
     return await _write(request,'sources/'+source_id+'/disconnect')
+
+
+@router.put('/sources/{source_id}')
+async def source_update(source_id:str,request:Request):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',source_id):
+        return _error(ProxyError('invalid_request',400))
+    return await _write(request,'sources/'+source_id)
 
 
 @router.delete('/sources/{source_id}')

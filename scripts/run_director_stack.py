@@ -86,6 +86,8 @@ class StackConfig:
     receiver_backend: str = 'mock'
     com_mode: str = 'live'
     output_windows: str = 'visible'
+    restart_director: bool = False
+    director_restart_backoff_s: float = 1.0
     preload_models: bool = False
     restart_backoff_s: float = .2
     tokens: dict = field(default=None, repr=False)
@@ -128,6 +130,8 @@ class StackConfig:
                     raise ValueError('RustDesk requires isolated DLL and profile paths')
             if value is not None:
                 setattr(self, name, stack_path(value, name == 'rustdesk_profile_dir'))
+        if not math.isfinite(self.director_restart_backoff_s) or not 0 < self.director_restart_backoff_s <= 10:
+            raise ValueError('Director backoff must be positive and bounded')
         for value in (self.max_consecutive_restart_failures, self.liveness_failure_threshold):
             if type(value) is not int or value < 1:
                 raise ValueError('Failure thresholds must be positive integers')
@@ -180,6 +184,7 @@ class DirectorStackSupervisor:
         self.config = config or StackConfig()
         self.director_proc = self.rec_proc = None
         self.recognition_restarts = 0
+        self.director_restarts = 0
         self.running = self.healthy = False
         self._stop = threading.Event()
         self._monitor = None
@@ -235,6 +240,10 @@ class DirectorStackSupervisor:
         env['PYTHONIOENCODING'] = 'utf-8'
         if os.environ.get('HONGWAI_DESKTOP_DATA_DIR'):
             env['HONGWAI_DESKTOP_DATA_DIR'] = str(safe_install_path(os.environ['HONGWAI_DESKTOP_DATA_DIR']))
+        if not recognition:
+            for key in ('HONGWAI_CAST_FFMPEG', 'HONGWAI_CAST_LISTEN', 'HONGWAI_OUTPUT_FPS'):
+                if key in os.environ:
+                    env[key] = os.environ[key]
         if not recognition and self.config.receiver_backend == 'rustdesk':
             env['HONGWAI_RUSTDESK_DLL'] = str(self.config.rustdesk_dll)
             env['HONGWAI_RUSTDESK_PROFILE_DIR'] = str(self.config.rustdesk_profile_dir)
@@ -278,15 +287,23 @@ class DirectorStackSupervisor:
         self.rec_proc = self._spawn([str(self.config.python_exe), '-m', 'app.main'], True)
         self._wait_ready(self.rec_proc, self.recognition_ready)
 
+    def _start_director(self):
+        c = self.config
+        cast_args = []
+        ffmpeg = ROOT / 'dist/cast-tools/ffmpeg.exe'
+        if 'HONGWAI_CAST_FFMPEG' not in os.environ and ffmpeg.is_file():
+            cast_args = ['--cast-ffmpeg', str(ffmpeg.absolute())]
+        self.director_proc = self._spawn([str(c.director_bin), '--exit-on-stdin-eof', '--bind', f'127.0.0.1:{c.director_port}',
+            '--deck-bind', f'127.0.0.1:{c.deck_port}', '--state-dir', str(c.state_dir), '--deck-root', str(c.deck_root),
+            '--output-windows', c.output_windows, '--receiver-backend', c.receiver_backend, '--com-mode', c.com_mode, '--python-exe', str(c.python_exe)] + cast_args)
+        self._wait_ready(self.director_proc, lambda: self.director_liveness() and self.director_readiness())
+
     def start(self):
         if self.running or self.director_proc is not None:
             raise RuntimeError('Supervisor already started')
         c = self.config
         try:
-            self.director_proc = self._spawn([str(c.director_bin), '--exit-on-stdin-eof', '--bind', f'127.0.0.1:{c.director_port}',
-                '--deck-bind', f'127.0.0.1:{c.deck_port}', '--state-dir', str(c.state_dir), '--deck-root', str(c.deck_root),
-                '--output-windows', c.output_windows, '--receiver-backend', c.receiver_backend, '--com-mode', c.com_mode, '--python-exe', str(c.python_exe)])
-            self._wait_ready(self.director_proc, lambda: self.director_liveness() and self.director_readiness())
+            self._start_director()
             self.disarm_director()
             self.rotate_recognition_session()
             self._start_recognition()
@@ -300,11 +317,42 @@ class DirectorStackSupervisor:
 
     def _monitor_loop(self):
         consecutive_restart_failures = consecutive_liveness_failures = 0
+        director_failures = 0
+        director_stable_since = time.monotonic()
+        director_pending = False
         next_liveness_at = time.monotonic() + self.config.liveness_interval_s
         try:
             while not self._stop.wait(.02):
-                if self.director_proc.poll() is not None:
-                    raise RuntimeError('Director exited unexpectedly')
+                if time.monotonic() - director_stable_since >= 60 and not director_pending:
+                    director_failures = 0
+                if director_pending or self.director_proc.poll() is not None:
+                    if not self.config.restart_director:
+                        raise RuntimeError('Director exited unexpectedly')
+                    if director_failures >= self.config.max_consecutive_restart_failures:
+                        raise RuntimeError('Director restart limit reached')
+                    director_failures += 1
+                    director_pending = True
+                    self._terminate(self.rec_proc)
+                    self._terminate(self.director_proc)
+                    delay = min(10., self.config.director_restart_backoff_s * 2**(director_failures-1))
+                    self.log.warning('Director unavailable; recovery attempt %d in %.1fs', director_failures, delay)
+                    if self._stop.wait(delay):
+                        break
+                    try:
+                        self.director_restarts += 1
+                        self._start_director()
+                        self.disarm_director()
+                        self.rotate_recognition_session()
+                        self._start_recognition()
+                    except Exception:
+                        self.log.warning('Director recovery failed (%d)', director_failures)
+                        continue
+                    director_pending = False
+                    director_stable_since = time.monotonic()
+                    consecutive_restart_failures = consecutive_liveness_failures = 0
+                    next_liveness_at = time.monotonic() + self.config.liveness_interval_s
+                    self.log.info('Director and Recognition recovered; control remains disarmed')
+                    continue
                 fault = consecutive_restart_failures > 0 or self.rec_proc.poll() is not None
                 if not fault and time.monotonic() >= next_liveness_at:
                     consecutive_liveness_failures = 0 if self.recognition_ready() else consecutive_liveness_failures + 1
@@ -375,6 +423,7 @@ def main(argv=None):
     parser.add_argument('--output-windows', choices=('visible', 'hidden', 'off'), default='visible')
     parser.add_argument('--com-mode', choices=('live', 'mock', 'disabled'), default='live')
     parser.add_argument('--receiver-backend', choices=('mock', 'rustdesk'), default='mock')
+    parser.add_argument('--restart-director', action='store_true')
     parser.add_argument('--preload-models', action='store_true')
     parser.add_argument('--python-exe', type=Path, default=default_python())
     parser.add_argument('--director-bin', type=Path, default=default_binary())

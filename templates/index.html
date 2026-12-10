@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>声纹智能导播一体台</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=20261207h">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261209e">
     <script>
         (function () {
             var saved = localStorage.getItem('theme');
@@ -173,6 +173,7 @@
 
         <!-- ==================== 2. 现场导播台（默认核心工作台） ==================== -->
         <main id="main-page" class="container">
+            <div id="studio-warnings-main" class="studio-configuration-warning full-width" role="status" hidden></div>
             <!-- 顶部精简指挥条 -->
             <section class="studio-command-bar" aria-label="现场总控栏">
                 <div class="cmd-group">
@@ -356,8 +357,42 @@
             </div>
         </main>
 
-        <!-- ==================== 3. 画面与电视（电脑画面源 + 密码库 + 三台电视绑定） ==================== -->
+        <!-- ==================== 3. 画面与电视（高速投屏 + 电脑画面源 + 密码库 + 三台电视绑定） ==================== -->
         <main id="video-page" class="container" style="display:none;">
+            <div id="studio-warnings-video" class="studio-configuration-warning full-width" role="status" hidden></div>
+            <section class="card full-width" id="studio-cast-card">
+                <div class="card-head">
+                    <h2>⚡ 高速局域网投屏（低延迟接收）</h2>
+                    <div class="cmd-group" style="gap:8px">
+                        <span id="studio-cast-summary" class="status-text">待机中，点击展开</span>
+                        <button type="button" id="studio-cast-toggle" class="secondary small-btn" aria-expanded="false" aria-controls="studio-cast-details" onclick="studioActions.toggleCastPanel()">展开详情</button>
+                        <span id="studio-cast-state-pill" class="pill-state">检测中</span>
+                        <span id="studio-cast-auth-pill" class="pill-state" hidden>局域网免密</span>
+                        <button type="button" id="studio-cast-pass-btn" onclick="studioActions.toggleCastPassphraseDrawer()" class="secondary small-btn" hidden>🔒 投屏口令</button>
+                    </div>
+                </div>
+                <div id="studio-cast-details" hidden>
+                <div id="studio-cast-addr-bar" class="cast-addr-bar" hidden>
+                    <div class="cmd-group" style="gap:10px;flex-wrap:wrap">
+                        <span class="status-text" style="margin:0">本机接收地址：</span>
+                        <strong id="studio-cast-lan-ip" class="cast-ip-badge">--</strong>
+                        <button type="button" onclick="studioActions.copyCastAddress()" class="secondary small-btn">📋 复制地址</button>
+                    </div>
+                    <span class="status-text" style="margin:0">演讲电脑运行高速投屏发送端，填此地址并选对应机位点「开始共享」，重启换 IP 自动接回原机位与声纹/标签。</span>
+                </div>
+                <form id="cast-passphrase-drawer" class="form-drawer" onsubmit="studioActions.submitCastPassphrase(event)" hidden>
+                    <div class="cmd-group" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                        <input type="password" id="cast-passphrase-input" minlength="10" maxlength="64" placeholder="设置 10~64 位数字/字母/常用符号（不含空格或 ? & # %）" style="min-width:280px" autocomplete="off">
+                        <button type="submit" class="primary small-btn">保存投屏口令</button>
+                        <button type="button" onclick="studioActions.clearCastPassphrase()" class="secondary small-btn">恢复局域网免密</button>
+                        <button type="button" onclick="studioActions.closeCastPassphraseDrawer()" class="secondary small-btn">取消</button>
+                    </div>
+                    <div class="status-text">修改或取消口令后，当前已连接的高速投屏会立即断开，演讲电脑需用新口令重新点「开始共享」。</div>
+                </form>
+                <div id="studio-cast-slots-grid" class="cards-grid"></div>
+                </div>
+            </section>
+
             <section class="card full-width">
                 <div class="card-head">
                     <h2>💻 演讲电脑画面源</h2>
@@ -367,6 +402,9 @@
                     </div>
                 </div>
                 <form id="add-source-drawer" class="form-drawer" onsubmit="studioActions.submitAddSource(event)" hidden>
+                    <h3 id="src-dialog-title">添加电脑画面</h3>
+                    <p class="status-text">此处仅用于添加『旧版直连（如 Mac 或旧版 Windows 发送端）』来源；新版高速投屏（HongwaiCast.exe）会自动接入机位 1–4（端口 22118–22121），无需在此添加。</p>
+                    <p id="src-cast-port-hint" class="status-text" hidden>此端口是新版高速投屏默认端口，使用新版发送端时无需在此添加；旧版直连请核对来源电脑端口。</p>
                     <div class="form-grid-compact">
                         <label class="form-field">电脑名称（如：产品 / 数据）
                             <input type="text" id="src-alias" placeholder="给这台电脑起个好记的名字" required autocomplete="off">
@@ -389,9 +427,11 @@
                     </div>
                     <div class="cmd-group" style="justify-content:flex-end">
                         <button type="button" onclick="studioActions.toggleAddSourceDrawer()" class="secondary small-btn">取消</button>
-                        <button type="submit" class="primary small-btn">保存并添加</button>
+                        <button id="src-save" type="submit" class="primary small-btn">保存并添加</button>
+                        <button id="src-save-reconnect" type="button" onclick="studioActions.submitAddSource(event, true)" class="primary small-btn" hidden>保存并立即重连</button>
                     </div>
                 </form>
+                <label class="studio-reconnect-option"><input type="checkbox" id="studio-auto-reconnect" checked onchange="studioActions.setAutoReconnect(this.checked)"> 断线自动重连（仅重连本次曾成功接收的画面）</label>
                 <div id="studio-sources-grid" class="cards-grid"></div>
             </section>
 
@@ -712,7 +752,7 @@
                             <select id="server-mic-select" style="max-width:150px"></select>
                             <button type="button" onclick="refreshServerMics(true)" id="server-mic-refresh-btn" class="secondary small-btn">🔄</button>
                             <button type="button" onclick="toggleAllServerMics()" id="server-mic-all-btn" class="secondary small-btn">全部</button>
-                            <button type="button" onclick="bindServerMic()" class="secondary small-btn">绑定</button>
+                            <button type="button" id="server-mic-bind-btn" onclick="bindServerMic()" class="secondary small-btn">绑定</button>
                             <button type="button" onclick="unbindServerMic()" class="secondary small-btn">解绑</button>
                         </div>
                         <div id="server-mic-status" class="status-text">加载中…</div>
@@ -866,11 +906,11 @@
         }
     </script>
     <script src="/static/js/modules/app-core.js?v=20261207b"></script>
-    <script src="/static/js/modules/app-manage.js?v=20261207c"></script>
+    <script src="/static/js/modules/app-manage.js?v=20261209c"></script>
     <script src="/static/js/modules/app-voiceprint.js?v=20260912d"></script>
-    <script src="/static/js/modules/app-listen.js?v=20261207b"></script>
+    <script src="/static/js/modules/app-listen.js?v=20261209c"></script>
     <script src="/static/js/modules/app-utils.js?v=20260918a"></script>
-    <script src="/static/js/modules/app-studio.js?v=20261207h"></script>
+    <script src="/static/js/modules/app-studio.js?v=20261209e"></script></script>
     <script>
         function toggleTheme() {
             var html = document.documentElement;

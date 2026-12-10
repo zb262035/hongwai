@@ -8,12 +8,14 @@ mod entry {
 
     pub async fn run() -> Result<(), ()> {
         hongwai_director_runtime::output_window::ensure_per_monitor_dpi_awareness();
-        let specs = [("output-windows","HONGWAI_OUTPUT_WINDOWS","visible"),("bind","HONGWAI_DIRECTOR_BIND","127.0.0.1:35890"), ("deck-bind","HONGWAI_DECK_BIND","127.0.0.1:35891"), ("state-dir","HONGWAI_DIRECTOR_STATE_DIR","data/director"), ("deck-root","HONGWAI_DECK_ROOT","data/decks"), ("receiver-backend","HONGWAI_RECEIVER_BACKEND","mock"), ("com-mode","HONGWAI_COM_MODE","live"), ("python-exe","HONGWAI_PYTHON_EXE","C:/hongwai-next-tools/python-env/python.exe"), ("ack-timeout-ms","HONGWAI_ACK_TIMEOUT_MS","2000"), ("com-timeout-ms","HONGWAI_COM_TIMEOUT_MS","2000")];
+        let specs = [("cast-ffmpeg","HONGWAI_CAST_FFMPEG","dist/cast-tools/ffmpeg.exe"),("cast-listen","HONGWAI_CAST_LISTEN","0.0.0.0:22118"),("cast-slots","HONGWAI_CAST_SLOTS","win_1,win_2,win_3,win_4"),("output-fps","HONGWAI_OUTPUT_FPS","60"),("output-windows","HONGWAI_OUTPUT_WINDOWS","visible"),("bind","HONGWAI_DIRECTOR_BIND","127.0.0.1:35890"), ("deck-bind","HONGWAI_DECK_BIND","127.0.0.1:35891"), ("state-dir","HONGWAI_DIRECTOR_STATE_DIR","data/director"), ("deck-root","HONGWAI_DECK_ROOT","data/decks"), ("receiver-backend","HONGWAI_RECEIVER_BACKEND","mock"), ("com-mode","HONGWAI_COM_MODE","live"), ("python-exe","HONGWAI_PYTHON_EXE","C:/hongwai-next-tools/python-env/python.exe"), ("ack-timeout-ms","HONGWAI_ACK_TIMEOUT_MS","2000"), ("com-timeout-ms","HONGWAI_COM_TIMEOUT_MS","2000")];
         let mut config:HashMap<String,String> = specs.iter().map(|(key,env,default)| (key.to_string(),std::env::var(env).unwrap_or_else(|_|default.to_string()))).collect();
+        let mut explicit_cast=std::env::var_os("HONGWAI_CAST_LISTEN").is_some();
         let mut args=std::env::args().skip(1);
         let mut eof=false;
         while let Some(arg)=args.next() {
             if arg=="--exit-on-stdin-eof" {eof=true;continue;}
+            if arg=="--cast-listen" {explicit_cast=true;}
             let key=arg.strip_prefix("--").ok_or(())?;
             if !config.contains_key(key) {return Err(());}
             config.insert(key.into(),args.next().ok_or(())?);
@@ -43,7 +45,12 @@ mod entry {
         };
         std::fs::create_dir_all(&config["state-dir"]).map_err(|_|())?;
         let vault=Arc::new(CredentialVault::open_or_create(std::path::Path::new(&config["state-dir"]).join("credentials.dpapi.json")).map_err(|_|())?);
+        let fps:u64=config["output-fps"].parse().map_err(|_|())?;if !(15..=120).contains(&fps){return Err(());}
+        let cast=if config["cast-listen"]!="off" && (config["receiver-backend"]=="rustdesk" || explicit_cast) && std::path::Path::new(&config["cast-ffmpeg"]).is_file() {
+            Some(Arc::new(hongwai_director_runtime::lan_cast_backend::LanCastBackend::new(config["cast-ffmpeg"].clone().into()).map_err(|_|())?))
+        } else {None};
         let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),backend,Some(vault.clone())));
+        if let Some(cast)=&cast {pool.set_push_backend(cast.clone());}
         let html=Arc::new(DirectorHtmlBridge::default());
         let com=if config["com-mode"]=="disabled" {None} else {Some(Arc::new(ComWorkerClient::new(ComWorkerConfig {python_exe:config["python-exe"].clone().into(),mode:config["com-mode"].clone(),request_timeout:com_timeout,..Default::default()})))};
         let native=com.as_ref().map(|c|c.clone() as Arc<dyn NativePresentationBackend>);
@@ -51,8 +58,18 @@ mod entry {
         let enumerate:hongwai_director_runtime::domain_api::OutputEnumerator=Arc::new(hongwai_director::enumerate_windows_outputs);
         let app=DirectorApp::open(&config["state-dir"],pool,enumerate.clone(),Arc::new(router),policy.clone()).map_err(|_|())?.with_vault(vault);
         let mode=match config["output-windows"].as_str() {"visible"=>OutputWindowMode::Visible,"hidden"=>OutputWindowMode::Hidden,"off"=>OutputWindowMode::Off,_=>return Err(())};
-        let output_controller=Arc::new(OutputController::start(app.overlays.clone(),app.layout_manager.clone(),app.output_manager.clone(),app.pool.inner.clone(),enumerate,OutputControllerConfig {mode,..Default::default()}).map_err(|_|())?);
+        let output_controller=Arc::new(OutputController::start(app.overlays.clone(),app.layout_manager.clone(),app.output_manager.clone(),app.pool.inner.clone(),enumerate,OutputControllerConfig {mode,frame_interval:Duration::from_nanos(1_000_000_000/fps),..Default::default()}).map_err(|_|())?);
         let app=Arc::new(app.with_output_controller(output_controller.clone()));
+        if let Some(backend)=cast {
+            let address:std::net::SocketAddrV4=config["cast-listen"].parse().map_err(|_|())?;
+            let slots:Vec<String>=config["cast-slots"].split(',').map(str::to_owned).collect();
+            let slots:[String;4]=slots.try_into().map_err(|_|())?;
+            match hongwai_director_runtime::lan_cast_ingress::CastIngress::start(hongwai_director_runtime::lan_cast_ingress::CastIngressConfig {bind_ip:*address.ip(),base_port:address.port(),slots},backend,Arc::downgrade(&app),app.cast_passphrase().map_err(|_|())?).await {
+                Ok(ingress) => { *app.cast_ingress.lock().unwrap_or_else(|e|e.into_inner())=Some(Arc::new(ingress)); }
+                Err(_) => { eprintln!("cast_ingress_bind_failed"); }
+            }
+        }
+        let shutdown_app=app.clone();
         std::fs::create_dir_all(&config["deck-root"]).map_err(|_|())?;
         let mut decks=DeckServer::start_with_control_port(&config["deck-root"],deck,bind.port()).await.map_err(|_|())?;
         let (expiry_tx,expiry_rx)=tokio::sync::oneshot::channel();
@@ -67,6 +84,7 @@ mod entry {
         let _=expiry.await;
         let transport_result=server.shutdown().await;
         let deck_result=decks.shutdown().await;
+        shutdown_app.cast_ingress.lock().unwrap_or_else(|e|e.into_inner()).take();
         output_controller.shutdown();
         if let Some(com)=com {let _=com.shutdown().await;}
         transport_result.map_err(|_|())?;deck_result.map_err(|_|())?;

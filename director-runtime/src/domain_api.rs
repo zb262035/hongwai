@@ -40,6 +40,7 @@ pub type OutputEnumerator = Arc<dyn Fn() -> Result<Vec<PhysicalOutput>, OutputEr
 
 #[derive(Clone)]
 pub struct DirectorApp {
+    pub cast_ingress: Arc<Mutex<Option<Arc<crate::lan_cast_ingress::CastIngress>>>>,
     pub overlays: Arc<crate::overlay_store::OverlayStore>,
     pub authority: Arc<ControlAuthority>,
     policy: Arc<AuthPolicy>,
@@ -151,6 +152,7 @@ fn config(v: &Value) -> Result<SourceConfig,HttpResponse> {
     let port = match e.get("port") {None=>21118,Some(n)=>n.as_u64().and_then(|n|u16::try_from(n).ok()).ok_or_else(||bad("invalid_port"))?};
     let remote_display=match e.get("remote_display") {None=>0,Some(n)=>n.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or_else(||bad("invalid_remote_display"))?};
     let credential_ref=match e.get("credential_ref") {None|Some(Value::Null)=>None,Some(Value::String(s))=>Some(s.clone()),_=>return Err(bad("invalid_credential_ref"))};
+    if credential_ref.as_deref()==Some("__cast_passphrase__") {return Err(bad("reserved_credential_ref"));}
     Ok(SourceConfig {source_id:field(v,"source_id")?.into(),alias:field(v,"alias")?.into(),
         endpoint:SourceEndpoint {host:field(e,"host")?.into(),port,remote_display,credential_ref}})
 }
@@ -205,8 +207,16 @@ impl DirectorApp {
         let authority = Arc::new(ControlAuthority::default());
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
-        Ok(Self {overlays:Arc::new(crate::overlay_store::OverlayStore::open(&state_dir)),authority,policy,pool,layout_manager,output_manager,
+        Ok(Self {cast_ingress:Arc::new(Mutex::new(None)),overlays:Arc::new(crate::overlay_store::OverlayStore::open(&state_dir)),authority,policy,pool,layout_manager,output_manager,
             state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_exec_lock:Arc::new(Mutex::new(())),config_lock:Arc::new(Mutex::new(()))})
+    }
+    pub fn cast_passphrase(&self)->Result<Option<String>,VaultError> {self.vault.as_ref().ok_or(VaultError::InvalidFormat)?.get("__cast_passphrase__")}
+    pub fn register_cast_source(&self,id:&str,index:usize)->Result<(),String> {
+        let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());
+        if self.pool.inner.registry.snapshot(id,Instant::now()).is_some() {return Ok(());}
+        let source=SourceConfig {source_id:id.into(),alias:["产品","数据","模型","智能体"][index].into(),endpoint:SourceEndpoint {host:"127.0.0.1".into(),..Default::default()}};
+        self.pool.inner.registry.register(source).map_err(|_|"cast_source_failed")?;
+        if atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources())).is_err() {let _=self.pool.inner.registry.unregister(id);return Err("cast_source_failed".into());}Ok(())
     }
     pub fn with_local_windows(mut self, local_windows: Arc<LocalWindowManager>) -> Self { self.local_windows = local_windows; self }
     pub fn with_vault(mut self, vault:Arc<CredentialVault>) -> Self {self.vault=Some(vault);self}
@@ -312,7 +322,7 @@ impl DirectorApp {
         }
         let result=self.route(&req);
         let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
-        if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") || req.path.ends_with("/overlay/bitmap") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
+        if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") || req.path.starts_with("/api/cast/") || req.path.ends_with("/overlay/bitmap") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
         response
     }
     fn route(&self, req: &HttpRequest) -> ApiResult {
@@ -343,10 +353,24 @@ impl DirectorApp {
                 let (outcome,count)=self.local_windows.restore_placed().map_err(local_window_error)?;
                 Ok(json!({"restored":outcome.restored,"reason":outcome.reason,"hwnd":format_hwnd(outcome.hwnd),"pid":outcome.pid,"restore_count":count}))
             }
+            ("GET","/api/cast/status")=>{
+                let ingress=self.cast_ingress.lock().unwrap_or_else(|e|e.into_inner()).clone();
+                Ok(ingress.map_or_else(||json!({"available":false,"enabled":false,"base_port":null,"lan_ips":[],"passphrase_configured":self.cast_passphrase().ok().flatten().is_some(),"slots":[]}),|c|c.status()))
+            },
+            ("PUT","/api/cast/passphrase")=>{
+                let p=field(&v,"passphrase")?;
+                if v.as_object().map_or(true,|o|o.len()!=1) || !crate::lan_cast_backend::valid_passphrase(p) {return Err(bad("invalid_cast_passphrase"));}
+                let _rotation=self.rotation_lock.lock().unwrap_or_else(|e|e.into_inner());
+                let vault=self.vault.as_ref().ok_or_else(||HttpResponse::json(503,json!({"error":"credential_vault_unavailable"})))?;
+                if p.is_empty() {vault.remove("__cast_passphrase__").map_err(vault_error)?;} else {vault.put("__cast_passphrase__",p).map_err(vault_error)?;}
+                if let Some(ingress)=self.cast_ingress.lock().unwrap_or_else(|e|e.into_inner()).clone() {ingress.set_passphrase(if p.is_empty(){None}else{Some(p.into())}).map_err(|_|internal())?;}
+                Ok(json!({"passphrase_configured":!p.is_empty()}))
+            },
             ("GET","/api/credentials")=>Ok(json!({"available":self.vault.is_some(),"refs":self.vault.as_ref().map_or_else(Vec::new,|v|v.list_refs())})),
             ("POST","/api/credentials")=>{
                 let vault=self.vault.as_ref().ok_or_else(||HttpResponse::json(503,json!({"error":"credential_vault_unavailable"})))?;
                 let reference=field(&v,"credential_ref")?;
+                if reference=="__cast_passphrase__" {return Err(bad("reserved_credential_ref"));}
                 vault.put(reference,field(&v,"secret")?).map_err(vault_error)?;
                 Ok(json!({"credential_ref":reference,"stored":true}))
             }
@@ -453,6 +477,7 @@ impl DirectorApp {
         if let Some(reference)=req.path.strip_prefix("/api/credentials/") {
             if req.method=="DELETE" {
                 let reference=decode_reference(reference).ok_or_else(||bad("invalid_credential_ref"))?;
+                if reference=="__cast_passphrase__" {return Err(bad("reserved_credential_ref"));}
                 let vault=self.vault.as_ref().ok_or_else(||HttpResponse::json(503,json!({"error":"credential_vault_unavailable"})))?;
                 return Ok(json!({"removed":vault.remove(&reference).map_err(vault_error)?}));
             }
@@ -483,6 +508,16 @@ impl DirectorApp {
             }
         }
         if let Some(rest)=req.path.strip_prefix("/api/sources/") {
+            if req.method=="PUT" && !rest.contains('/') {
+                if rest.is_empty() || rest.len()>128 || !rest.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_' || b==b'-') {return Err(bad("invalid_source_id"));}
+                if v.get("source_id").map_or(false,|id|id.as_str()!=Some(rest)) {return Err(bad("source_id_mismatch"));}
+                let mut payload=v.clone();payload.as_object_mut().ok_or_else(||bad("invalid_payload"))?.insert("source_id".into(),json!(rest));
+                let c=config(&payload)?;
+                let disconnected=self.pool.update_source(rest,c,&self.config_lock,||atomic_json(&self.state_dir.join("sources.json"),&json!(self.sources())))
+                    .map_err(|e|match e.as_str() {"source_not_found"=>HttpResponse::json(404,json!({"error":"source_not_found"})),"source_persist_failed"=>internal(),_=>bad(&e)})?;
+                self.wake_outputs();
+                return Ok(json!({"source_id":rest,"disconnected_pull":disconnected,"source":source_value(&self.pool.inner.registry.snapshot(rest,Instant::now()).unwrap())}));
+            }
             if req.method=="DELETE" && !rest.contains('/') {
                 self.pool.remove_source(rest,"removed",|| {
                     let _config=self.config_lock.lock().unwrap_or_else(|e|e.into_inner());
@@ -596,6 +631,7 @@ fn accepts_gzip(headers: &http::HeaderMap) -> bool {
 impl RequestHandler for DirectorApp {
     fn allowed_roles(&self,method:&str,path:&str) -> &'static [Role] {
         use Role::*;
+        if path.starts_with("/api/cast/") {return &[Operator];}
         if path=="/api/sources/overlays" || (path.starts_with("/api/sources/") && (path.ends_with("/overlay") || path.ends_with("/overlay/bitmap"))) {return &[Operator];}
         if path.starts_with("/api/credentials/") {return &[Operator];}
         match (method,path) {
@@ -611,7 +647,7 @@ impl RequestHandler for DirectorApp {
             ("PUT","/api/layout/draft")=>&[Operator],
             _=>{
                 let source=path.strip_prefix("/api/sources/");
-                if source.map_or(false,|s|!s.is_empty() && ((!s.contains('/') && method=="DELETE") || (method=="POST" && s.split_once('/').map_or(false,|(id,op)|!id.is_empty() && matches!(op,"connect"|"disconnect"))))) {return &[Operator];}
+                if source.map_or(false,|s|!s.is_empty() && ((!s.contains('/') && matches!(method,"DELETE"|"PUT")) || (method=="POST" && s.split_once('/').map_or(false,|(id,op)|!id.is_empty() && matches!(op,"connect"|"disconnect"))))) {return &[Operator];}
                 if method=="DELETE" && path.strip_prefix("/api/outputs/bind/").map_or(false,|s|!s.is_empty()&&!s.contains('/')) {return &[Operator];}
                 if method=="GET" && path.strip_prefix("/api/preview/source/").and_then(|s|s.strip_suffix(".bmp")).map_or(false,|s|!s.is_empty()&&!s.contains('/')) {return &[Operator];}
                 if let Some(s)=path.strip_prefix("/api/actions/") {
@@ -797,6 +833,96 @@ mod tests {
             assert_eq!(status, 200, "{method} {path}: {}", String::from_utf8_lossy(&bytes));
             serde_json::from_slice(&bytes).unwrap()
         }
+    }
+    #[tokio::test]
+    async fn cast_forged_induction_preserves_live_source_and_rotation_revokes_candidates() {
+        use crate::lan_cast_ingress::{CastIngress,CastIngressConfig};
+        use crate::lan_cast_backend::LanCastBackend;
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;
+        f.app.register_cast_source("win_1",0).unwrap();
+        let push=Arc::new(MockReceiverBackend::default());f.app.pool.set_push_backend(push.clone());
+        let live=f.app.pool.publisher_candidate("win_1");
+        let frame=||FrameInput{remote_display:0,width:1,height:1,stride:4,format:PixelFormat::Bgra8,bytes:vec![0,0,255,255]};
+        f.app.pool.promote_publisher(&live,frame(),Instant::now()).unwrap();
+        let backend=Arc::new(LanCastBackend::new("../dist/cast-tools/ffmpeg.exe".into()).unwrap());
+        let ingress=loop {
+            let probe=std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST,0)).unwrap();let port=probe.local_addr().unwrap().port();drop(probe);
+            if port>65532 {continue;}
+            let config=CastIngressConfig{bind_ip:std::net::Ipv4Addr::LOCALHOST,base_port:port,..Default::default()};
+            match CastIngress::start(config,backend.clone(),Arc::downgrade(&f.app),Some("0123456789".into())).await {Ok(c)=>break Arc::new(c),Err(e) if e.kind()==io::ErrorKind::AddrInUse=>continue,Err(e)=>panic!("{e}")}
+        };
+        let port=ingress.status()["base_port"].as_u64().unwrap() as u16;
+        let socket=tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let mut forged=[0u8;64];forged[..4].copy_from_slice(&[0x80,0,0,0]);forged[36..40].copy_from_slice(&[0,0,0,1]);
+        socket.send_to(&forged,(std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while backend.session_count()==0 {assert!(Instant::now()<deadline);tokio::time::sleep(Duration::from_millis(10)).await;}
+        for _ in 0..50 {socket.send_to(&forged,(std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(backend.session_count(),1);assert_eq!(push.stop_count(),0);
+        assert!(live.push_frame(frame(),Instant::now()));
+        assert!(ingress.set_passphrase(Some("bad".into())).is_err());assert_eq!(push.stop_count(),0);
+        ingress.set_passphrase(Some("replacement1".into())).unwrap();
+        assert_eq!(backend.session_count(),0);assert_eq!(push.stop_count(),1);
+        assert!(!live.push_frame(frame(),Instant::now()));
+        assert!(f.app.pool.inner.registry.snapshot("win_1",Instant::now()).is_some());
+        *f.app.cast_ingress.lock().unwrap()=Some(ingress.clone());
+        let status=f.json("o","GET","/api/cast/status",json!({})).await;
+        for (i, slot) in status["slots"].as_array().unwrap().iter().enumerate() {assert_eq!(slot["port"],port+i as u16);}
+        assert!(status["lan_ips"].as_array().unwrap().contains(&json!("127.0.0.1")));
+        assert_eq!(status["slots"].as_array().unwrap().len(),4);assert_eq!(status["passphrase_configured"],true);
+        f.app.cast_ingress.lock().unwrap().take();drop(ingress);
+        f.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn cast_api_operator_validation_dpapi_hidden_key_and_failed_rotation() {
+        let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;
+        for role in [Role::Supervisor,Role::Recognition,Role::Bridge] {
+            for (method,path) in [("GET","/api/cast/status"),("PUT","/api/cast/passphrase")] {
+                let mut req=direct_request(role,path,json!({"passphrase":"0123456789"}),None);req.method=method.into();
+                assert_eq!(f.app.dispatch(req).status,403);
+            }
+        }
+        assert_eq!(f.json("o","GET","/api/cast/status",json!({})).await["enabled"],false);
+        for p in ["123456789".to_owned(),"x".repeat(65),"123456789&".into(),"123456789?".into(),"123456789#".into(),"123456789%".into(),"123456789 ".into(),"123456789\n".into()] {assert_eq!(f.request("o","PUT","/api/cast/passphrase",json!({"passphrase":p})).await.0,400);}
+        assert_eq!(f.json("o","PUT","/api/cast/passphrase",json!({"passphrase":"x".repeat(64)})).await,json!({"passphrase_configured":true}));
+        assert_eq!(f.json("o","PUT","/api/cast/passphrase",json!({"passphrase":"0123456789"})).await,json!({"passphrase_configured":true}));
+        assert_eq!(f.app.cast_passphrase().unwrap().as_deref(),Some("0123456789"));
+        assert_eq!(f.json("o","GET","/api/credentials",json!({})).await["refs"],json!([]));
+        let disk=std::fs::read_to_string(dir.0.join("credentials.dpapi.json")).unwrap();assert!(!disk.contains("0123456789"));
+        assert_eq!(f.request("o","POST","/api/credentials",json!({"credential_ref":"__cast_passphrase__","secret":"bad"})).await.0,400);
+        assert_eq!(f.request("o","DELETE","/api/credentials/%5f%5fcast_passphrase%5f%5f",json!({})).await.0,400);
+        // A failed durable replacement leaves both the encrypted entry and live key intact.
+        let path=dir.0.join("credentials.dpapi.json");std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
+        assert_eq!(f.request("o","PUT","/api/cast/passphrase",json!({"passphrase":"replacement1"})).await.0,503);
+        assert_eq!(f.app.cast_passphrase().unwrap().as_deref(),Some("0123456789"));
+        assert_eq!(f.request("o","PUT","/api/cast/passphrase",json!({"passphrase":""})).await.0,503);
+        assert_eq!(f.app.cast_passphrase().unwrap().as_deref(),Some("0123456789"));
+        f.server.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn source_update_permissions_identity_and_persistence_rollback() {
+        let dir=StateDir::new();let f=Fixture::open(&dir.0).await;
+        let mut body=json!({"alias":"new","endpoint":{"host":"sender","port":21118,"remote_display":0,"credential_ref":null}});
+        assert_eq!(f.request("o","PUT","/api/sources/absent",body.clone()).await.0,404);
+        f.json("o","POST","/api/sources",json!({"source_id":"s1","alias":"old","endpoint":{"host":"sender"}})).await;
+        for role in ["r","s"] {assert_eq!(f.request(role,"PUT","/api/sources/s1",body.clone()).await.0,403);}
+        body["source_id"]=json!("wrong");assert_eq!(f.request("o","PUT","/api/sources/s1",body.clone()).await.0,400);body.as_object_mut().unwrap().remove("source_id");
+        body["endpoint"]["credential_ref"]=json!("__cast_passphrase__");assert_eq!(f.request("o","PUT","/api/sources/s1",body.clone()).await.0,400);body["endpoint"]["credential_ref"]=Value::Null;
+        f.json("o","POST","/api/sources/s1/connect",json!({})).await;
+        let id=f.app.pool.active_session("s1").unwrap();
+        f.json("o","PUT","/api/layout/draft",parsed(&LayoutSpec::single("s1").unwrap().to_json())).await;
+        f.json("o","POST","/api/layout/apply",json!({})).await;
+        f.app.output_manager.select_tv2_source(Some("s1".into()));
+        f.json("o","PUT","/api/sources/s1/overlay",crate::overlay_store::tests::payload()).await;
+        let layout=f.app.layout();let overlays=f.app.overlays.list_metadata();let outputs=f.app.output_manager.bindings_to_json();
+        let result=f.json("o","PUT","/api/sources/s1",body.clone()).await;assert_eq!(result["disconnected_pull"],false);assert_eq!(f.app.pool.active_session("s1").unwrap(),id);
+        body["endpoint"]["host"]=json!("changed");body["endpoint"]["port"]=json!(22222);
+        let result=f.json("o","PUT","/api/sources/s1",body.clone()).await;assert_eq!(result["disconnected_pull"],true);assert_eq!(result["source_id"],"s1");
+        assert_eq!(f.app.output_manager.tv2_source().as_deref(),Some("s1"));assert_eq!(f.app.layout(),layout);assert_eq!(f.app.overlays.list_metadata(),overlays);assert_eq!(f.app.output_manager.bindings_to_json(),outputs);
+        std::fs::remove_file(dir.0.join("sources.json")).unwrap();std::fs::create_dir(dir.0.join("sources.json")).unwrap();
+        body["alias"]=json!("rollback");assert_eq!(f.request("o","PUT","/api/sources/s1",body).await.0,500);
+        assert_eq!(f.app.pool.inner.registry.snapshot("s1",Instant::now()).unwrap().alias,"new");
     }
     #[tokio::test]
     async fn overlays_bitmap_read_permissions_bytes_missing_and_invalid_ids() {

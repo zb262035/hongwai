@@ -6,7 +6,7 @@ namespace HongwaiStudio;
 internal static class Program
 {
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
@@ -29,7 +29,7 @@ internal static class Program
             catch { MessageBox.Show("主控台已启动，但暂时无法激活窗口。请从托盘打开。", "声纹智能导播一体台"); }
             return;
         }
-        using var form = new MainForm();
+        using var form = new MainForm(args.Contains("--minimized", StringComparer.OrdinalIgnoreCase));
         using var cancel = new CancellationTokenSource();
         var activation = Task.Run(async () =>
         {

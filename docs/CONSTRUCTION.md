@@ -154,3 +154,16 @@ Review Round 1 remediation commits R1 `51b8467`, R2 `16e7237`, R3 `9bef321`, R4 
 - 同一进程加载 SenseVoice FP32 CUDA 和 ERes2NetV2 CUDA，使用相同样本做「仅 ASR / 并发 / 并发 / 仅 ASR」对照。7.96 秒输入的 ASR P95 从 46.9 ms 升到 75.3 ms，仍低于 100 ms。随后对四位角色既有录音中 16 段经当前分句逻辑保留的 8 秒长句各测 6 次，声纹并发时 ASR P95 为 76.5 ms，96 次均低于 100 ms，最大 77.8 ms。
 - 现有证据表明，长时运行、变长输入和短时声纹并发在本次负载下均未产生原先的百毫秒级增长。原现场日志缺少当时的分段计时和 GPU 遥测，仍需要现场复演时同步采集。保留已有流式先行、分段日志及慢推理后切换方案。
 - 原始结果留在本机 `logs/sensevoice-cuda-replay-20261211-222033.jsonl`、`logs/sensevoice-cuda-vpr-ab-20261212.json` 和 `logs/sensevoice-cuda-real-8s-20261212.json`。这些耗时覆盖模型转写，不含现场收音断句和 PPT 指令回执。
+
+### 现场 ASR 慢点采样
+
+- 同一 CUDA 会话预热后先回放 15 次，再分别停 10、60、120 秒恢复回放。恢复批次各 15 次，最大耗时分别为 49.3、61.7、49.8 ms，转写一致。这覆盖短时闲置恢复。历史上约 43 分钟的录音空档和当时的 GPU 状态仍需要现场对照。
+- SenseVoice 达到 100 ms 时记录模型、provider、线程、会话年龄、距上次推理完成的间隔、音频长度、特征帧数，以及模型锁等待、准备、前端、编码解码和总耗时。排队导致超过目标时另记 executor 等待。诊断行记录毫秒时间和线程号便于对齐，省略文本和音频。
+- 现场复演需由开发副本加载本次合入的版本。识别日志里的 `SenseVoice latency` 与 `ASR executor latency` 可区分模型阶段和任务等待。相同时间窗口用下面的命令采集 GPU 指标，以识别日志中的 `completed_unix_ms` 转换为本地时间对齐。
+
+```powershell
+nvidia-smi --query-gpu=timestamp,index,pstate,clocks.sm,utilization.gpu,memory.used,temperature.gpu --format=csv,nounits --loop=1 --filename=logs/sensevoice-field-gpu.csv
+```
+
+- 闲置回放原始数据为 `logs/sensevoice-cuda-idle-20261212-003503.jsonl`。慢点日志为采集证据，CUDA 连续慢推理切换阈值与演示动作判定沿用现有逻辑。
+- 日志改动后用 CPU INT8 回放 8 秒样本，超标样本正确输出各阶段耗时且文本保持一致。CUDA 另回放 48 次 0.7–8 秒样本，P95 为 46.5 ms，最大 47.1 ms，文本均与预热结果一致。

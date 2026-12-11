@@ -113,6 +113,7 @@ IR_DEBOUNCE_S = 2.5
 
 # ── ThreadPool ────────────────────────────────────────────────
 ASR_MAX_WORKERS = 4
+ASR_LATENCY_TARGET_MS = 100
 
 # ── Data directories (relative to project root) ───────────────
 DATA_DIRS = ['data/voiceprints', 'data/train_samples', 'models']

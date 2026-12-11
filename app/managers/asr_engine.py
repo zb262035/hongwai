@@ -11,6 +11,7 @@ import threading
 import time
 
 from app.config import (
+    ASR_LATENCY_TARGET_MS,
     SENSEVOICE_MODEL_DIR, SENSEVOICE_FILES, SENSEVOICE_INT8_ENCODER,
     VOSK_MODEL_DIR, VOSK_FULL_MODEL_DIR, TARGET_SAMPLE_RATE,
 )
@@ -111,6 +112,8 @@ class ASREngine:
         self.current_model = model_id
         self.asr_model = None
         self.asr_frontend = None
+        self._sensevoice_loaded_at = None
+        self._sensevoice_last_completed_at = None
         self.vosk_model = None
         self.vosk_recognizer = None
 
@@ -229,6 +232,8 @@ class ASREngine:
             self._int8_fallback_unavailable = False
             self.asr_model = None
             self.asr_frontend = None
+            self._sensevoice_loaded_at = None
+            self._sensevoice_last_completed_at = None
             self._model_loaded.pop("sensevoice", None)
             self._model_loaded.pop("sensevoice-int8", None)
         if model_id in (None, "vosk"):
@@ -281,6 +286,8 @@ class ASREngine:
             )
             self.asr_frontend = frontend
             self.asr_model = model
+            self._sensevoice_loaded_at = time.perf_counter()
+            self._sensevoice_last_completed_at = None
             self._model_loaded[model_id] = True
             # 诚实监控: 读实际会话的 provider (编译期列表含 CUDA 不代表加载成功,
             # cuDNN 缺失时会静默回退 CPU, 之前的 gpu_debug 一直在误导)
@@ -347,11 +354,13 @@ class ASREngine:
 
     def transcribe(self, audio_bytes, waveform=None):
         # SenseVoice 的 fbank 有可变状态。锁同时保护推理、装载和切换。
+        started = time.perf_counter()
         with self._model_lock:
+            acquired = time.perf_counter()
             if self.current_model == "sensevoice" and self._slow_cuda_runs >= _SLOW_ENCODER_STREAK:
                 self._fallback_slow_cuda()
             if self.current_model in ("sensevoice", "sensevoice-int8"):
-                return self._transcribe_sensevoice(audio_bytes, waveform)
+                return self._transcribe_sensevoice(audio_bytes, waveform, started=started, acquired=acquired)
             if self.current_model == "vosk":
                 return self._transcribe_vosk(audio_bytes, waveform)
         return ""
@@ -374,7 +383,7 @@ class ASREngine:
             self._int8_fallback_unavailable = True
             logger.warning("SenseVoice INT8 CPU 加载失败，继续使用已加载的 CUDA 会话")
 
-    def _transcribe_sensevoice(self, audio_bytes, waveform=None):
+    def _transcribe_sensevoice(self, audio_bytes, waveform, *, started, acquired):
         if not (self.asr_model and self.asr_frontend):
             return ""
         try:
@@ -386,10 +395,27 @@ class ASREngine:
             feats = self.asr_frontend.get_features(waveform)
             encoder_start = time.perf_counter()
             result = self.asr_model(feats[None, ...], language=3, use_itn=False)
-            encoder_ms = (time.perf_counter() - encoder_start) * 1000
+            completed = time.perf_counter()
+            encoder_ms = (completed - encoder_start) * 1000
             utterance_s = len(waveform) / TARGET_SAMPLE_RATE
+            provider = self._gpu_available.get("onnx_provider")
+            previous = self._sensevoice_last_completed_at
+            self._sensevoice_last_completed_at = completed
+            total_ms = (completed - started) * 1000
+            if total_ms >= ASR_LATENCY_TARGET_MS:
+                age_s = completed - self._sensevoice_loaded_at if self._sensevoice_loaded_at is not None else None
+                idle_s = max(0.0, acquired - previous) if previous is not None else None
+                logger.info(
+                    "SenseVoice latency model=%s provider=%s completed_unix_ms=%d worker=%d "
+                    "session_age_s=%s idle_s=%s audio_s=%.3f frames=%d "
+                    "lock_ms=%.1f prepare_ms=%.1f frontend_ms=%.1f encoder_decode_ms=%.1f total_ms=%.1f",
+                    self.current_model, provider, int(time.time() * 1000), threading.get_ident(),
+                    round(age_s, 3) if age_s is not None else "-", round(idle_s, 3) if idle_s is not None else "-",
+                    utterance_s, len(feats), (acquired - started) * 1000, (begin - acquired) * 1000,
+                    (encoder_start - begin) * 1000, encoder_ms, total_ms,
+                )
             if (self.current_model == "sensevoice" and not self._int8_fallback_unavailable
-                    and self._gpu_available.get("onnx_provider") == "CUDAExecutionProvider"
+                    and provider == "CUDAExecutionProvider"
                     and 0 < utterance_s <= _MAX_TIMED_UTTERANCE_S):
                 if encoder_ms >= _SLOW_ENCODER_MS:
                     self._slow_cuda_runs += 1

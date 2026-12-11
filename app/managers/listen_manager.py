@@ -32,7 +32,7 @@ from app.config import (
     FSMN_VAD_CHUNK_MS, FSMN_VAD_END_SILENCE_MS, KWS_SPEAKER_MAX_AGE_S,
 )
 
-from app.textnorm import normalize as _t_normalize, negation_before as _t_negation
+from app.textnorm import normalize as _t_normalize, negation_before as _t_negation, to_pinyin as _to_pinyin
 from app.managers.asr_engine import ASREngine
 
 logger = logging.getLogger(__name__)
@@ -50,32 +50,6 @@ def _init_imports():
     import numpy as _np
     torch = _torch
     np = _np
-
-
-# --- 拼音模糊匹配辅助 (A2) ---
-# 中文 ASR 错误以同音字为主: "大屏幕"→"大凭慕" 字面指标掉到 0.5, 拼音序列不变。
-# pypinyin 未安装时自动退回纯字面匹配, 不报错。
-_PINYIN_UNAVAILABLE = object()
-_lazy_pinyin = None
-
-
-def _to_pinyin(text_n):
-    """归一化文本 -> 无声调拼音串（空格分隔音节, 防 xian/xi'an 粘连误判）。"""
-    global _lazy_pinyin
-    if not text_n or _lazy_pinyin is _PINYIN_UNAVAILABLE:
-        return ''
-    if _lazy_pinyin is None:
-        try:
-            from pypinyin import lazy_pinyin
-            _lazy_pinyin = lazy_pinyin
-        except ImportError:
-            _lazy_pinyin = _PINYIN_UNAVAILABLE
-            logger.warning("pypinyin not installed, pinyin fuzzy matching disabled")
-            return ''
-    try:
-        return ' '.join(_lazy_pinyin(text_n, errors='ignore'))
-    except Exception:
-        return ''
 
 
 class ListenManager:
@@ -754,40 +728,30 @@ class ListenManager:
         return result
 
     def _dispatch_array_single(self, audio_np, capture_meta=None):
-        """分发单个子句: 归一化 → 并行 ASR+声纹 → 识别与执行。"""
-        t0 = time.perf_counter()
+        return self._recognize_utterance(audio_np, capture_meta)
 
-        # Normalize in-place for ASR (numpy), create tensor for voiceprint
-        max_val = float(np.nanmax(np.abs(audio_np))) if audio_np.size else 0.0
+    def _recognize_utterance(self, waveform, capture_meta, audio_bytes=None):
+        """两路推理并行。台词跟页在等声纹结果前执行。"""
+        started = time.perf_counter()
+        max_val = float(np.nanmax(np.abs(waveform))) if waveform.size else 0.0
         if np.isfinite(max_val) and max_val > 0:
-            audio_np = audio_np / max_val * AUDIO_NORMALIZE_PEAK
-        track_candidates = tuple(capture_meta.get("candidate_users") or ()) if isinstance(capture_meta, dict) else ()
-        track_verify = bool(capture_meta.get("verify_voiceprint", False)) if isinstance(capture_meta, dict) else False
-        pinned_direct = len(track_candidates) == 1 and not track_verify
+            waveform = waveform / max_val * AUDIO_NORMALIZE_PEAK
+        meta = capture_meta or {}
+        pinned_direct = len(meta.get("candidate_users") or ()) == 1 and not meta.get("verify_voiceprint")
 
-        # 并行 ASR + 声纹 (单人直通物理轨跳过声纹提取以省 GPU 与延迟)
-        asr_future = self._executor.submit(self._asr_job, None, audio_np)
-        vp_future = None if pinned_direct else self._executor.submit(self._vp_job, torch.from_numpy(audio_np).float().unsqueeze(0))
+        asr_future = self._executor.submit(self._asr_job, audio_bytes, waveform)
+        vp_future = None if pinned_direct else self._executor.submit(
+            self._vp_job, torch.from_numpy(waveform).float().unsqueeze(0))
         try:
-            text, asr_ms = asr_future.result(timeout=15)  # 15s ASR timeout
+            text, asr_ms = asr_future.result(timeout=15)
         except Exception as e:
             logger.error(f"ASR timeout: {e}")
             asr_future.cancel()
             text, asr_ms = "", 0.0
-        if vp_future is None:
-            embedding, vpr_ms = None, 0.0
-        else:
-            try:
-                embedding, vpr_ms = vp_future.result(timeout=10)  # 10s VP timeout
-            except Exception as e:
-                logger.error(f"Voiceprint timeout: {e}")
-                vp_future.cancel()
-                embedding, vpr_ms = None, 0.0
-
-        self.log(f"[{text}(asr{asr_ms:.0f}ms+vpr{vpr_ms:.0f}ms)]")
-        prep_ms = (time.perf_counter() - t0) * 1000
-        return self._identify_and_execute(text, embedding, prep_ms=prep_ms,
-                                          utterance_s=len(audio_np) / TARGET_SAMPLE_RATE, capture_meta=capture_meta)
+        return self._identify_and_execute(
+            text, None, utterance_s=waveform.shape[-1] / TARGET_SAMPLE_RATE,
+            capture_meta=capture_meta, voiceprint_future=vp_future, asr_ms=asr_ms,
+            recognition_started=started if audio_bytes is None else None)
 
     def _split_utterance(self, audio_np, speech_segments=None):
         """按内部真实停顿把长音频切成子句; 返回非空列表(至少原样一段)。
@@ -923,38 +887,7 @@ class ListenManager:
             self.log(f"[防串音] 抑制浏览器轨 {browser_track.track_id} (SNR {seg_snr:.1f}dB, 低于主轨 {winner} {margin:.1f}dB)")
             return {"status": "ignored", "reason": "bleed_suppressed", "winner_track_id": winner}
 
-        # Normalize waveform and create tensor for voiceprint
-        max_val = float(np.nanmax(np.abs(waveform))) if waveform.size else 0.0
-        if np.isfinite(max_val) and max_val > 0:
-            waveform = waveform / max_val * AUDIO_NORMALIZE_PEAK
-        pinned_direct = (len(capture_meta.get("candidate_users") or ()) == 1
-                         and not capture_meta.get("verify_voiceprint", False))
-
-        # 并行 ASR + 声纹 (单人直通轨跳过声纹提取)
-        asr_future = self._executor.submit(self._asr_job, audio_bytes, waveform)
-        vp_future = None if pinned_direct else self._executor.submit(self._vp_job, torch.from_numpy(waveform).float().unsqueeze(0))
-        try:
-            text, asr_time = asr_future.result(timeout=15)  # 15s ASR timeout
-        except Exception as e:
-            logger.error(f"ASR timeout: {e}")
-            asr_future.cancel()
-            text, asr_time = "", 0
-        if vp_future is None:
-            embedding, voiceprint_time = None, 0
-        else:
-            try:
-                embedding, voiceprint_time = vp_future.result(timeout=10)  # 10s VP timeout
-            except Exception as e:
-                logger.error(f"Voiceprint timeout: {e}")
-                vp_future.cancel()
-                embedding, voiceprint_time = None, 0
-
-        # 经典格式：识别文字 + 两个模型各自的耗时
-        self.log(f"[{text}(asr{asr_time:.0f}ms+vpr{voiceprint_time:.0f}ms)]")
-
-        return self._identify_and_execute(
-            text, embedding, utterance_s=waveform.shape[-1] / TARGET_SAMPLE_RATE,
-            capture_meta=capture_meta)
+        return self._recognize_utterance(waveform, capture_meta, audio_bytes)
 
     def _fire_ir_for_prompt(self, identified_user, matched_prompt, capture_meta=None):
         """Shared automatic IR path: debounce, authorize, commit, send once, report."""
@@ -1225,10 +1158,48 @@ class ListenManager:
                 return prompt
         return None
 
-    def _identify_and_execute(self, text, embedding, prep_ms=None, utterance_s=None, capture_meta=None):
-        """Shared recognition tail: speaker ID → prompt match → IR/PPT execution.
-        Used by both process_audio (browser path) and process_audio_array
-        (server-capture path). utterance_s: 语句时长, 声纹分域打分用。"""
+    def _run_timeline_anchor(self, text, utterance_id, capture_meta):
+        pm = self._presentation_manager
+        try:
+            matched, seg = pm.handle_text(text, commit=False)
+        except Exception:
+            logger.exception("Presentation match failed")
+            return None
+        if not matched or seg is None:
+            return None
+        if seg.get("dry_run"):
+            self.log(f"[排练] 段落命中(不跳转): 第{seg['page']}页"
+                     f"第{seg.get('click', 0)}步 「{seg['anchor'][:12]}…」")
+            return seg, {"type": "PPT", "success": True, "page": seg["page"], "dry_run": True}
+        if not pm.can_commit_hit(seg["position"], seg):
+            return None
+        success, msg = self._ppt_goto(seg["page"], seg.get("click", 0), source="auto",
+                                     utterance_id=utterance_id, capture_meta=capture_meta)
+        self._update_timeline_from_receipt(seg, success)
+        self.log(f"[演示] 段落跳转: 第{seg['page']}页第{seg.get('click', 0)}步 ({'OK' if success else msg})")
+        self.add_emit_log(seg.get("username", ""), f"[PPT] 演示·{seg['anchor'][:12]}…",
+                          success, ir_bytes=seg["page"], error=None if success else msg)
+        action = {"type": "PPT", "success": success, "page": seg["page"], "click": seg.get("click", 0)}
+        if not success:
+            action["error"] = msg
+        return seg, action
+
+    def _update_timeline_from_receipt(self, segment, success):
+        pm = self._presentation_manager
+        router = getattr(self, '_presentation_router', None)
+        if success:
+            receipt = getattr(router, '_last_receipt', None)
+            observed = receipt.get("observed_state") if isinstance(receipt, dict) else None
+            pm.commit_hit(segment["position"], segment, observation=observed)
+        elif getattr(router, 'is_remote', False):
+            try:
+                pm.sync_from_observation(router.get_status())
+            except Exception:
+                logger.debug("Presentation observation sync failed", exc_info=True)
+
+    def _identify_and_execute(self, text, embedding, prep_ms=None, utterance_s=None, capture_meta=None,
+                              *, voiceprint_future=None, asr_ms=None, recognition_started=None):
+        """台词跟页和声纹口令共享音频，分别判定是否执行。"""
         from uuid import uuid4
         utterance_id = uuid4().hex
         if capture_meta is None:
@@ -1239,18 +1210,59 @@ class ListenManager:
         track_id = capture_meta.get("track_id") if isinstance(capture_meta, dict) else None
         track_candidates = tuple(capture_meta.get("candidate_users") or ()) if isinstance(capture_meta, dict) else ()
         track_verify = bool(capture_meta.get("verify_voiceprint", False)) if isinstance(capture_meta, dict) else False
-        if isinstance(capture_meta, dict) and capture_meta.get("track_persisted") is not None:
+        track_persisted = capture_meta.get("track_persisted")
+        if track_persisted is not None:
             active, live_cands, live_verify = self._live_track_policy(
                 track_id, track_candidates, track_verify,
-                persisted=bool(capture_meta.get("track_persisted")),
+                persisted=bool(track_persisted),
                 adapter=capture_meta.get("adapter"),
             )
             if not active:
+                if voiceprint_future is not None:
+                    voiceprint_future.cancel()
                 self.log(f"[多轨] 轨 {track_id} 已停用或删除，拦截执行")
                 return {"status": "ignored", "reason": "track_disabled_or_deleted"}
             track_candidates = tuple(live_cands)
             track_verify = live_verify
         pinned_direct = len(track_candidates) == 1 and not track_verify
+        pm = getattr(self, '_presentation_manager', None)
+        pm_active = bool(pm and pm.active)
+        ppt_available = bool(self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False))
+        has_text = bool(text and text.strip())
+        if has_text and pm is not None and pm.rehearsing:
+            pm.record_utterance(text)
+        timeline_seg, timeline_action = None, None
+        if has_text and pm_active and ppt_available:
+            anchor = self._run_timeline_anchor(text, utterance_id, capture_meta)
+            if anchor:
+                timeline_seg, timeline_action = anchor
+
+        vpr_ms = 0.0
+        if voiceprint_future is not None:
+            try:
+                embedding, vpr_ms = voiceprint_future.result(timeout=10)
+            except Exception as e:
+                logger.error(f"Voiceprint timeout: {e}")
+                voiceprint_future.cancel()
+        if asr_ms is not None:
+            self.log(f"[{text}(asr{asr_ms:.0f}ms+vpr{vpr_ms:.0f}ms)]")
+        if recognition_started is not None:
+            prep_ms = (time.perf_counter() - recognition_started) * 1000
+        if track_persisted is not None and (voiceprint_future is not None or timeline_action):
+            active, live_cands, track_verify = self._live_track_policy(
+                track_id, track_candidates, track_verify, persisted=bool(track_persisted),
+                adapter=capture_meta.get("adapter"),
+            )
+            if not active:
+                self.log(f"[多轨] 轨 {track_id} 已停用或删除，拦截后续口令")
+                if not timeline_action:
+                    return {"status": "ignored", "reason": "track_disabled_or_deleted"}
+                status = "executed" if timeline_action["success"] and not timeline_action.get("dry_run") else "processed"
+                self.add_transcript(text, timeline_seg["anchor"], status=status, actions=[timeline_action])
+                return {"status": status, "text": text, "actions": [timeline_action]}
+            track_candidates = tuple(live_cands)
+            pinned_direct = len(track_candidates) == 1 and not track_verify
+
         t0 = time.perf_counter()
         tracker = getattr(self, '_speaker_tracker', None)
         if pinned_direct:
@@ -1315,17 +1327,22 @@ class ListenManager:
                 except Exception:
                     logger.warning("Speaker evidence consumer failed")
         t_id = (time.perf_counter() - t0) * 1000
-        if not text or not text.strip():
+        if not has_text:
             self.log("No valid speech content")
             return {"status": "processed", "text": ""}
-        # 排练录制: 转录流喂给演示管理器 (与演示总开关无关)
-        if (self._presentation_manager is not None
-                and self._presentation_manager.rehearsing):
-            self._presentation_manager.record_utterance(text)
+        result = {"status": "processed", "text": text, "speaker_score": speaker_score, "actions": []}
+        timeline_prompt = timeline_seg["anchor"] if timeline_seg else None
+        if timeline_action:
+            result["actions"].append(timeline_action)
+            if timeline_action["success"]:
+                result["matched_prompt"] = timeline_prompt
+                if not timeline_action.get("dry_run"):
+                    result["status"] = "executed"
+
         if embedding is None and not pinned_direct:
             self.log("Voiceprint extraction failed")
-            self.add_transcript(text, None)
-            return {"status": "processed", "text": text, "matched_prompt": None}
+            self.add_transcript(text, timeline_prompt, status=result["status"], actions=result["actions"])
+            return result
 
         if not identified_user and speaker_score < self.similarity_threshold:
             # A3: 边际救回 —— 仅限"绝对阈值判定失败"的情形。
@@ -1343,8 +1360,8 @@ class ListenManager:
             top2 = ', '.join(f'{u}:{s:.3f}' for u, s in ranked[:2])
             self.log(f"Speaker not identified (threshold: {self.similarity_threshold}, "
                      f"top2: {top2})")
-            self.add_transcript(text, None)
-            return {"status": "processed", "text": text, "speaker_score": speaker_score}
+            self.add_transcript(text, timeline_prompt, status=result["status"], actions=result["actions"])
+            return result
 
         self.log(f"Speaker identified: {identified_user} ({speaker_score:.4f})")
         # 会话平滑状态: 连续同一说话人累计 streak (跨用户/超时重置)
@@ -1358,79 +1375,22 @@ class ListenManager:
 
         matched_prompt = self._match_user_prompts(identified_user, text)
 
-        result = {
-            "status": "processed",
-            "text": text,
-            "user": identified_user,
-            "speaker_score": speaker_score,
-            "actions": []
-        }
+        result["user"] = identified_user
 
         # Prompt-triggered TV2 switching
         if matched_prompt:
             self.log(f"Prompt matched: '{matched_prompt}'")
-            result["matched_prompt"] = matched_prompt
+            result.setdefault("matched_prompt", matched_prompt)
             action = self._trigger_tv2_for_prompt(identified_user, matched_prompt,
                 capture_meta=capture_meta, score=speaker_score, raw_scores=raw_scores, source='ASR')
             result["actions"].append(action)
             if action.get('success'):
                 result['status'] = 'executed'
-            elif action.get('reason') == 'mode_off':
+            elif action.get('reason') == 'mode_off' and result['status'] == 'processed':
                 result['status'] = 'tv2_off'
 
-        # 演示模式: 台词锚点驱动帧级跳转 (页+动画步), 激活时接管 PPT,
-        # 正常页码绑定不再参与 (TV2 口令独立执行)
-        if ((self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False))
-                and self._presentation_manager
-                and self._presentation_manager.active):
-            matched = False
-            matched_seg = None
-            try:
-                matched, matched_seg = self._presentation_manager.handle_text(
-                    text, username=identified_user, commit=False)
-            except Exception as e:
-                logger.error(f"Presentation match error: {e}")
-            if matched and matched_seg:
-                if matched_seg.get("dry_run"):
-                    # 排练评分模式: 记分不跳转
-                    self.log(f"[排练] 段落命中(不跳转): 第{matched_seg['page']}页"
-                             f"第{matched_seg.get('click', 0)}步 「{matched_seg['anchor'][:12]}…」")
-                    result["actions"].append({"type": "PPT", "success": True,
-                                              "page": matched_seg["page"], "dry_run": True})
-                    result["matched_prompt"] = matched_seg["anchor"]
-                    self.add_transcript(text, matched_seg["anchor"], user=identified_user,
-                                        status=result["status"], actions=result["actions"])
-                    return result
-                success, msg = self._ppt_goto(
-                    matched_seg["page"], matched_seg.get("click", 0),
-                    source="auto", utterance_id=utterance_id, capture_meta=capture_meta)
-                if success:
-                    self._presentation_manager.commit_hit(matched_seg["position"], matched_seg)
-                else:
-                    router = getattr(self, '_presentation_router', None)
-                    if getattr(router, 'is_remote', False):
-                        try:
-                            self._presentation_manager.sync_from_observation(router.get_status())
-                        except Exception:
-                            pass
-                self.log(f"[演示] 段落跳转: 第{matched_seg['page']}页"
-                         f"第{matched_seg.get('click', 0)}步 ({'OK' if success else msg})")
-                self.add_emit_log(identified_user,
-                                  f"[PPT] 演示·{matched_seg['anchor'][:12]}…",
-                                  success, ir_bytes=matched_seg["page"])
-                result["actions"].append({"type": "PPT", "success": success,
-                                          "page": matched_seg["page"],
-                                          "click": matched_seg.get("click", 0)})
-                if success:
-                    result["status"] = "executed"
-                    result["matched_prompt"] = matched_seg["anchor"]
-                self.add_transcript(text, matched_seg["anchor"], user=identified_user,
-                                    status=result["status"], actions=result["actions"])
-                return result
-            # 未命中锚点: 落回无动作记录 (TV2 口令独立执行), 不走正常PPT绑定
-
-        # Check PPT binding; a shared prompt may trigger both TV2 and PPT.
-        elif self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False):
+        # 脚本模式接管绝对页码，常规绑定仍需已识别的用户。
+        if not pm_active and ppt_available:
             from app.managers.ppt_manager import match_ppt_prompt_from_storage
             matcher = self._ppt_manager.match_ppt_prompt if self._ppt_manager else match_ppt_prompt_from_storage
             ppt_prompt, ppt_page, ppt_click = matcher(identified_user, text)
@@ -1446,20 +1406,18 @@ class ListenManager:
                 if not result.get("matched_prompt"):
                     result["matched_prompt"] = ppt_prompt
 
-        pm = self._presentation_manager
-        pm_active = bool(pm and getattr(pm, 'active', False))
         suppress_rel_ppt = bool(
             pm and (
                 getattr(pm, 'rehearsing', False)
                 or (pm_active and (
                     getattr(pm, 'dry_run', False)
                     or getattr(pm, '_voice_paused', False)
-                    or not self._is_tv3_speaker_gate_enabled(default_on_error=False)
+                    or not self._relative_ppt_enabled_during_timeline()
                 ))
             )
         )
         if (not result["actions"] and not matched_prompt and not suppress_rel_ppt
-                and (self._ppt_manager or getattr(getattr(self, '_presentation_router', None), 'is_remote', False))):
+                and ppt_available):
             rel_cmd = self._match_relative_ppt_command(text)
             if rel_cmd in ('next', 'prev'):
                 success, msg = self._ppt_step(rel_cmd, source="auto", utterance_id=utterance_id,
@@ -1484,7 +1442,7 @@ class ListenManager:
 
         if prep_ms is not None:
             self.log(f"Total: {prep_ms:.0f}ms + Identify{t_id:.0f}ms | {identified_user} ({speaker_score:.4f})")
-        self.add_transcript(text, matched_prompt, user=identified_user,
+        self.add_transcript(text, timeline_prompt or matched_prompt, user=identified_user,
                             status=result["status"], actions=result["actions"])
         return result
 
@@ -1954,9 +1912,7 @@ class ListenManager:
                                 state['live_fired'] = True
                                 snap = np.concatenate(speech_chunks) if speaking and speech_chunks else None
                                 self._enqueue_work('kws', (hit, '流式', snap, track_meta))
-                        if (not self._is_tv3_speaker_gate_enabled()
-                                and not state['live_anchored']
-                                and self._presentation_manager is not None):
+                        if not state['live_anchored'] and self._presentation_manager is not None:
                             try:
                                 seg = self._presentation_manager.handle_live_text(
                                     state['live_text'], username=None, commit=False)
@@ -1964,7 +1920,7 @@ class ListenManager:
                                     state['live_anchored'] = True
                                     from uuid import uuid4
                                     from app.control import ControlTarget
-                                    meta = {'utterance_id': uuid4().hex}
+                                    meta = {**track_meta, 'utterance_id': uuid4().hex}
                                     router = getattr(self, '_presentation_router', None)
                                     authority = getattr(router, 'authority', None)
                                     if authority is not None:
@@ -2225,7 +2181,7 @@ class ListenManager:
                                     self._enqueue_work('kws', (hit, '流式', snap))
                             # 演示模式锚点先行跳页: 锚点完整出现在字幕中即跳,
                             # 不等断句确认; pass-2 的重复匹配由 forward_only 去重
-                            if not self._is_tv3_speaker_gate_enabled() and not live_anchored and self._presentation_manager is not None:
+                            if not live_anchored and self._presentation_manager is not None:
                                 try:
                                     seg = self._presentation_manager.handle_live_text(
                                         live_text, username=None, commit=False)
@@ -2464,26 +2420,27 @@ class ListenManager:
             except Exception as e:
                 logger.error(f"dispatcher task {kind} failed: {e}")
 
-    def _is_tv3_speaker_gate_enabled(self, *, default_on_error: bool = True) -> bool:
-        """读取 TV3 声纹门控开关；存储异常时按调用侧 fail-closed 默认值返回。"""
+    def _relative_ppt_enabled_during_timeline(self) -> bool:
+        """读取跟页期间是否接受已识别讲者的相对翻页口令。"""
         try:
             from app import storage as _storage
             return bool(_storage.get_tv3_speaker_gate())
         except Exception as e:
-            logger.warning(f"tv3_speaker_gate read failed, returning default={default_on_error}: {e}")
-            return default_on_error
+            logger.warning(f"读取跟页期间的声纹翻页口令设置失败: {e}")
+            return False
 
     def _handle_live_anchor(self, payload):
         """流式锚点先行跳页 (dispatcher 线程执行, COM/桥调用不阻塞采集)。"""
-        try:
-            from app import storage as _storage
-            if _storage.get_tv3_speaker_gate():
-                return
-        except Exception as e:
-            logger.warning(f"tv3_speaker_gate read failed, failing closed: {e}")
-            return
         seg, meta = payload
-        if not self._presentation_manager.can_commit_hit(seg["position"]):
+        if isinstance(meta, dict) and meta.get("track_persisted") is not None:
+            active, _, _ = self._live_track_policy(
+                meta["track_id"], meta.get("candidate_users") or (), meta.get("verify_voiceprint", False),
+                persisted=meta["track_persisted"], adapter=meta.get("adapter"),
+            )
+            if not active:
+                self.log(f"[多轨] 轨 {meta['track_id']} 已停用或删除，拦截流式翻页")
+                return
+        if not self._presentation_manager.can_commit_hit(seg["position"], seg):
             return
         try:
             fields = ('boot_epoch', 'expected_generation', 'issued_monotonic',
@@ -2491,19 +2448,11 @@ class ListenManager:
                       'capture_age_ms', 'ttl_ms')
             kwargs = {key: meta[key] for key in fields if key in meta} if isinstance(meta, dict) else {}
             ok, msg = self._ppt_goto(seg["page"], seg.get("click", 0), source="auto", capture_meta=meta if isinstance(meta, dict) and ("fence" in meta or "capture_ended_at" in meta) else None, **kwargs)
-            if ok:
-                self._presentation_manager.commit_hit(seg["position"], seg)
-            else:
-                router = getattr(self, '_presentation_router', None)
-                if getattr(router, 'is_remote', False):
-                    try:
-                        self._presentation_manager.sync_from_observation(router.get_status())
-                    except Exception:
-                        pass
+            self._update_timeline_from_receipt(seg, ok)
             self.log(f"[演示] 流式先行跳转: 第{seg['page']}页"
                      f"第{seg.get('click', 0)}步 ({'OK' if ok else msg})")
             self.add_emit_log(seg.get('username', ''),
                               f"[PPT] 演示·流式·{seg['anchor'][:12]}…",
-                              ok, ir_bytes=seg["page"])
+                              ok, ir_bytes=seg["page"], error=None if ok else msg)
         except Exception as e:
             logger.warning(f"live anchor error: {e}")

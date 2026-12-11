@@ -1,6 +1,5 @@
-﻿import ast
-import asyncio
-import logging
+﻿import asyncio
+import ast
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -10,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from app.managers.presentation_manager import PresentationManager
+from app.managers.listen_manager import ListenManager
 from app.managers.presentation_router import PresentationRouter
 from app.api import routes
 from app import storage
@@ -23,13 +23,22 @@ def pres():
     return p
 
 
-def method(name):
-    tree = ast.parse(Path('app/managers/listen_manager.py').read_text(encoding='utf-8'))
-    node = next(n for c in tree.body if isinstance(c, ast.ClassDef) for n in c.body
-                if isinstance(n, ast.FunctionDef) and n.name == name)
-    scope = dict(time=time, logger=logging.getLogger(__name__), SESSION_SMOOTH_GAP_S=30)
-    exec(compile(ast.Module(body=[node], type_ignores=[]), '<actual-listen>', 'exec'), scope)
-    return scope[name]
+def offline_listener(manager):
+    listener = ListenManager.__new__(ListenManager)
+    listener._presentation_manager = manager
+    listener._ppt_manager = Mock()
+    listener._vp_manager = Mock()
+    listener._vp_manager.identify_speaker.return_value = ('speaker', .9, {})
+    listener.similarity_threshold = .5
+    listener._last_speaker = None
+    listener._speaker_last_ts = 0
+    listener._speaker_streak = 0
+    listener._match_user_prompts = Mock(return_value=None)
+    listener._ppt_goto = Mock(return_value=(False, 'fail'))
+    listener.log = Mock()
+    listener.add_transcript = Mock()
+    listener.add_emit_log = Mock()
+    return listener
 
 
 class ProgressTests(unittest.TestCase):
@@ -56,17 +65,15 @@ class ProgressTests(unittest.TestCase):
     def test_live_failure_retry_and_stale_queue(self):
         p = pres()
         seg = p.handle_live_text('alpha', commit=False)
-        fake = SimpleNamespace(_presentation_manager=p, _ppt_goto=Mock(return_value=(False, 'fail')),
-                               log=Mock(), add_emit_log=Mock())
-        run = method('_handle_live_anchor')
-        run(fake, (seg, 'old-speaker'))
+        fake = offline_listener(p)
+        fake._handle_live_anchor((seg, 'old-speaker'))
         self.assertEqual((p._progress, p._deck_page), (-1, 1))
         self.assertEqual(fake.add_emit_log.call_args.args[0], 'role')
         fake._ppt_goto.return_value = True, 'ok'
-        run(fake, (seg, None))
+        fake._handle_live_anchor((seg, None))
         self.assertEqual((p._progress, p._deck_page), (0, 2))
         fake._ppt_goto.reset_mock()
-        run(fake, (seg, None))
+        fake._handle_live_anchor((seg, None))
         fake._ppt_goto.assert_not_called()
 
     def test_queued_live_anchor_respects_manual_suppression_and_pause(self):
@@ -74,31 +81,24 @@ class ProgressTests(unittest.TestCase):
             with self.subTest(action=action):
                 p = pres()
                 seg = p.handle_live_text('alpha', commit=False)
-                fake = SimpleNamespace(_presentation_manager=p, _ppt_goto=Mock(),
-                                       log=Mock(), add_emit_log=Mock())
+                fake = offline_listener(p)
                 if action == 'manual':
                     p._actual_state = Mock(return_value=(1, 0))
                     p.on_manual_jump(None)
                     self.assertTrue(p._manual_reobserve_pending)
                 else:
                     p.set_voice_paused(True)
-                method('_handle_live_anchor')(fake, (seg, None))
+                fake._handle_live_anchor((seg, None))
                 fake._ppt_goto.assert_not_called()
                 self.assertEqual((p._progress, p._deck_page), (-1, 1))
 
     def test_pass_two_failure_retry(self):
         p = pres()
-        fake = SimpleNamespace(_presentation_manager=p, _ppt_manager=Mock(),
-            _vp_manager=Mock(), similarity_threshold=.5, _last_speaker=None,
-            _speaker_last_ts=0, _speaker_streak=0, log=Mock(), add_transcript=Mock(),
-            add_emit_log=Mock(), _match_user_prompts=Mock(return_value=None),
-            _ppt_goto=Mock(return_value=(False, 'fail')))
-        fake._vp_manager.identify_speaker.return_value = ('speaker', .9, {})
-        run = method('_identify_and_execute')
-        run(fake, 'alpha', object())
+        fake = offline_listener(p)
+        fake._identify_and_execute('alpha', object())
         self.assertEqual((p._progress, p._deck_page), (-1, 1))
         fake._ppt_goto.return_value = True, 'ok'
-        run(fake, 'alpha', object())
+        fake._identify_and_execute('alpha', object())
         self.assertEqual((p._progress, p._deck_page), (0, 2))
 
     def test_manual_immediate_and_pending(self):
@@ -117,6 +117,66 @@ class ProgressTests(unittest.TestCase):
         p.on_manual_jump(None)
         self.assertEqual(p._deck_page, 4)
         self.assertFalse(p._manual_reobserve_pending)
+
+    def test_misheard_short_anchor_allows_exact_recovery_one_page_later(self):
+        p = pres()
+        p._deck_page = 18
+        p._merged = [dict(anchor=anchor, page=page, click=0, username=user)
+                     for anchor, page, user in (
+                         ('自检完成', 19, '模型'), ('进行训练', 20, '全栈'), ('前端管理页面', 21, '模型'))]
+        self.assertIsNone(p.handle_live_text('自己完成全部'))
+        self.assertFalse(p.handle_text('自己完成全部', username='模型')[0])
+        self.assertEqual(p.confirm_near_miss(commit=False)['page'], 19)
+        self.assertFalse(p.handle_text('进行了训练', username='全栈')[0])
+        self.assertIsNone(p.handle_live_text('对设计了一个前端管理页面'))
+        hit = p.handle_live_text('模型设计已经完成想进行训练还需要配套的训练脚本')
+        self.assertEqual(hit['page'], 20)
+        self.assertFalse(p.handle_text('自检完成全部')[0])
+        self.assertEqual(p.handle_text('对设计了一个前端管理页面')[1]['page'], 21)
+
+    def test_short_single_homophone_is_bounded_to_waiting_next_page(self):
+        p = pres()
+        p._merged = [dict(anchor='模型微调', page=2, click=0, username='模型')]
+        self.assertIsNone(p.handle_live_text('模型维调'))
+        self.assertFalse(p.handle_text('不要模型维调')[0])
+        self.assertFalse(p.handle_text('模型大调')[0])
+        self.assertTrue(p.handle_text('下面准备模型维调工作')[1]['homophone'])
+        self.assertFalse(p.handle_text('下面准备模型维调工作')[0])
+        p = pres()
+        p._merged = [dict(anchor='模型微调', page=3, click=0, username='模型')]
+        self.assertFalse(p.handle_text('下面准备模型维调工作')[0])
+        self.assertTrue(p.handle_text('下面准备模型微调工作')[0])
+
+    def test_remote_rewind_replays_opening_and_ignores_stale_receipts(self):
+        p = pres()
+        p._merged = [dict(anchor=anchor, page=page, click=0, username='全栈')
+                     for anchor, page in (('专注手语翻译', 2), ('开始工作', 3))]
+
+        def observation(page, seq):
+            return dict(connected=True, backend='native', deck_id='demo', connection_epoch=1,
+                        page=page, obs_seq=seq)
+
+        self.assertTrue(p.sync_from_observation(observation(1, 1)))
+        opening = p.handle_live_text('我们专注手语翻译', commit=False)
+        p.commit_hit(opening['position'], opening, observation=observation(2, 3))
+        self.assertFalse(p.sync_from_observation(observation(1, 2)))
+        pending = p.handle_live_text('回到自己的工位开始工作', commit=False)
+        self.assertTrue(p.sync_from_observation(observation(1, 4)))
+        self.assertEqual((p._deck_page, p._progress), (1, -1))
+        self.assertFalse(p.can_commit_hit(pending['position'], pending))
+        self.assertIsNone(p.commit_hit(opening['position'], opening, observation=observation(2, 3)))
+        self.assertEqual(p.handle_text('我们是专注手语翻译的团队')[1]['page'], 2)
+        self.assertEqual(p.handle_text('回到自己的工位开始工作')[1]['page'], 3)
+
+    def test_local_rewind_requires_confirmed_observation(self):
+        p = pres()
+        self.assertTrue(p.handle_text('alpha')[0])
+        p._actual_state = Mock(return_value=(1, 0))
+        p._poll_once()
+        self.assertEqual((p._deck_page, p._progress), (2, 0))
+        p._poll_once()
+        self.assertEqual((p._deck_page, p._progress), (1, -1))
+        self.assertTrue(p.handle_text('alpha')[0])
 
     def test_backend_status(self):
         p = pres()

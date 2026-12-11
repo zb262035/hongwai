@@ -193,9 +193,9 @@
                         <button type="button" class="mode-seg-btn" data-mode="shadow" onclick="setAutoVideoModeQuick('shadow')">试运行</button>
                         <button type="button" class="mode-seg-btn" data-mode="live" onclick="setAutoVideoModeQuick('live')">正式切屏</button>
                     </div>
-                    <label class="compact-toggle-pill" title="开启后仅已建档讲者可语音翻页">
+                    <label class="compact-toggle-pill" title="开启后，开启自动跟页期间也可由已识别讲者说「上一页」或「下一页」">
                         <input type="checkbox" id="tv3-speaker-gate-cb" onchange="toggleTv3SpeakerGate()">
-                        <span>翻页声纹验证</span>
+                        <span>跟页时启用声纹翻页口令</span>
                     </label>
                 </div>
 
@@ -829,8 +829,8 @@
                     <button type="button" onclick="loadAllPresScript()" class="secondary">全部显示</button>
                     <label style="white-space:nowrap">跟页范围</label>
                     <select id="pres-window">
-                        <option value="1" selected>前进 1 页</option>
-                        <option value="2">前进 2 页</option>
+                        <option value="1">前进 1 页</option>
+                        <option value="2" selected>前进 2 页</option>
                         <option value="3">前进 3 页</option>
                         <option value="0">不限制</option>
                     </select>
@@ -906,7 +906,7 @@
         }
     </script>
     <script src="/static/js/modules/app-core.js?v=20261207b"></script>
-    <script src="/static/js/modules/app-manage.js?v=20261209c"></script>
+    <script src="/static/js/modules/app-manage.js?v=20261211a"></script>
     <script src="/static/js/modules/app-voiceprint.js?v=20260912d"></script>
     <script src="/static/js/modules/app-listen.js?v=20261209c"></script>
     <script src="/static/js/modules/app-utils.js?v=20260918a"></script>

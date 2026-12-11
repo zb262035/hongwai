@@ -1,8 +1,5 @@
 ﻿"""Offline integration tests for presentation arbitration and timeline commits."""
-import ast
 import asyncio
-import logging
-from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -13,17 +10,9 @@ from app.api import routes
 from app.control import ActionProposal, ActionStatus, ControlAuthority, ControlTarget
 from app.control_access import AccessPolicy, ControlAccessMiddleware
 from app.managers.html_ppt_manager import HtmlPptManager
+from app.managers.listen_manager import ListenManager
 from app.managers.presentation_manager import PresentationManager
 from app.managers.presentation_router import PresentationRouter
-
-
-def method(name):
-    tree = ast.parse(Path('app/managers/listen_manager.py').read_text(encoding='utf-8'))
-    node = next(n for c in tree.body if isinstance(c, ast.ClassDef)
-                for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name)
-    scope = {'logger': logging.getLogger(__name__)}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), '<listen>', 'exec'), scope)
-    return scope[name]
 
 
 def listener(router):
@@ -32,9 +21,11 @@ def listener(router):
     presentation._deck_page = 1
     presentation._merged = [dict(anchor='alpha', page=2, click=0, username='role')]
     presentation.commit_hit = Mock(wraps=presentation.commit_hit)
-    listen = SimpleNamespace(_presentation_router=router, _presentation_manager=presentation,
-                             log=Mock(), add_emit_log=Mock())
-    listen._ppt_goto = lambda *args, **kwargs: method('_ppt_goto')(listen, *args, **kwargs)
+    listen = ListenManager.__new__(ListenManager)
+    listen._presentation_router = router
+    listen._presentation_manager = presentation
+    listen.log = Mock()
+    listen.add_emit_log = Mock()
     return listen
 
 
@@ -78,7 +69,7 @@ class WiringTests(unittest.TestCase):
 
     def test_disarmed_auto_and_all_manual_routes(self):
         self.assertFalse(self.listen._ppt_goto(2)[0])
-        method('_handle_live_anchor')(self.listen, queued(self.listen))
+        self.listen._handle_live_anchor(queued(self.listen))
         self.native.jump_to_page.assert_not_called()
         self.listen._presentation_manager.commit_hit.assert_not_called()
         for path, data in (('/api/ppt/next_step', None), ('/api/ppt/prev_step', None),
@@ -98,7 +89,7 @@ class WiringTests(unittest.TestCase):
         payload = queued(self.listen)
         self.native.reset_mock()
         self.assertFalse(self.post('/api/control/disarm', {'reason': 'stop'}).json()['armed'])
-        method('_handle_live_anchor')(self.listen, payload)
+        self.listen._handle_live_anchor(payload)
         self.assertFalse(self.listen._ppt_goto(3)[0])
         self.native.jump_to_page.assert_not_called()
         self.listen._presentation_manager.commit_hit.assert_not_called()
@@ -109,7 +100,7 @@ class WiringTests(unittest.TestCase):
         payload = queued(self.listen)
         self.assertEqual(self.post('/api/ppt/jump', {'page': 4}).status_code, 200)
         self.native.reset_mock()
-        method('_handle_live_anchor')(self.listen, payload)
+        self.listen._handle_live_anchor(payload)
         self.native.jump_to_page.assert_not_called()
         self.listen._presentation_manager.commit_hit.assert_not_called()
         self.assertEqual(self.router._last_receipt.reason, 'stale_generation')
@@ -183,7 +174,7 @@ class RealHtmlWiringTests(unittest.IsolatedAsyncioTestCase):
         router = PresentationRouter(Mock(), html, authority)
         router.select('html')
         listen = listener(router)
-        await asyncio.to_thread(method('_handle_live_anchor'), listen, queued(listen))
+        await asyncio.to_thread(listen._handle_live_anchor, queued(listen))
         self.assertEqual(router._last_receipt.status, ActionStatus.UNKNOWN)
         self.assertEqual(router._last_receipt.reason, 'ack_timeout')
         listen._presentation_manager.commit_hit.assert_not_called()

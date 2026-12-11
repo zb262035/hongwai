@@ -162,7 +162,9 @@ class BridgeAccessTests(unittest.TestCase):
         self.foreign = {'Origin': 'https://foreign.example'}
 
     def login(self):
-        self.assertEqual(self.client.post('/auth/session', json={'token': self.token}).status_code, 200)
+        response = self.client.post('/auth/session', json={'token': self.token},
+                                    headers={'Origin': 'http://testserver'})
+        self.assertEqual(response.status_code, 200)
 
     def reject_first(self, payload, path='/ws/ppt_bridge'):
         with self.client.websocket_connect(path, headers=self.foreign) as ws:

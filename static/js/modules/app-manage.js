@@ -301,11 +301,11 @@ async function savePresentationScript() {
 
 async function startPresentation() {
     const user = document.getElementById('ppt-user-select')?.value || null;  // 空=多角色模式
-    const window = parseInt(document.getElementById('pres-window')?.value ?? '0');
+    const window = parseInt(document.getElementById('pres-window')?.value ?? '2');
     const forwardOnly = document.getElementById('pres-forward')?.checked ?? true;
     try {
         const res = await post('/api/presentation/start',
-            { username: user, position: 0, window, forward_only: forwardOnly, max_step: 1 });
+            { username: user, position: 0, window, forward_only: forwardOnly });
         if (res.status === 'success') {
             showToast(res.message, 'success');
             refreshPresStatus();
@@ -1198,7 +1198,7 @@ async function loadSpeakerVideoState() {
         const step2Pill = document.getElementById('step2-pill');
         if (step2Text) {
             const shortMode = {off: 'TV2 关闭', shadow: 'TV2 影子测试', live: 'TV2 自动切屏'}[state.mode] || state.mode;
-            step2Text.textContent = `${shortMode}${state.tv3_speaker_gate ? ' · TV3声纹门控' : ''}`;
+            step2Text.textContent = `${shortMode}${state.tv3_speaker_gate ? ' · 跟页时启用声纹翻页口令' : ''}`;
         }
         if (step2Pill) {
             step2Pill.classList.toggle('ready', state.mode !== 'off' || !!state.tv3_speaker_gate);

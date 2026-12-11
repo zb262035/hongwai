@@ -116,3 +116,11 @@ GUI启动补查：--no-server 测试进程已创建本地窗口，但Computer Us
 ## 2026-12-05 Review remediation R2-C
 
 Review Round 1 remediation commits R1 `51b8467`, R2 `16e7237`, R3 `9bef321`, R4 `4fafbe8`, R5 `c85eba8` and Round 2 batches R2-A `e57df88`, R2-B `7f30f10`, R2-C (this commit) address the verified review findings. R2-C removes plaintext credential files in favor of bounded in-memory stdin provisioning and interactive TTY delivery, and binds the compliance manifest to all tracked workspace and rustdesk-p0 file contents (excluding the manifest itself). Software regressions do not establish hardware acceptance.
+
+## 2026-12-11 PPT 跟页复诊与修复
+
+- 本机记录中 122 次已发出的脚本跳页均有成功回执。第 19 页的「自检完成」在 18:51:01 被转写为「自己完成全部」，继续讲第 20 页的完整锚点时超出单页窗口。另有完整关键词被声纹提前拒绝，以及试音后回到第 1 页仍保留旧进度的情况。
+- 台词跟页在等待声纹前处理，流式完整词可先行。相对翻页口令、TV2 切屏和常规绑定继续使用身份判定。默认窗口为 2 页，允许用完整关键词跨过一个漏页。已确认回翻时重算进度，过期的排队锚点和旧回执不能复用。
+- 四字词仅在当前等待的下一页容许单字同音替换。近音仍等完整词或人工操作。脚本内容、现场声纹采样和正在运行的服务由现场照常管理。
+- 16:08–16:30 的 ASR 中位耗时为 65 ms，18:20–19:20 为 767 ms，晚间峰值 1105 ms。旧日志仅包含整段 ASR 耗时，CUDA 会话缓存退化和 GPU 资源争用均缺少直接证据。新增前端与编码解码分段计时。CUDA FP32 对 8 秒内语句连续 4 次编码解码耗时至少 250 ms 时，本次运行改用本地 INT8 CPU。INT8 加载失败会继续使用已装载会话，模型设置保持原值。
+- `python -m scripts.benchmark_sensevoice` 通过生产 INT8 CPU 转写入口计时。四位讲者既有的 24 条 WAV（2.82–3.33 秒）共 720 次推理，中位 58.6 ms、P95 66.1 ms、最大 90.5 ms。同一模型自带样本切成 0.7–8 秒做 240 次推理，至 5 秒的 200 次全部低于 100 ms，含 8 秒时 P95 为 120.1 ms。该数据覆盖本机离线转写耗时。上电视延迟和 CUDA 两小时后的原因仍需带新增分段日志按现场条件复测。

@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from app.managers.asr_engine import ASREngine, _SLOW_ENCODER_STREAK
+from app.managers.listen_manager import ListenManager
 
 
 class SenseVoiceLatencyTests(unittest.TestCase):
@@ -22,6 +23,8 @@ class SenseVoiceLatencyTests(unittest.TestCase):
         engine.current_model = "sensevoice"
         engine._model_loaded = {"sensevoice": True}
         engine._slow_cuda_runs = 0
+        engine._sensevoice_loaded_at = None
+        engine._sensevoice_last_completed_at = None
         engine._int8_fallback_unavailable = False
         engine._gpu_available = {"onnx_provider": "CUDAExecutionProvider"}
         engine.asr_frontend = Mock()
@@ -31,8 +34,38 @@ class SenseVoiceLatencyTests(unittest.TestCase):
 
     def transcribe(self, engine, encoder_seconds, seconds=1):
         waveform = np.zeros(16000 * seconds, dtype=np.float32)
-        with patch("app.managers.asr_engine.time.perf_counter", side_effect=[0., .002, .002 + encoder_seconds]):
+        with patch("app.managers.asr_engine.time.perf_counter",
+                   side_effect=[0., 0., 0., .002, .002 + encoder_seconds]):
             return engine.transcribe(None, waveform)
+
+    def test_slow_frontend_reports_phases_without_counting_as_slow_cuda(self):
+        engine = self.engine()
+        engine._sensevoice_loaded_at = 10.
+        engine._sensevoice_last_completed_at = 40.
+        audio = np.zeros(20800, dtype=np.float32)
+        with (patch("app.managers.asr_engine.time.perf_counter",
+                    side_effect=[50., 50.03, 50.04, 50.16, 50.21]),
+              self.assertLogs("app.managers.asr_engine", level="INFO") as capture):
+            self.assertEqual(engine.transcribe(None, audio), "自检完成")
+        self.assertEqual(len(capture.output), 1)
+        line = capture.output[0]
+        for field in ("model=sensevoice", "provider=CUDAExecutionProvider", "session_age_s=40.21",
+                      "idle_s=10.03", "audio_s=1.300", "frames=24", "lock_ms=30.0",
+                      "prepare_ms=10.0", "frontend_ms=120.0", "encoder_decode_ms=50.0", "total_ms=210.0"):
+            self.assertIn(field, line)
+        self.assertNotIn("自检完成", line)
+        self.assertEqual(engine._slow_cuda_runs, 0)
+
+    def test_executor_logs_a_delayed_result_even_if_the_inference_is_fast(self):
+        listen = ListenManager.__new__(ListenManager)
+        listen._transcribe = Mock(return_value="自检完成")
+        with (patch("app.managers.listen_manager.time.perf_counter", side_effect=[1.072, 1.117]),
+              self.assertLogs("app.managers.listen_manager", level="INFO") as capture):
+            text, elapsed = listen._asr_job(None, None, submitted_at=1.)
+        self.assertEqual(text, "自检完成")
+        self.assertAlmostEqual(elapsed, 45.)
+        self.assertIn("queue_ms=72.0 inference_ms=45.0", capture.output[0])
+        self.assertNotIn(text, capture.output[0])
 
     def test_only_consecutive_slow_short_cuda_segments_trigger_switch(self):
         engine = self.engine()

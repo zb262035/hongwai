@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from app.config import (
     DEFAULT_SIMILARITY_THRESHOLD, FUZZY_MATCH_THRESHOLD,
-    AUDIO_NORMALIZE_PEAK, ASR_MAX_WORKERS,
+    AUDIO_NORMALIZE_PEAK, ASR_MAX_WORKERS, ASR_LATENCY_TARGET_MS,
     MAX_LOG_ENTRIES, MAX_TRANSCRIPT_ENTRIES, MAX_EMIT_LOG_ENTRIES,
     PROMPT_CACHE_TTL, TARGET_SAMPLE_RATE, SPEAKER_RESCUE_MARGIN,
     VAD_MAX_SPEECH_MS, SESSION_SMOOTH_GAP_S, SESSION_SMOOTH_MARGIN,
@@ -669,14 +669,21 @@ class ListenManager:
             items = [e for e in self.logs if e.get('seq', 0) > after_seq]
             return list(reversed(items[-200:])), self._log_seq
 
-    def _asr_job(self, audio_bytes, waveform):
+    def _asr_job(self, audio_bytes, waveform, submitted_at=None):
         """executor 任务: ASR 转写, 返回 (text, 耗时ms); 异常就地捕获。"""
         t0 = time.perf_counter()
         try:
-            return self._transcribe(audio_bytes, waveform=waveform), (time.perf_counter() - t0) * 1000
+            result = self._transcribe(audio_bytes, waveform=waveform)
         except Exception as e:
             logger.error(f"ASR error: {e}")
-            return "", (time.perf_counter() - t0) * 1000
+            result = ""
+        worker_ms = (time.perf_counter() - t0) * 1000
+        if submitted_at is not None:
+            queue_ms = (t0 - submitted_at) * 1000
+            if queue_ms >= 1 and queue_ms + worker_ms >= ASR_LATENCY_TARGET_MS:
+                logger.info("ASR executor latency completed_unix_ms=%d worker=%d queue_ms=%.1f inference_ms=%.1f",
+                            int(time.time() * 1000), threading.get_ident(), queue_ms, worker_ms)
+        return result, worker_ms
 
     def _vp_job(self, waveform_tensor):
         """executor 任务: 声纹嵌入提取, 返回 (embedding|None, 耗时ms)。"""
@@ -739,7 +746,7 @@ class ListenManager:
         meta = capture_meta or {}
         pinned_direct = len(meta.get("candidate_users") or ()) == 1 and not meta.get("verify_voiceprint")
 
-        asr_future = self._executor.submit(self._asr_job, audio_bytes, waveform)
+        asr_future = self._executor.submit(self._asr_job, audio_bytes, waveform, time.perf_counter())
         vp_future = None if pinned_direct else self._executor.submit(
             self._vp_job, torch.from_numpy(waveform).float().unsqueeze(0))
         try:

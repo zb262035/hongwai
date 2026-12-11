@@ -1,11 +1,26 @@
+import sys
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
 
+from app import vad_fsmn
+from app.config import FSMN_VAD_MODEL_DIR
 from app.managers.asr_engine import ASREngine, _SLOW_ENCODER_STREAK
 from app.managers.listen_manager import ListenManager
+
+
+class FsmnVadDeviceTests(unittest.TestCase):
+    def test_live_endpointing_loads_one_shared_cpu_model(self):
+        loader = Mock()
+        with (patch.dict(sys.modules, {"funasr": SimpleNamespace(AutoModel=loader)}),
+              patch.object(vad_fsmn, "_shared_model", None)):
+            vad_fsmn.FsmnVadStream().load()
+            vad_fsmn.FsmnVadStream().load()
+        loader.assert_called_once_with(model=FSMN_VAD_MODEL_DIR, device="cpu", disable_update=True,
+                                      disable_pbar=True, log_level="ERROR")
 
 
 class SenseVoiceLatencyTests(unittest.TestCase):

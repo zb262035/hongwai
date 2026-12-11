@@ -32,10 +32,14 @@ def _get_model():
     with _shared_lock:
         if _shared_model is None:
             from funasr import AutoModel
+            # FunASR defaults to CUDA and empties the PyTorch CUDA cache after
+            # every GPU inference. Keep continuous endpointing off the GPU
+            # shared by SenseVoice, speaker recognition and the director.
             _shared_model = AutoModel(
-                model=FSMN_VAD_MODEL_DIR, disable_update=True,
+                model=FSMN_VAD_MODEL_DIR, device="cpu", disable_update=True,
                 disable_pbar=True, log_level='ERROR',
             )
+            logger.info("FSMN-VAD loaded on CPU")
         return _shared_model
 
 

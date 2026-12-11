@@ -167,3 +167,12 @@ nvidia-smi --query-gpu=timestamp,index,pstate,clocks.sm,utilization.gpu,memory.u
 
 - 闲置回放原始数据为 `logs/sensevoice-cuda-idle-20261212-003503.jsonl`。慢点日志为采集证据，CUDA 连续慢推理切换阈值与演示动作判定沿用现有逻辑。
 - 日志改动后用 CPU INT8 回放 8 秒样本，超标样本正确输出各阶段耗时且文本保持一致。CUDA 另回放 48 次 0.7–8 秒样本，P95 为 46.5 ms，最大 47.1 ms，文本均与预热结果一致。
+
+### FSMN 断句移到 CPU
+
+- 12 月 10 日的另一轮现场记录显示，同一 CUDA 会话装载约 12 小时后，开讲初段 ASR 中位耗时仍约 63–64 ms，随后随该轮收音增加到 241 ms。此前的独立回放已覆盖会话年龄。此次复诊补查现场区别，确认 FSMN 每 100 ms 处理一次音频，而 FunASR 1.3.1 缺省使用 CUDA，并在每次 GPU 推理后释放 PyTorch 空闲显存缓存。
+- Windows 系统日志显示，12 月 11 日 16:04:01 发生过一次 NVIDIA 显示驱动超时恢复（Display 4101）。识别进程于 16:08 重新启动，接下来约 20 分钟的 ASR 中位耗时为 69 ms。18:40 至 19:19 末没有 TV1/TV2 网页预览请求，各 10 分钟的 ASR 中位耗时仍有 746–798 ms。现场画面输出、显卡占用和驱动状态仍需同步测量。
+- 对同一源码、模型和输入做 CPU/CUDA 对照。四位角色的 24 条既有 WAV 及模型自带示例共 25 条，两种设备产生的 130 个开始和结束点逐项一致。1,803 帧中，默认 CUDA 路径每帧调用一次缓存释放，CPU 路径共 0 次。缓存释放 P95 为 0.29 ms，最长 0.86 ms。 [PyTorch 缓存说明](https://docs.pytorch.org/docs/stable/notes/cuda.html#memory-management)
+- 与 SenseVoice、ERes2NetV2 并发时，改用 CPU 后 FSMN 帧处理 P95 从 18.1 ms 降到 8.2 ms。7.96 秒 ASR 的 P95 从 80.4 ms 降到 75.4 ms，各设备的转写一致。明确让 FSMN 在 CPU 执行，给本机导播和两路识别留出更多 GPU 调度空间。原现场的 700–800 ms 延迟仍需复现时的分段日志才能定位。
+- 另用旧 CUDA 断句路径加速处理 20,000 个 100 ms 音频帧，约 334 秒跑完，同时执行 1,000 次 SenseVoice 和声纹推理。SenseVoice 最大为 96.1 ms，结束前各窗口的驱动可用显存稳定在 5,888 MiB，未复现现场退化。
+- 原始对照数据位于 `logs/sensevoice-fsmn-device-ab-20261212.jsonl`、`logs/sensevoice-fsmn-cache-boundaries-20261212.jsonl` 和 `logs/sensevoice-fsmn-cuda-accelerated-replay-20261212.jsonl`。新版启动收音时会输出 `FSMN-VAD loaded on CPU`。

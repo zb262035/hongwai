@@ -94,17 +94,21 @@ class ASREngine:
                  "speed": "Fast", "accuracy": "Medium"},
     }
 
-    def __init__(self):
+    def __init__(self, *, model_id=None):
+        if model_id is not None and model_id not in self.AVAILABLE_MODELS:
+            raise ValueError(f"Unknown ASR model: {model_id}")
         _init_imports()
-        # 恢复上次的模型选择（引擎在 init_db 前实例化，首次运行表不存在需容错）
-        try:
-            from app import storage as _storage
-            persisted = _storage.get_setting('asr_model')
-        except Exception:
-            persisted = None
+        if model_id is None:
+            # 应用启动时恢复上次模型。离线回放传入明确模型，不连接运行数据库。
+            try:
+                from app import storage as _storage
+                persisted = _storage.get_setting('asr_model')
+            except Exception:
+                persisted = None
+            model_id = persisted if persisted in self.AVAILABLE_MODELS else "sensevoice"
         # 缺省 fp32: CUDA EP 可用时最快 (实测 GPU fp32≈35ms < int8-CPU≈78ms)。
         # CUDA 加载失败时 _load_sensevoice_model 会自动切换 int8 (CPU 上快约 2 倍)
-        self.current_model = persisted if persisted in self.AVAILABLE_MODELS else "sensevoice"
+        self.current_model = model_id
         self.asr_model = None
         self.asr_frontend = None
         self.vosk_model = None

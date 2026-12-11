@@ -2,11 +2,11 @@
   "schema_version": 1,
   "workspace": {
     "path": "C:/hongwai-next",
-    "branch": "develop/h0-isolated",
+    "branch": "codex/sensevoice-latency-replay",
     "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
     "protocol_commit": "586691acadf342269f615038ad719b2d39bcc740",
     "source_file_count": 234,
-    "source_tree_sha256": "9a44d13ec5e9824e991e462dc2ca0292a6350203844c4ecdeaf9e1fa16121ef9",
+    "source_tree_sha256": "bf72254854d277d155c8f3e10e355afe33cf84d6a4896b7b0f6a219470203d1b",
     "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
     "sha256": {
       "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",

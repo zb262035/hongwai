@@ -8,6 +8,14 @@ from app.managers.asr_engine import ASREngine, _SLOW_ENCODER_STREAK
 
 
 class SenseVoiceLatencyTests(unittest.TestCase):
+    def test_explicit_model_can_start_without_the_runtime_database(self):
+        with (patch("app.managers.asr_engine._init_imports"),
+              patch.object(ASREngine, "_check_gpu_support", return_value={}),
+              patch("app.storage.get_setting") as setting):
+            engine = ASREngine(model_id="sensevoice-int8")
+        self.assertEqual(engine.current_model, "sensevoice-int8")
+        setting.assert_not_called()
+
     def engine(self):
         engine = ASREngine.__new__(ASREngine)
         engine._model_lock = threading.Lock()

@@ -6,7 +6,7 @@
     "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
     "protocol_commit": "586691acadf342269f615038ad719b2d39bcc740",
     "source_file_count": 234,
-    "source_tree_sha256": "4ddf18c0c9eea4847440690c86effd229767b52c05933f4c4562b3046bbd6924",
+    "source_tree_sha256": "7fb46067c3418dc8ba40852b59c101cbe5e431d89774b77de8f5959a0cd5c305",
     "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
     "sha256": {
       "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",

@@ -338,10 +338,10 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
 
     def proposal(self, fence, name):
         return dict(request_id=name, utterance_id=name, evidence_id='evidence:' + name,
-            target='program', source='auto', action_kind='select_source',
-            desired_state={'source_id': 'src-a'}, ttl_ms=5000, capture_age_ms=0,
+            target='presentation', source='auto', action_kind='goto',
+            desired_state={'page': 4}, ttl_ms=5000, capture_age_ms=0,
             boot_epoch=fence['boot_epoch'], recognition_session_id=fence['recognition_session_id'],
-            fence_id=fence['fence_id'], expected_generation=fence['target_generations']['program'])
+            fence_id=fence['fence_id'], expected_generation=fence['target_generations']['presentation'])
 
     def test_real_dual_process_fault_injection(self):
         stack = self.stack
@@ -417,16 +417,12 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
         from app.control.director_client import DirectorUnavailable
         with self.assertRaisesRegex(DirectorUnavailable, 'director_http_403'):
             self.recognition.submit_proposal(self.proposal(old_fence, 'old-session'))
-        self.call('/api/control/resume', {'target': 'program'})
-        # Mock frames expire during Recognition restart. Automatic switching must
-        # still target a currently receiving source in the active TV1 layout.
-        self.call('/api/sources/src-a/disconnect', {})
-        self.call('/api/sources/src-a/connect', {})
-        self.wait_for(lambda: any(s['source_id'] == 'src-a' and s['status'] == 'receiving'
-                                 for s in self.call('/api/sources', method='GET')))
+        # The mock COM worker can acknowledge a fresh automatic command.
+        # The mock receiver only opens sessions and does not produce video frames.
+        self.call('/api/control/resume', {'target': 'presentation'})
         fresh = self.recognition.fetch_fence()
         accepted = self.recognition.submit_proposal(self.proposal(fresh, 'fresh-session'))
-        self.assertEqual(accepted['status'], 'completed')
+        self.assertEqual(accepted['status'], 'completed', accepted.get('reason'))
         all_tokens = initial_tokens | set(self.config.tokens.values())
         stack.log.info('Intentional redaction audit: %s', list(all_tokens))
         stack.stop()

@@ -161,6 +161,26 @@ class DualServicePresentationSync(unittest.TestCase):
         self.assertEqual(manager._deck_page, 4)
         self.assertEqual(manager._progress, 2)
 
+    def test_confirmed_rewind_rearms_keyword_through_director(self):
+        self.select('native')
+        self.arm()
+        manager = self.manager()
+        listener = self.listener(manager)
+        self.hit(manager, listener, 1)
+        self.assertEqual((manager._deck_page, manager._progress), (2, 1))
+        old_page = self.proxy.get_status()
+
+        self.assertEqual(self.post('/api/presentation/goto', {'page': 1})['status'], 'completed')
+        manager._poll_once()
+        self.assertEqual((manager._deck_page, manager._progress), (1, -1))
+        self.assertFalse(manager.sync_from_observation(old_page))
+        self.arm()
+        listener.refresh_fence_cache()
+
+        self.hit(manager, listener, 1)
+        self.assertEqual(self.proxy._last_receipt['status'], 'completed')
+        self.assertEqual((manager._deck_page, manager._progress), (2, 1))
+
     def test_unknown_delayed_ack_and_manual_preemption(self):
         with connect(self.base.replace('http:', 'ws:') + '/ws/ppt_bridge', origin=self.origin, proxy=None) as ws:
             ws.send(json.dumps({'type': 'auth', 'token': self.bridge_token}))

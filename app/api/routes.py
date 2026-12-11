@@ -1278,7 +1278,7 @@ async def start_presentation(req: PresentationPositionRequest):
     from app.managers.user_manager import is_safe_username
     if req.username and not is_safe_username(req.username):
         raise HTTPException(400, "Invalid username")
-    # username 可空 = 多角色模式(按声纹匹配各自台词)
+    # 角色用于展示，台词共享同一条时间线。
     success, msg = await asyncio.to_thread(
         _managers['presentation'].start, req.username, req.position, req.window,
         req.forward_only, req.dry_run, req.max_step)

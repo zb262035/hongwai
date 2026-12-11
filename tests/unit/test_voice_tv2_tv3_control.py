@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from app import storage
 from app.api import routes
 from app.managers.listen_manager import ListenManager
+from app.managers.presentation_manager import PresentationManager
 
 
 class VoiceGateTests(unittest.TestCase):
@@ -77,13 +78,34 @@ class RelativeVoiceTests(unittest.TestCase):
             setattr(m, name, Mock(return_value=None))
         return m
 
-    def test_unidentified_cannot_control(self):
-        for text in ('下一页', '脚本锚点'):
-            m = self.listener(None)
-            m._presentation_manager = Mock(active=True, rehearsing=False)
+    def test_unidentified_cannot_step_or_switch_tv2(self):
+        m = self.listener(None)
+        m._presentation_manager = Mock(active=True, rehearsing=False)
+        m._presentation_manager.handle_text.return_value = (False, None)
+        for text in ('下一页', '看大屏幕'):
             m._identify_and_execute(text, object())
-            m._presentation_router.execute.assert_not_called()
-            m._presentation_manager.handle_text.assert_not_called()
+        m._presentation_router.execute.assert_not_called()
+        m._match_user_prompts.assert_not_called()
+
+    def test_final_anchor_executes_before_waiting_for_voiceprint(self):
+        m = self.listener(None)
+        pm = m._presentation_manager = PresentationManager()
+        pm._active = True
+        pm._deck_page = 1
+        pm._merged = [dict(anchor='专注手语翻译', username='alice', page=2, click=0)]
+        voiceprint_future = Mock()
+
+        def rejected_voiceprint(timeout):
+            self.assertEqual(pm._deck_page, 2)
+            m._presentation_router.execute.assert_called_once()
+            return None, 900
+
+        voiceprint_future.result.side_effect = rejected_voiceprint
+        with patch.object(storage, 'get_tv3_speaker_gate', return_value=True):
+            out = m._identify_and_execute('我们专注手语翻译', None, voiceprint_future=voiceprint_future, asr_ms=50)
+        self.assertEqual(out['status'], 'executed')
+        self.assertEqual(out['actions'], [{'type': 'PPT', 'success': True, 'page': 2, 'click': 0}])
+        m._match_user_prompts.assert_not_called()
 
     def test_verified_relative_commands(self):
         for text, action in (('下一页', 'next'), ('返回上一页', 'prev')):
@@ -126,19 +148,17 @@ class RelativeVoiceTests(unittest.TestCase):
                 else:
                     m._presentation_router.execute.assert_not_called()
 
-    def test_queued_live_anchor_rechecks_speaker_gate_and_fails_closed(self):
+    def test_queued_live_anchor_ignores_relative_command_setting(self):
         m = self.listener('alice')
         m._presentation_manager = Mock()
         m._presentation_manager.can_commit_hit.return_value = True
         payload = ({'position': 0, 'page': 2, 'click': 0, 'anchor': '第一部分', 'username': 'alice'}, {})
         with patch.object(storage, 'get_tv3_speaker_gate', return_value=True):
             m._handle_live_anchor(payload)
-            m._presentation_router.execute.assert_not_called()
+            m._presentation_router.execute.assert_called_once()
+        m._presentation_router.execute.reset_mock()
         with patch.object(storage, 'get_tv3_speaker_gate', side_effect=RuntimeError('db busy')):
-            self.assertIs(m._is_tv3_speaker_gate_enabled(), True)
-            m._handle_live_anchor(payload)
-            m._presentation_router.execute.assert_not_called()
-        with patch.object(storage, 'get_tv3_speaker_gate', return_value=False):
+            self.assertIs(m._relative_ppt_enabled_during_timeline(), False)
             m._handle_live_anchor(payload)
             m._presentation_router.execute.assert_called_once()
 
@@ -151,7 +171,8 @@ class VoiceDirectorStaticTests(unittest.TestCase):
         for marker in ('director-voice-card', 'tv3-speaker-gate-cb', 'sv-mode',
                        'audio-tracks-card', 'mt-tracks-table', 'mt-bleed-enabled',
                        'guide-page', 'video-page', 'audio-page', 'studio-disarm-btn', 'overlay-editor-modal', 'studio-cast-card',
-                       'style.css?v=20261209e', 'app-manage.js?v=20261209c', 'app-listen.js?v=20261209c', 'app-studio.js?v=20261209e'):
+                       'style.css?v=20261209e', 'app-manage.js?v=20261211a', 'app-listen.js?v=20261209c', 'app-studio.js?v=20261209e',
+                       '<option value="2" selected>'):
             self.assertIn(marker, html)
         for marker in ('com-select', 'bindCom', '红外编码 (HEX)', '未绑定红外码或PPT',
                        'Operator token', 'Draft Preview', 'Add Source', 'DPAPI'):

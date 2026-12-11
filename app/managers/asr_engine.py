@@ -2,19 +2,24 @@
 """ASR 引擎：模型装载/切换/转写的唯一实现 (从 listen_manager 提取)。
 
 ListenManager 通过 facade 属性与方法委托使用本引擎, 对外契约不变。
-含后端自适应: CUDA EP 可用 -> fp32 最快; 加载失败 -> 自动切 int8 (CPU 快约 2 倍)。
+SenseVoice 默认尝试 CUDA FP32，连续慢推理时可切到本地 INT8 CPU。
 """
 import logging
 import os
 import re
 import threading
+import time
 
 from app.config import (
     SENSEVOICE_MODEL_DIR, SENSEVOICE_FILES, SENSEVOICE_INT8_ENCODER,
-    VOSK_MODEL_DIR, VOSK_FULL_MODEL_DIR,
+    VOSK_MODEL_DIR, VOSK_FULL_MODEL_DIR, TARGET_SAMPLE_RATE,
 )
 
 logger = logging.getLogger(__name__)
+
+_SLOW_ENCODER_MS = 250
+_SLOW_ENCODER_STREAK = 4
+_MAX_TIMED_UTTERANCE_S = 8
 
 # Lazy imports (重库延后到首次实例化)
 torch = None
@@ -106,6 +111,8 @@ class ASREngine:
         self.vosk_recognizer = None
 
         self._model_loaded = {}
+        self._slow_cuda_runs = 0
+        self._int8_fallback_unavailable = False
         # 手动卸载状态：卸载后切换模型/识别都不自动加载，
         # 只有显式 load（装载按钮/注册动作）才恢复
         self._manual_unloaded = False
@@ -145,9 +152,7 @@ class ASREngine:
         return info
 
     def _detect_onnx_gpu(self):
-        if self._gpu_available.get("onnx_gpu"):
-            return 0
-        return -1
+        return 0 if "CUDAExecutionProvider" in self._gpu_available.get("onnx_providers", ()) else -1
 
 
     def _resolve_vosk_dir(self):
@@ -180,6 +185,8 @@ class ASREngine:
                 if old != model_id:
                     # 切换时卸载旧模型：Vosk 全量 ~1.5GB 内存 / ONNX 会话占显存
                     self._unload_asr_family(old)
+                self._slow_cuda_runs = 0
+                self._int8_fallback_unavailable = False
                 self.current_model = model_id
             try:
                 from app import storage as _storage
@@ -214,6 +221,8 @@ class ASREngine:
     def _unload_asr_family(self, model_id):
         """Free memory of one ASR model family (None = all)."""
         if model_id in (None, "sensevoice", "sensevoice-int8"):
+            self._slow_cuda_runs = 0
+            self._int8_fallback_unavailable = False
             self.asr_model = None
             self.asr_frontend = None
             self._model_loaded.pop("sensevoice", None)
@@ -249,24 +258,25 @@ class ASREngine:
                 logger.error(f"SenseVoice model files missing (encoder={encoder})")
                 return
 
-            from sensevoice.onnx.sense_voice_ort_session import SenseVoiceInferenceSession
             from sensevoice.utils.frontend import WavFrontend
-            self.asr_frontend = WavFrontend(os.path.join(local_path, 'am.mvn'))
+            frontend = WavFrontend(os.path.join(local_path, 'am.mvn'))
 
-            gpu_id = self._detect_onnx_gpu()
+            gpu_id = -1 if model_id == "sensevoice-int8" else self._detect_onnx_gpu()
             # CUDA EP 依赖的 cuDNN/cuBLAS DLL 需先注册才能加载 (否则静默回退 CPU)
             if gpu_id == 0:
                 _register_nvidia_pip_dll_dirs()
             import multiprocessing
             optimal_threads = max(1, min(multiprocessing.cpu_count(), 4))
 
-            self.asr_model = SenseVoiceSmall(
+            model = SenseVoiceSmall(
                 os.path.join(local_path, "embedding.npy"),
                 os.path.join(local_path, encoder),
                 os.path.join(local_path, "chn_jpn_yue_eng_ko_spectok.bpe.model"),
                 gpu_id,
                 optimal_threads
             )
+            self.asr_frontend = frontend
+            self.asr_model = model
             self._model_loaded[model_id] = True
             # 诚实监控: 读实际会话的 provider (编译期列表含 CUDA 不代表加载成功,
             # cuDNN 缺失时会静默回退 CPU, 之前的 gpu_debug 一直在误导)
@@ -332,14 +342,33 @@ class ASREngine:
 
 
     def transcribe(self, audio_bytes, waveform=None):
-        # M7: 锁内快照引擎选择, 防切换瞬间在途推理引用 None
+        # SenseVoice 的 fbank 有可变状态。锁同时保护推理、装载和切换。
         with self._model_lock:
-            model_id = self.current_model
-        if model_id in ("sensevoice", "sensevoice-int8"):
-            return self._transcribe_sensevoice(audio_bytes, waveform)
-        elif model_id == "vosk":
-            return self._transcribe_vosk(audio_bytes, waveform)
+            if self.current_model == "sensevoice" and self._slow_cuda_runs >= _SLOW_ENCODER_STREAK:
+                self._fallback_slow_cuda()
+            if self.current_model in ("sensevoice", "sensevoice-int8"):
+                return self._transcribe_sensevoice(audio_bytes, waveform)
+            if self.current_model == "vosk":
+                return self._transcribe_vosk(audio_bytes, waveform)
         return ""
+
+    def _fallback_slow_cuda(self):
+        self._slow_cuda_runs = 0
+        if not os.path.isfile(os.path.join(SENSEVOICE_MODEL_DIR, SENSEVOICE_INT8_ENCODER)):
+            self._int8_fallback_unavailable = True
+            logger.warning("SenseVoice CUDA 持续耗时较高，本地缺少 INT8 CPU 编码器")
+            return
+        self.current_model = "sensevoice-int8"
+        self._load_sensevoice_model()
+        if self._model_loaded.get("sensevoice-int8"):
+            self._model_loaded.pop("sensevoice", None)
+            logger.warning("SenseVoice CUDA 连续 %d 句编码解码超过 %dms，本次运行改用 INT8 CPU",
+                           _SLOW_ENCODER_STREAK, _SLOW_ENCODER_MS)
+        else:
+            # 加载失败时旧前端和会话仍有效，当前运行只尝试一次。
+            self.current_model = "sensevoice"
+            self._int8_fallback_unavailable = True
+            logger.warning("SenseVoice INT8 CPU 加载失败，继续使用已加载的 CUDA 会话")
 
     def _transcribe_sensevoice(self, audio_bytes, waveform=None):
         if not (self.asr_model and self.asr_frontend):
@@ -349,8 +378,22 @@ class ASREngine:
                 waveform = self._preprocess_audio(audio_bytes)
                 if waveform is None:
                     return ""
+            begin = time.perf_counter()
             feats = self.asr_frontend.get_features(waveform)
+            encoder_start = time.perf_counter()
             result = self.asr_model(feats[None, ...], language=3, use_itn=False)
+            encoder_ms = (time.perf_counter() - encoder_start) * 1000
+            utterance_s = len(waveform) / TARGET_SAMPLE_RATE
+            if (self.current_model == "sensevoice" and not self._int8_fallback_unavailable
+                    and self._gpu_available.get("onnx_provider") == "CUDAExecutionProvider"
+                    and 0 < utterance_s <= _MAX_TIMED_UTTERANCE_S):
+                if encoder_ms >= _SLOW_ENCODER_MS:
+                    self._slow_cuda_runs += 1
+                    logger.info("SenseVoice CUDA 慢推理: %.2fs/%d帧，前端 %.0fms，编码解码 %.0fms，连续 %d/%d",
+                                utterance_s, len(feats), (encoder_start - begin) * 1000, encoder_ms,
+                                self._slow_cuda_runs, _SLOW_ENCODER_STREAK)
+                else:
+                    self._slow_cuda_runs = 0
             if isinstance(result, str):
                 text = result
             elif isinstance(result, (list, tuple)) and len(result) > 0:

@@ -25,6 +25,7 @@ from app.control import (
 )
 from app.control_access import AccessPolicy, ControlAccessMiddleware
 from app.managers.presentation_manager import PresentationManager
+from app.managers.listen_manager import ListenManager
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -417,13 +418,14 @@ class RemotePresentationTests(unittest.TestCase):
                 presentation._active = True
                 presentation._deck_page = 1
                 presentation._merged = [{"anchor": "alpha", "page": 2, "click": 0, "username": "role"}]
-                listen = SimpleNamespace(_presentation_manager=presentation,
-                                         _presentation_router=self.proxy, log=Mock(), add_emit_log=Mock())
-                listen._capture_action_fields = lambda meta, target: listen_method("_capture_action_fields")(listen, meta, target)
-                listen._ppt_goto = lambda *a, **kw: listen_method("_ppt_goto")(listen, *a, **kw)
+                listen = ListenManager.__new__(ListenManager)
+                listen._presentation_manager = presentation
+                listen._presentation_router = self.proxy
+                listen.log = Mock()
+                listen.add_emit_log = Mock()
                 segment = presentation.handle_live_text("alpha", commit=False)
                 self.assertIsNotNone(segment)
-                listen_method("_handle_live_anchor")(listen, (segment, {"utterance_id": "u-1", "fence": deepcopy(FENCE), "capture_ended_at": time.monotonic()}))
+                listen._handle_live_anchor((segment, {"utterance_id": "u-1", "fence": deepcopy(FENCE), "capture_ended_at": time.monotonic()}))
                 self.assertEqual(presentation._progress, 0 if status == "completed" else -1)
         self.assertEqual(self.director.proposals()[-1]["source"], "auto")
 

@@ -2,11 +2,11 @@
   "schema_version": 1,
   "workspace": {
     "path": "C:/hongwai-next",
-    "branch": "develop/h0-isolated",
+    "branch": "codex/sensevoice-cuda-replay-evidence",
     "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
     "protocol_commit": "586691acadf342269f615038ad719b2d39bcc740",
     "source_file_count": 234,
-    "source_tree_sha256": "e9863526a20a865008889d6f17c0c1de3401f92e3585927fb2a606940b6fff6e",
+    "source_tree_sha256": "e9cd5fbd784a2acdd24a47cc4ca675b50edc3ecd7673b237258b1a0cc64a37d7",
     "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
     "sha256": {
       "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",

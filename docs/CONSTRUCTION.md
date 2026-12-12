@@ -210,3 +210,11 @@ nvidia-smi --query-gpu=timestamp,index,pstate,clocks.sm,utilization.gpu,memory.u
 - ONNX Runtime 1.23.2 对同一段 1.3 秒录音做 48 次算子跟踪，8 次超过 100 ms。慢组在最后一个算子事件之后到 `model_run` 结束的间隔中位为 105.9 ms，其他 40 次为 1.3 ms。最慢的一次内部图执行记录约 52.8 ms，图执行结束后到返回又经过约 139.0 ms。CUDA EP 在运行结束阶段会同步计算流，因此这个间隔可能包括前面入队的 GPU 工作。跟踪输出没有 CUDA 内核级事件。[ONNX Runtime 1.23.2 CUDA 结束处理](https://github.com/microsoft/onnxruntime/blob/v1.23.2/onnxruntime/core/providers/cuda/cuda_execution_provider.cc#L421-L435)
 - 固定上述 1.3 秒录音，交替使用普通阻塞调用和设备内 I/O Binding，各跑 32 次。普通调用有 4 次超时延目标，最长 181.0 ms。第二组把提交、显式同步和回拷拆开，5 次慢样本的各段中位分别为 9.0、157.1、1.2 ms，其余 27 次分别为 9.3、16.2、0.7 ms。两组所有输出张量逐元素一致。该实验把已复现的尖峰定位到等 GPU 工作完成，现场历史大幅退化和具体调度原因仍待验证。[ONNX Runtime I/O Binding 性能说明](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#performance-tuning)
 - 数据分别位于 `logs/sensevoice-field-backend-ab-20261212.jsonl`、`logs/sensevoice-field-engines-20261212-192718.jsonl`、`logs/sensevoice-field-arena-ab-20261212.jsonl`、`logs/sensevoice-field-arena-reversed-20261212.jsonl`、`logs/sensevoice-field-ort-profile-20261212.jsonl` 与 `logs/sensevoice-field-ort-sync-20261212.jsonl`。
+
+### 第 19 页的触发词与单段阈值
+
+- 全栈在 19:05:48 说「模型已经介绍完毕接下来进行设备的自检」，两秒后流式命中旧锚点「自检完成」。模型讲者在 19:08:10 说的是「设备自检完成」。用正式 34 段脚本的副本固定在第 18 页，逐条回放 12 月 11 日和 12 日两份日志中的 1,778 条带 ASR/VPR 耗时的句尾记录。每条从同一进度开始，覆盖相同词在其他页出现的情况。
+- 仅将第 19 页锚点加长为「设备自检完成」，保留默认阈值 0.65，句尾会匹配 5 条，包括全栈在 19:05:48 的引导语。该段阈值单独设为 0.95 后，仅模型的完整六字匹配。将当天已知的流式命中片段「自检完成」单独送入流式路径，也不会翻页。日志只记录了命中的流式锚点，未保存当时的整个字幕。
+- 这组设置适用于模型讲者已经在现场说成功的六字台词。12 月 11 日的「自检完成全部」在该设置下无法触发，采用时需一起统一讲稿，让模型说全六字，全栈引导时避开整句。实验未改动现场脚本或声纹。回放数据位于 `logs/ppt-p19-transcript-audit-20261212.jsonl`。
+- 0.95 仍是相似度阈值。程序允许长词的各字按顺序出现在句子里，单独输入「设备还没自检完成」也会得到匹配。引导语可用「接下来请模型同事介绍」，模型再说「设备自检完成」。
+- 另复现了两句近似转写中间插入无关句、超过 15 秒后仍然自动确认的缺陷。修复后只累计同一页、同一版脚本的相邻句尾，按既有的 15 秒期限核对分数。人工操作会中止累计，重新同步时在加载新脚本前清除旧提示。该缺陷可在断句后造成误翻，本轮 19:05:50 的提前翻页来自流式完整命中。

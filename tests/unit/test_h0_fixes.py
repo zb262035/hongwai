@@ -50,14 +50,13 @@ class ProgressTests(unittest.TestCase):
     def test_candidates_preserve_progress_and_near_miss(self):
         p = pres()
         p._near_miss = dict(position=0, ts=time.time(), score=.6)
-        p._near_miss_streak = {0: .6}
+        hint = p._near_miss
         for candidate in (lambda: p.handle_text('alpha', commit=False)[1],
                           lambda: p.handle_live_text('alpha', commit=False),
                           lambda: p.confirm_near_miss(commit=False)):
             self.assertEqual(candidate()['position'], 0)
             self.assertEqual((p._progress, p._deck_page), (-1, 1))
-            self.assertIsNotNone(p._near_miss)
-            self.assertEqual(p._near_miss_streak, {0: .6})
+            self.assertIs(p._near_miss, hint)
         self.assertIsNotNone(p.commit_hit(0, p._merged[0]))
         self.assertIsNone(p.commit_hit(0, p._merged[0]))
         self.assertFalse(p.can_commit_hit(0))
@@ -146,6 +145,146 @@ class ProgressTests(unittest.TestCase):
         p._merged = [dict(anchor='模型微调', page=3, click=0, username='模型')]
         self.assertFalse(p.handle_text('下面准备模型维调工作')[0])
         self.assertTrue(p.handle_text('下面准备模型微调工作')[0])
+
+    def test_consecutive_final_near_matches_require_fresh_evidence(self):
+        for interruption in ('今天介绍机器视觉算法', '不要设备自检完成', '别设备自检完', '进行训练'):
+            with self.subTest(interruption=interruption):
+                p = pres()
+                p._deck_page = 18
+                p._merged = [dict(anchor='设备自检完成', threshold=.85, page=19, click=0),
+                             dict(anchor='进行训练', page=21, click=0)]
+                self.assertFalse(p.handle_text('自检完成')[0])
+                self.assertFalse(p.handle_text(interruption)[0])
+                self.assertFalse(p.handle_text('自检完成')[0])
+                self.assertEqual(p.confirm_near_miss(commit=False)['page'], 19)
+                self.assertIsNone(p.handle_live_text('自检完成'))
+                hit, candidate = p.handle_text('自检完成', commit=False)
+                self.assertTrue(hit and candidate['auto_confirmed'])
+                self.assertEqual((p._progress, p._deck_page), (-1, 18))
+                self.assertFalse(p.handle_text('请接着介绍')[0])
+                self.assertFalse(p.handle_text('自检完成')[0])
+                self.assertTrue(p.handle_text('自检完成')[1]['auto_confirmed'])
+                self.assertFalse(p.handle_text('自检完成')[0])
+
+    def test_weaker_or_expired_near_result_starts_a_new_pair(self):
+        for gap, first, second in ((1, '设备自己完成', '自检完成'),
+                                   (16, '自检完成', '设备自己完成')):
+            with self.subTest(gap=gap):
+                p = pres()
+                p._merged = [dict(anchor='设备自检完成', threshold=.85, page=2, click=0)]
+                with patch('app.managers.presentation_manager.time.time', return_value=100):
+                    self.assertFalse(p.handle_text(first)[0])
+                with patch('app.managers.presentation_manager.time.time', return_value=100+gap):
+                    self.assertFalse(p.handle_text(second)[0])
+                    self.assertTrue(p.handle_text(second)[1]['auto_confirmed'])
+
+    def test_near_evidence_ends_at_pause_or_script_revision(self):
+        for action in ('pause', 'save', 'advance'):
+            with self.subTest(action=action):
+                p = pres()
+                seg = dict(anchor='设备自检完成', threshold=.85, page=2, click=0)
+                p._merged = [seg]
+                self.assertFalse(p.handle_text('自检完成')[0])
+                if action == 'pause':
+                    p.set_voice_paused(True)
+                    p.set_voice_paused(False)
+                elif action == 'advance':
+                    p.on_manual_jump(2)
+                else:
+                    with patch('app.storage.save_presentation_segments', return_value=(True, 'ok')):
+                        self.assertTrue(p.save_script([seg])[0])
+                    p._merged = [seg]
+                    self.assertIsNone(p.confirm_near_miss(commit=False))
+                self.assertFalse(p.handle_text('自检完成')[0])
+                self.assertTrue(p.handle_text('自检完成')[1]['auto_confirmed'])
+
+    def test_out_of_window_exact_match_cannot_confirm_a_nearby_partial(self):
+        p = pres()
+        p._merged = [dict(anchor='设备自检完成', threshold=.85, page=2, click=0),
+                     dict(anchor='自检完成', page=4, click=0)]
+        self.assertFalse(p.handle_text('设备自检')[0])
+        self.assertFalse(p.handle_text('自检完成')[0])
+        self.assertFalse(p.handle_text('设备自检')[0])
+        self.assertTrue(p.handle_text('设备自检')[1]['auto_confirmed'])
+
+    def test_manual_intervention_breaks_near_evidence_even_on_the_same_page(self):
+        for target in (1, None):
+            with self.subTest(target=target):
+                p = pres()
+                p._merged = [dict(anchor='设备自检完成', threshold=.85, page=2, click=0)]
+                self.assertFalse(p.handle_text('自检完成')[0])
+                hit, pending = p.handle_text('自检完成', commit=False)
+                self.assertTrue(hit and p.can_commit_hit(0, pending))
+
+                def read_current_page(**_):
+                    self.assertFalse(p.can_commit_hit(0, pending))
+                    self.assertFalse(p.handle_text('自检完成')[0])
+                    return (1, 0)
+
+                p._actual_state = read_current_page
+                with patch('app.managers.presentation_manager.time.monotonic', return_value=100):
+                    p.on_manual_jump(target)
+                    if target is None:
+                        self.assertTrue(p._manual_reobserve_pending)
+                        self.assertFalse(p.handle_text('无关识别结果')[0])
+                with patch('app.managers.presentation_manager.time.monotonic', return_value=103):
+                    self.assertFalse(p.can_commit_hit(0, pending))
+                    self.assertEqual(p.confirm_near_miss(commit=False)['page'], 2)
+                    self.assertFalse(p.handle_text('自检完成')[0])
+                    self.assertTrue(p.handle_text('自检完成')[1]['auto_confirmed'])
+
+    def test_new_page_observation_invalidates_pending_auto_confirmation(self):
+        p = pres()
+        p._merged = [dict(anchor='设备自检完成', threshold=.85, page=2, click=1)]
+        self.assertFalse(p.handle_text('自检完成')[0])
+        hit, pending = p.handle_text('自检完成', commit=False)
+        self.assertTrue(hit and p.can_commit_hit(0, pending))
+        p.sync_from_observation(dict(connected=True, page=2, obs_seq=1))
+        self.assertFalse(p.can_commit_hit(0, pending))
+        self.assertFalse(p.handle_text('自检完成')[0])
+
+    def test_manual_sync_clears_old_hint_before_reading_the_replacement_script(self):
+        p = pres()
+        p._merged = [dict(anchor='设备自检完成', threshold=.85, page=2, click=0)]
+        self.assertFalse(p.handle_text('自检完成')[0])
+        self.assertEqual(p.confirm_near_miss(commit=False)['page'], 2)
+
+        def read_replacement():
+            self.assertIsNone(p.confirm_near_miss(commit=False))
+            return [dict(anchor='另一个全新环节', page=3, click=0)]
+
+        with patch('app.storage.get_presentation_segments', side_effect=read_replacement):
+            self.assertTrue(p.manual_sync()[0])
+        self.assertIsNone(p.confirm_near_miss(commit=False))
+
+    def test_delayed_near_result_cannot_overwrite_a_newer_final_or_rewind(self):
+        from app.managers import presentation_manager as module
+        score = module._match_scores
+        for event in ('unrelated', 'rewind'):
+            with self.subTest(event=event):
+                p = pres()
+                p._deck_page = 18
+                p._merged = [dict(anchor='设备自检完成', threshold=.85, page=19, click=0)]
+                self.assertFalse(p.handle_text('自检完成')[0])
+
+                def score_and_interrupt(text, anchor):
+                    if text == '自检完成':
+                        if event == 'rewind':
+                            p.on_manual_jump(17)
+                        else:
+                            p.handle_text('今天介绍机器视觉算法')
+                    return score(text, anchor)
+
+                with patch.object(module, '_match_scores', side_effect=score_and_interrupt):
+                    self.assertFalse(p.handle_text('自检完成')[0])
+                self.assertFalse(p.handle_text('自检完成')[0])
+
+    def test_repeated_four_character_near_sound_stays_manual(self):
+        p = pres()
+        p._merged = [dict(anchor='自检完成', threshold=.65, page=2, click=0)]
+        self.assertFalse(p.handle_text('自己完成')[0])
+        self.assertFalse(p.handle_text('自己完成')[0])
+        self.assertEqual(p.confirm_near_miss()['page'], 2)
 
     def test_remote_rewind_replays_opening_and_ignores_stale_receipts(self):
         p = pres()

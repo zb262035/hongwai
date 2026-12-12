@@ -147,7 +147,8 @@ class PresentationManager:
         self._manual_suppress_until = 0.0
         self._manual_reobserve_pending = False
         self._near_miss = None          # {position, anchor, page, click, score, ts}
-        self._near_miss_streak = {}     # {position: 上次边际分} 连续命中且分数不降自动确认
+        self._final_seq = 0             # 断句或打断连续判定的操作递增，流式字幕不计
+        self._auto_confirm_from = None  # 可作为自动确认依据的提示 (时间线版本, 断句序号)
         self._dry_run_stats = None      # {"hits":{}, "near":{}, "scores":{}, "suppressed":n, "started_at":t}
         # --- 排练录制 ---
         self._rehearsing = False
@@ -250,6 +251,8 @@ class PresentationManager:
             with self._lock:
                 self._merged = []
                 self._timeline_revision += 1
+                self._near_miss = None
+                self._auto_confirm_from = None
         return ok, msg
 
     def save_script_bulk(self, segments):
@@ -270,6 +273,8 @@ class PresentationManager:
             with self._lock:
                 self._merged = []
                 self._timeline_revision += 1
+                self._near_miss = None
+                self._auto_confirm_from = None
         return ok, msg
 
     def _validate_script(self, segments):
@@ -312,7 +317,7 @@ class PresentationManager:
         out = dict(seg)
         out["position"] = idx
         self._near_miss = None  # 新命中覆盖旧的边际提示
-        self._near_miss_streak.pop(idx, None)
+        self._auto_confirm_from = None
         return out
 
     def start(self, username=None, position=None, window=None, forward_only=None,
@@ -350,7 +355,7 @@ class PresentationManager:
             self._deck_page = None      # 全局页码进度归零 (下方从实际页重新锚定)
             self._voice_paused = False
             self._near_miss = None
-            self._near_miss_streak = {}
+            self._auto_confirm_from = None
             self._manual_suppress_until = 0.0
             self._manual_reobserve_pending = False
             if self._dry_run:
@@ -393,7 +398,7 @@ class PresentationManager:
             self._merged = []
             self._voice_paused = False
             self._near_miss = None
-            self._near_miss_streak = {}
+            self._auto_confirm_from = None
             self._manual_suppress_until = 0.0
             self._manual_reobserve_pending = False
             self._dry_run_stats = None  # 统计随演示关闭; 报表应在关闭前经 dry_run_report 获取
@@ -412,7 +417,7 @@ class PresentationManager:
             self._timeline_revision += 1
             self._deck_page = int(merged[position]["page"])
             self._near_miss = None
-            self._near_miss_streak = {}
+            self._auto_confirm_from = None
             self._manual_suppress_until = 0.0
             self._manual_reobserve_pending = False
         return True, (f"已重同步：等待第 {position + 1} 段"
@@ -422,12 +427,16 @@ class PresentationManager:
         """导播屏一键暂停/恢复语音跟页 (IR 等其他动作不受影响)。"""
         with self._lock:
             self._voice_paused = bool(paused)
+            if paused:
+                self._final_seq += 1
+                self._auto_confirm_from = None
         return True, "语音跟页已暂停" if paused else "语音跟页已恢复"
 
     def can_commit_hit(self, idx: int, seg=None) -> bool:
         with self._lock:
             if seg is not None and (
                     seg.get("timeline_revision", self._timeline_revision) != self._timeline_revision
+                    or (seg.get("auto_confirmed") and seg.get("confirmation_seq") != self._final_seq)
                     or not self._page_in_window(seg["page"], self._deck_page, self._window)):
                 return False
             return (self._active and idx > self._progress and not self._voice_paused
@@ -456,9 +465,11 @@ class PresentationManager:
             if not nm or time.time() - nm["ts"] > NEAR_MISS_TTL_S:
                 return None
             pos = nm["position"]
+            revision = self._timeline_revision
         merged = self._get_merged_cached()
         with self._lock:
-            if not self._active or pos <= self._progress:
+            if (not self._active or pos <= self._progress or self._near_miss is not nm
+                    or revision != self._timeline_revision or time.time() - nm["ts"] > NEAR_MISS_TTL_S):
                 return None
             if not (0 <= pos < len(merged)):
                 return None
@@ -469,7 +480,7 @@ class PresentationManager:
                     self._near_miss = None
                 return None
             seg = (self._commit_hit_locked(pos, merged[pos]) if commit
-                   else dict(merged[pos], position=pos))
+                   else dict(merged[pos], position=pos, timeline_revision=revision))
         logger.info(f"[演示] 边际命中人工确认: 段{pos + 1} "
                     f"「{seg['anchor'][:16]}…」score={nm['score']:.2f} "
                     f"-> 第{seg['page']}页第{seg.get('click', 0)}步")
@@ -513,6 +524,8 @@ class PresentationManager:
             last_matched = self._last_matched
             speaker = self._pres_speaker
             near_miss = dict(self._near_miss) if self._near_miss else None
+            if near_miss:
+                near_miss["score"] = round(near_miss["score"], 3)
             rehearsal = {
                 "active": self._rehearsing,
                 "elapsed_s": round(time.time() - self._rehearsal_started_at, 1)
@@ -602,6 +615,8 @@ class PresentationManager:
         with self._lock:
             self._merged = []
             self._timeline_revision += 1
+            self._near_miss = None
+            self._auto_confirm_from = None
         merged = self._get_merged_cached()
         actual = None
         try:
@@ -623,7 +638,7 @@ class PresentationManager:
                 # 其余全部复活——编辑后的新关键词立即按当前页规则可用
                 self._progress = self._last_segment_before(page)
             self._near_miss = None
-            self._near_miss_streak = {}
+            self._auto_confirm_from = None
             self._manual_suppress_until = 0.0
             self._manual_reobserve_pending = False
             self._drift_ticks = 0
@@ -636,6 +651,12 @@ class PresentationManager:
 
     def on_manual_jump(self, page=None, suppress_s=2.5):
         """Adopt observed manual navigation; suppress voice while awaiting a report."""
+        with self._lock:
+            # 即使回读仍停在同一页，人工操作也打断先前的连续断句。
+            self._final_seq += 1
+            self._auto_confirm_from = None
+            if page is None:
+                self._manual_suppress_until = time.monotonic() + suppress_s
         observed = None
         if page is None:
             try:
@@ -677,6 +698,9 @@ class PresentationManager:
     def _adopt_page_locked(self, page):
         previous = self._deck_page
         self._deck_page = page
+        if page != previous:
+            self._final_seq += 1
+            self._auto_confirm_from = None
         if self._manual_reobserve_pending and page != previous:
             self._manual_reobserve_pending = False
             self._manual_suppress_until = 0.0
@@ -686,7 +710,6 @@ class PresentationManager:
             self._last_matched = None
             self._pres_speaker = None
             self._near_miss = None
-            self._near_miss_streak.clear()
             logger.info(f"[演示] 实际页从第{previous}页回到第{page}页，重新等待该页及后续锚点")
         else:
             self._skip_segments_behind(page)
@@ -949,6 +972,9 @@ class PresentationManager:
         Returns:
             (matched: bool, segment: dict|None)  segment 含 anchor/page/click/position
         """
+        text_n = _normalize(text)
+        if not text_n:
+            return False, None
         with self._lock:
             if not self._active:
                 return False, None
@@ -960,11 +986,11 @@ class PresentationManager:
             deck = self._deck_page
             waiting_idx = self._progress + 1
             revision = self._timeline_revision
-            stats = self._dry_run_stats
+            self._final_seq += 1
+            final_seq = self._final_seq
 
         segs = self._get_merged_cached()
-        text_n = _normalize(text)
-        if not text_n or not segs:
+        if not segs:
             return False, None
 
         best = None  # (score, seg_with_pos)
@@ -1023,43 +1049,42 @@ class PresentationManager:
                 best = (score, seg_hit)
 
         if best is None:
-            # 边际命中: 等待段得分落在阈值下方 NEAR_MISS_BAND 内 -> 上报导播屏;
-            # 同一段连续两次边际且分数不降 -> 自动确认视为命中 (省导播手点确认)
-            if waiting_idx in scored:
-                wseg = segs[waiting_idx] if 0 <= waiting_idx < len(segs) else None
-                wth = float(wseg.get("threshold", DEFAULT_THRESHOLD)) if wseg else None
+            if blocked_match is None and waiting_idx in scored:
+                wseg = segs[waiting_idx]
+                wth = float(wseg.get("threshold", DEFAULT_THRESHOLD))
                 wscore = scored[waiting_idx]
-                if short_near:
+                if short_near or wth - NEAR_MISS_BAND <= wscore < wth:
+                    if not short_near:
+                        # 含否定前缀的残缺词也不能作为连续两句的依据。
+                        blocks = SequenceMatcher(None, text_n, _normalize(wseg["anchor"])).get_matching_blocks()
+                        if negation_before(text_n[:blocks[0].a]):
+                            return False, None
                     with self._lock:
-                        if revision == self._timeline_revision and waiting_idx == self._progress + 1:
-                            self._near_miss = {
-                                "position": waiting_idx, "anchor": wseg["anchor"],
-                                "page": int(wseg["page"]), "click": int(wseg.get("click", 0)),
-                                "score": 0.75, "ts": time.time(),
-                            }
-                            if stats is not None:
-                                stats["near"][waiting_idx] = stats["near"].get(waiting_idx, 0) + 1
-                    logger.info("[演示] 待翻第%d页「%s」有近音转写，等待人工确认或完整关键词",
-                                wseg["page"], wseg["anchor"])
-                elif wseg and wth is not None and (wth - NEAR_MISS_BAND) <= wscore < wth:
-                    prev_score = self._near_miss_streak.get(waiting_idx)
-                    if prev_score is not None and wscore >= prev_score:
-                        # 连续第二次且分数不降: 判定说话人确实在念这段
-                        seg_hit = dict(wseg)
-                        seg_hit["position"] = waiting_idx
-                        seg_hit["auto_confirmed"] = True
-                        best = (wth, seg_hit)  # 落入下方正常命中处理
-                    else:
-                        with self._lock:
-                            self._near_miss = {"position": waiting_idx,
-                                               "anchor": wseg["anchor"],
-                                               "page": int(wseg["page"]),
-                                               "click": int(wseg.get("click", 0)),
-                                               "score": round(wscore, 3),
-                                               "ts": time.time()}
-                        if stats is not None:
+                        if (not self._active or self._voice_paused or revision != self._timeline_revision
+                                or final_seq != self._final_seq or waiting_idx != self._progress + 1
+                                or deck != self._deck_page or window != self._window
+                                or (not self._dry_run and time.monotonic() < self._manual_suppress_until)):
+                            return False, None
+                        previous = self._near_miss
+                        now = time.time()
+                        if (not short_near and self._auto_confirm_from == (revision, final_seq - 1)
+                                and previous and previous["position"] == waiting_idx
+                                and 0 <= now - previous["ts"] <= NEAR_MISS_TTL_S
+                                and wscore >= previous["score"]):
+                            best = (wth, dict(wseg, position=waiting_idx, auto_confirmed=True,
+                                             confirmation_seq=final_seq))
+                        self._near_miss = {
+                            "position": waiting_idx, "anchor": wseg["anchor"],
+                            "page": int(wseg["page"]), "click": int(wseg.get("click", 0)),
+                            "score": 0.75 if short_near else wscore, "ts": now,
+                        }
+                        self._auto_confirm_from = None if short_near else (revision, final_seq)
+                        stats = self._dry_run_stats
+                        if stats is not None and best is None:
                             stats["near"][waiting_idx] = stats["near"].get(waiting_idx, 0) + 1
-                    self._near_miss_streak[waiting_idx] = wscore
+                    if short_near:
+                        logger.info("[演示] 待翻第%d页「%s」有近音转写，等待人工确认或完整关键词",
+                                    wseg["page"], wseg["anchor"])
             if best is None:
                 if blocked_match:
                     logger.info("[演示] 锚点完整出现但目标页超出窗口: 段%d 第%d页，当前第%d页，窗口%d页",
@@ -1070,6 +1095,7 @@ class PresentationManager:
         with self._lock:
             if (not self._active or self._voice_paused or revision != self._timeline_revision
                     or seg["position"] <= self._progress
+                    or (seg.get("auto_confirmed") and final_seq != self._final_seq)
                     or (not self._dry_run and time.monotonic() < self._manual_suppress_until)
                     or not self._page_in_window(seg["page"], self._deck_page, self._window)):
                 return False, None

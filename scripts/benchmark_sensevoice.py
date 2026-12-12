@@ -50,8 +50,6 @@ def load_engine(backend):
     providers = engine.asr_model.encoder.session.get_providers()
     if providers[0] != expected_provider:
         raise SystemExit(f"Benchmark expected {expected_provider}, got {providers}")
-    # Keep the same CUDA provider when a slow run is the phenomenon under study.
-    engine._int8_fallback_unavailable = True
     return engine, providers
 
 

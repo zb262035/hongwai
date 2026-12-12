@@ -2,7 +2,7 @@
 """ASR 引擎：模型装载/切换/转写的唯一实现 (从 listen_manager 提取)。
 
 ListenManager 通过 facade 属性与方法委托使用本引擎, 对外契约不变。
-SenseVoice 默认尝试 CUDA FP32，连续慢推理时可切到本地 INT8 CPU。
+SenseVoice 默认尝试 CUDA FP32，慢推理只记录耗时，不切换模型。
 """
 import logging
 import os
@@ -18,9 +18,6 @@ from app.config import (
 
 logger = logging.getLogger(__name__)
 
-_SLOW_ENCODER_MS = 250
-_SLOW_ENCODER_STREAK = 4
-_MAX_TIMED_UTTERANCE_S = 8
 
 # Lazy imports (重库延后到首次实例化)
 torch = None
@@ -118,8 +115,6 @@ class ASREngine:
         self.vosk_recognizer = None
 
         self._model_loaded = {}
-        self._slow_cuda_runs = 0
-        self._int8_fallback_unavailable = False
         # 手动卸载状态：卸载后切换模型/识别都不自动加载，
         # 只有显式 load（装载按钮/注册动作）才恢复
         self._manual_unloaded = False
@@ -192,8 +187,6 @@ class ASREngine:
                 if old != model_id:
                     # 切换时卸载旧模型：Vosk 全量 ~1.5GB 内存 / ONNX 会话占显存
                     self._unload_asr_family(old)
-                self._slow_cuda_runs = 0
-                self._int8_fallback_unavailable = False
                 self.current_model = model_id
             try:
                 from app import storage as _storage
@@ -228,8 +221,6 @@ class ASREngine:
     def _unload_asr_family(self, model_id):
         """Free memory of one ASR model family (None = all)."""
         if model_id in (None, "sensevoice", "sensevoice-int8"):
-            self._slow_cuda_runs = 0
-            self._int8_fallback_unavailable = False
             self.asr_model = None
             self.asr_frontend = None
             self._sensevoice_loaded_at = None
@@ -357,31 +348,11 @@ class ASREngine:
         started = time.perf_counter()
         with self._model_lock:
             acquired = time.perf_counter()
-            if self.current_model == "sensevoice" and self._slow_cuda_runs >= _SLOW_ENCODER_STREAK:
-                self._fallback_slow_cuda()
             if self.current_model in ("sensevoice", "sensevoice-int8"):
                 return self._transcribe_sensevoice(audio_bytes, waveform, started=started, acquired=acquired)
             if self.current_model == "vosk":
                 return self._transcribe_vosk(audio_bytes, waveform)
         return ""
-
-    def _fallback_slow_cuda(self):
-        self._slow_cuda_runs = 0
-        if not os.path.isfile(os.path.join(SENSEVOICE_MODEL_DIR, SENSEVOICE_INT8_ENCODER)):
-            self._int8_fallback_unavailable = True
-            logger.warning("SenseVoice CUDA 持续耗时较高，本地缺少 INT8 CPU 编码器")
-            return
-        self.current_model = "sensevoice-int8"
-        self._load_sensevoice_model()
-        if self._model_loaded.get("sensevoice-int8"):
-            self._model_loaded.pop("sensevoice", None)
-            logger.warning("SenseVoice CUDA 连续 %d 句编码解码超过 %dms，本次运行改用 INT8 CPU",
-                           _SLOW_ENCODER_STREAK, _SLOW_ENCODER_MS)
-        else:
-            # 加载失败时旧前端和会话仍有效，当前运行只尝试一次。
-            self.current_model = "sensevoice"
-            self._int8_fallback_unavailable = True
-            logger.warning("SenseVoice INT8 CPU 加载失败，继续使用已加载的 CUDA 会话")
 
     def _transcribe_sensevoice(self, audio_bytes, waveform, *, started, acquired):
         if not (self.asr_model and self.asr_frontend):
@@ -414,16 +385,6 @@ class ASREngine:
                     utterance_s, len(feats), (acquired - started) * 1000, (begin - acquired) * 1000,
                     (encoder_start - begin) * 1000, encoder_ms, total_ms,
                 )
-            if (self.current_model == "sensevoice" and not self._int8_fallback_unavailable
-                    and provider == "CUDAExecutionProvider"
-                    and 0 < utterance_s <= _MAX_TIMED_UTTERANCE_S):
-                if encoder_ms >= _SLOW_ENCODER_MS:
-                    self._slow_cuda_runs += 1
-                    logger.info("SenseVoice CUDA 慢推理: %.2fs/%d帧，前端 %.0fms，编码解码 %.0fms，连续 %d/%d",
-                                utterance_s, len(feats), (encoder_start - begin) * 1000, encoder_ms,
-                                self._slow_cuda_runs, _SLOW_ENCODER_STREAK)
-                else:
-                    self._slow_cuda_runs = 0
             if isinstance(result, str):
                 text = result
             elif isinstance(result, (list, tuple)) and len(result) > 0:

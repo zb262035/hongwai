@@ -183,6 +183,11 @@ class ListenManager:
             controller = getattr(self, '_speaker_video_controller', None)
             if controller is not None:
                 controller.observe_fence(fence)
+        presentation = getattr(self, '_presentation_manager', None)
+        generation = (fence or {}).get('target_generations', {}).get('presentation')
+        if (presentation is not None and type(generation) is int
+                and fence.get('boot_epoch') and (_stop is None or not _stop.is_set())):
+            presentation.on_director_generation(fence['boot_epoch'], generation)
         return deepcopy(fence)
 
     def _watch_control_changes(self, client, stop, wake):

@@ -322,7 +322,7 @@ class ProgressTests(unittest.TestCase):
 
         def observation(page, seq):
             return dict(connected=True, backend='native', deck_id='demo', connection_epoch=1,
-                        page=page, obs_seq=seq)
+                        page=page, step=0, obs_seq=seq)
 
         self.assertTrue(p.sync_from_observation(observation(1, 1)))
         opening = p.handle_live_text('我们专注手语翻译', commit=False)

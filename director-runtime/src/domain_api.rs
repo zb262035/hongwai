@@ -484,7 +484,11 @@ impl DirectorApp {
                 p.action_id=None; // IDs are allocated only by the authority.
                 self.execute(p)
             }
-            ("GET","/api/observations/presentation")=>Ok(self.presentation_hook.observation()),
+            ("GET","/api/observations/presentation")=>{
+                let mut observed = self.presentation_hook.observation();
+                observed["boot_epoch"] = json!(self.authority.boot_epoch());
+                Ok(observed)
+            },
             _=>self.dynamic(req,&v),
         }
     }

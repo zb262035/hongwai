@@ -172,7 +172,9 @@ class DualServicePresentationSync(unittest.TestCase):
 
         self.assertEqual(self.post('/api/presentation/goto', {'page': 1})['status'], 'completed')
         manager._poll_once()
-        self.assertEqual((manager._deck_page, manager._progress), (1, -1))
+        # The opening at (1, 0) has been reached. Only later steps rearm.
+        self.assertEqual((manager._deck_page, manager._progress), (1, 0))
+        self.assertIsNone(manager.handle_live_text(SEGMENTS[0]['anchor'], commit=False))
         self.assertFalse(manager.sync_from_observation(old_page))
         self.arm()
         listener.refresh_fence_cache()

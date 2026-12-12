@@ -172,7 +172,7 @@ class PresentationManager:
     """演示模式状态机与锚点匹配。PPT 执行由 ListenManager 调用 PPTManager 完成。"""
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._active = False
         self._active_user = None   # 兼容保留(仅状态展示用), 匹配不区分说话人
         self._progress = -1        # 合并时间线指针，确认回翻后以实际页重锚
@@ -180,7 +180,7 @@ class PresentationManager:
         self._pres_speaker = None  # 最近命中段的归属角色 (仅展示)
         self._deck_page = None     # 全局进度 = PPT 实际页码 (跳页立即更新, 人工翻页经漂移确认后采纳)
         self._window = DEFAULT_FORWARD_WINDOW
-        self._forward_only = True  # 进度只向前, 永不回退 (不可回退是硬语义)
+        self._forward_only = True  # 语音只向前，确认的人工回退可以重新启用后续段
         self._max_step = 1         # 兼容保留: 前进窗口已把每次命中限制在前方 window 页内
         self._merged = []          # 合并时间线快照: 全部用户的段按页码排序
         self._last_matched = None   # 最近命中的锚点文本
@@ -207,11 +207,34 @@ class PresentationManager:
         self._reset_observation_tracking()
 
     def _reset_observation_tracking(self):
+        self._deck_step = None
+        self._waiting_for_step = False
+        self._last_boot_epoch = None
+        self._drift_ticks = 0
+        self._drift_page = None
         self._last_obs_seq = None
         self._last_connection_epoch = None
         self._last_obs_backend = None
         self._last_obs_deck_id = None
         self._director_unreachable = False
+
+    def _invalidate_timeline_locked(self):
+        self._timeline_revision += 1
+        self._final_seq += 1
+        self._near_miss = self._auto_confirm_from = None
+        self._last_matched = self._pres_speaker = None
+
+    def on_director_generation(self, boot_epoch, generation):
+        """Invalidate pending speech immediately. Only an observation may rewind progress."""
+        with self._lock:
+            key = (boot_epoch, generation)
+            prior = getattr(self, '_director_generation', None)
+            self._director_generation = key
+            if prior is not None and prior != key:
+                self._invalidate_timeline_locked()
+                if prior[0] != boot_epoch:
+                    self._reset_observation_tracking()
+            self._last_boot_epoch = boot_epoch
 
     def sync_from_observation(self, obs: dict) -> bool:
         with self._lock:
@@ -219,7 +242,7 @@ class PresentationManager:
             if not self._record_observation_locked(obs):
                 return False
             if self._active and not self._dry_run:
-                self._adopt_page_locked(obs["page"])
+                self._adopt_page_locked(obs["page"], obs.get("step"))
             return True
 
     def _record_observation_locked(self, obs):
@@ -229,12 +252,26 @@ class PresentationManager:
         if type(page) is not int or page < 1:
             return False
         epoch, seq = obs.get("connection_epoch"), obs.get("obs_seq")
+        if obs.get("boot_epoch") and self._last_boot_epoch and obs["boot_epoch"] != self._last_boot_epoch:
+            return False
+        if type(epoch) is int and type(self._last_connection_epoch) is int and epoch < self._last_connection_epoch:
+            return False
+        if ((epoch is not None and type(epoch) is not int)
+                or (seq is not None and type(seq) is not int)):
+            return False
         if epoch == self._last_connection_epoch:
             if seq is not None and self._last_obs_seq is not None and seq <= self._last_obs_seq:
                 return False
             if (seq is None and obs.get("backend") == self._last_obs_backend
                     and obs.get("deck_id") == self._last_obs_deck_id):
                 return False
+        identity = (obs.get("backend"), obs.get("deck_id"))
+        if ((self._last_obs_backend is not None or self._last_obs_deck_id is not None)
+                and identity != (self._last_obs_backend, self._last_obs_deck_id)):
+            self._invalidate_timeline_locked()
+            self._deck_page = self._deck_step = None
+            self._progress = -1
+            self._waiting_for_step = False
         self._last_obs_seq, self._last_connection_epoch = seq, epoch
         self._last_obs_backend = obs.get("backend")
         self._last_obs_deck_id = obs.get("deck_id")
@@ -263,12 +300,13 @@ class PresentationManager:
     def _get_merged_cached(self):
         """匹配热路径取合并时间线: 流式增量 ~100ms 一次、逐句 pass-2 各一次,
         缓存免去每次 SQLite 查询; 保存脚本与开停演示时失效。"""
-        if not self._merged:
-            merged = storage.get_presentation_segments()
-            merged.sort(key=lambda s: (int(s["page"]), s.get("username", ""),
-                                       int(s.get("position", 0))))
-            self._merged = merged
-        return self._merged
+        with self._lock:
+            if not self._merged:
+                merged = storage.get_presentation_segments()
+                merged.sort(key=lambda s: (int(s["page"]), int(s.get("click") or 0),
+                                           s.get("username", ""), int(s.get("position", 0))))
+                self._merged = merged
+            return self._merged
 
     # --- 脚本管理 ---
 
@@ -359,6 +397,7 @@ class PresentationManager:
         self._pres_speaker = seg.get("username") or self._pres_speaker
         self._last_matched = seg["anchor"]
         self._deck_page = int(seg["page"])  # 页码驱动: 命中即前进到锚点页
+        self._deck_step = int(seg.get("click") or 0)
         out = dict(seg)
         out["position"] = idx
         self._near_miss = None  # 新命中覆盖旧的边际提示
@@ -372,7 +411,7 @@ class PresentationManager:
         匹配只认关键词、不区分说话人 (username 仅作展示, 可传 None)。
         window: 前进窗口页数(默认沿用上次设置, 初始 2)——目标页须在当前
                 实际页前方 0~window 页内; 0=不限页(仍只向前)。
-        forward_only: 进度只向前, 永不回退 (当前恒为硬语义)。
+        forward_only: 语音不触发回退。由实际页和动画步确认人工回退。
         dry_run: True=排练评分模式(匹配记分, 不实际跳转)。
         max_step: 兼容保留 (前进窗口已限制单次步幅)。
         """
@@ -417,7 +456,8 @@ class PresentationManager:
             if actual:
                 with self._lock:
                     self._deck_page = int(actual[0])
-                    self._skip_segments_behind(int(actual[0]))
+                    self._deck_step = actual[1]
+                    self._skip_segments_behind(int(actual[0]), self._deck_step)
                     if self._progress >= 0:
                         logger.info(f"[演示] 起始进度: 实际页 {actual[0]}, "
                                     f"前 {self._progress + 1} 段标记跳过")
@@ -461,6 +501,8 @@ class PresentationManager:
             self._progress = position - 1
             self._timeline_revision += 1
             self._deck_page = int(merged[position]["page"])
+            self._deck_step = None
+            self._waiting_for_step = False
             self._near_miss = None
             self._auto_confirm_from = None
             self._manual_suppress_until = 0.0
@@ -484,22 +526,31 @@ class PresentationManager:
                     or (seg.get("auto_confirmed") and seg.get("confirmation_seq") != self._final_seq)
                     or not self._page_in_window(seg["page"], self._deck_page, self._window)):
                 return False
-            return (self._active and idx > self._progress and not self._voice_paused
+            return (self._active and idx > self._progress and not self._voice_paused and not self._waiting_for_step
                     and (self._dry_run or time.monotonic() >= self._manual_suppress_until))
 
     def commit_hit(self, idx: int, seg: dict, *, observation=None) -> dict | None:
         with self._lock:
-            if (not self._active or idx <= self._progress
+            if (not self._active or idx <= self._progress or self._waiting_for_step
+                    or (seg.get("auto_confirmed") and seg.get("confirmation_seq") != self._final_seq)
                     or seg.get("timeline_revision", self._timeline_revision) != self._timeline_revision):
                 return None
-            if observation and observation.get("page") == seg["page"]:
-                # 锚点回执的版本也进入高水位，迟到的旧观测不能触发错误回翻。
-                if (observation.get("connection_epoch") == self._last_connection_epoch
-                        and type(observation.get("obs_seq")) is int and self._last_obs_seq is not None
-                        and observation["obs_seq"] < self._last_obs_seq
-                        and self._deck_page != seg["page"]):
+            if observation and observation.get("page") is not None:
+                if observation["page"] != seg["page"] or (
+                        observation.get("step") is not None and observation["step"] != int(seg.get("click") or 0)):
                     return None
-                self._record_observation_locked(observation)
+                # 锚点回执的版本也进入高水位，迟到的旧观测不能触发错误回翻。
+                revision = self._timeline_revision
+                if not self._record_observation_locked(observation):
+                    # Poller and receipt may carry the very same observation.
+                    if (not observation.get("connected") or self._last_obs_seq is None
+                            or observation.get("obs_seq") != self._last_obs_seq
+                            or observation.get("connection_epoch") != self._last_connection_epoch
+                            or self._deck_page != seg["page"]
+                            or self._deck_step != observation.get("step")):
+                        return None
+                if self._timeline_revision != revision:
+                    return None
             return dict(self._commit_hit_locked(idx, seg))
 
     def confirm_near_miss(self, commit: bool = True):
@@ -566,6 +617,9 @@ class PresentationManager:
         with self._lock:
             progress = self._progress
             deck_page = self._deck_page
+            deck_step = self._deck_step
+            revision = self._timeline_revision
+            waiting_for_step = self._waiting_for_step
             last_matched = self._last_matched
             speaker = self._pres_speaker
             near_miss = dict(self._near_miss) if self._near_miss else None
@@ -616,7 +670,7 @@ class PresentationManager:
             if deck_page is not None:
                 nxt = next((s for s in pending
                             if s["page"] > deck_page
-                            or (s["page"] == deck_page and s.get("click", 0) > 0)), None)
+                            or (s["page"] == deck_page and s.get("click", 0) > (deck_step or 0))), None)
                 if nxt is None:
                     nxt = next((s for s in pending if s["page"] >= deck_page), None)
             if nxt is None and deck_page is None:
@@ -633,7 +687,9 @@ class PresentationManager:
             "max_step": self._max_step,
             "display_page": deck_page,
             "current_page": deck_page,
-            "current_click": 0,
+            "current_click": deck_step,
+            "timeline_revision": revision,
+            "waiting_for_step": waiting_for_step,
             "deck_page": deck_page,                  # 全局进度 = PPT 实际页码
             "next_up": next_up,                      # 下一个待说关键字 (+角色/页码)
             "total": len(merged),
@@ -670,7 +726,7 @@ class PresentationManager:
                 obs = router.get_status()
                 self.sync_from_observation(obs)
                 if obs.get("connected") and self._deck_page is not None:
-                    actual = (self._deck_page,)
+                    actual = (self._deck_page, self._deck_step)
             else:
                 actual = self._actual_state()
         except Exception:
@@ -679,9 +735,10 @@ class PresentationManager:
             if actual:
                 page = int(actual[0])
                 self._deck_page = page
+                self._deck_step = actual[1]
                 # 以页码重导进度 (可前进也可回退): 当前页之前的段视为已跳过,
                 # 其余全部复活——编辑后的新关键词立即按当前页规则可用
-                self._progress = self._last_segment_before(page)
+                self._progress = self._last_segment_before(page, self._deck_step)
             self._near_miss = None
             self._auto_confirm_from = None
             self._manual_suppress_until = 0.0
@@ -710,9 +767,11 @@ class PresentationManager:
                 logger.debug("Manual page observation failed", exc_info=True)
         with self._lock:
             obs_page = int(observed[0]) if observed and observed[0] else None
-            if page is not None or (obs_page is not None and obs_page != self._deck_page):
+            obs_step = observed[1] if observed else None
+            if page is not None or (obs_page is not None and (obs_page != self._deck_page or
+                    (self._deck_step is not None and obs_step is not None and obs_step != self._deck_step))):
                 page = int(page) if page is not None else obs_page
-                self._adopt_page_locked(page)
+                self._adopt_page_locked(page, obs_step)
                 self._manual_suppress_until = 0.0
                 self._manual_reobserve_pending = False
             else:
@@ -721,43 +780,51 @@ class PresentationManager:
             self._drift_ticks = 0
             self._drift_page = None
 
-    def _skip_segments_behind(self, page):
+    def _skip_segments_behind(self, page, step=None):
         """人工翻到 page 页后, 页码 < page 的未命中段视为已被跳过:
         合并时间线指针推进到其中最后一个 (待讲提示/进度条不再等待旧词)。
         调用方需持有 self._lock。"""
-        last = self._last_segment_before(page)
+        last = self._last_segment_before(page, step)
         if last > self._progress:
             logger.info(f"[演示] 翻页跳过第 {self._progress + 2}~{last + 1} 段 (实际页已到 {page})")
             self._progress = last
 
-    def _last_segment_before(self, page):
+    def _last_segment_before(self, page, step=None, *, inclusive=False):
         merged = self._get_merged_cached()
         last = -1
         for i, s in enumerate(merged):
-            if int(s["page"]) < page:
+            position = (int(s["page"]), int(s.get("click") or 0))
+            if position < (page, step or 0) or (inclusive and position == (page, step)):
                 last = i
             else:
                 break
         return last
 
-    def _adopt_page_locked(self, page):
+    def _adopt_page_locked(self, page, step=None):
         previous = self._deck_page
-        self._deck_page = page
-        if page != previous:
+        previous_step = self._deck_step
+        step = step if type(step) is int and step >= 0 else None
+        if step is None and previous is not None and (
+                page < previous or (page == previous and (previous_step or 0) > 0)):
+            if not self._waiting_for_step:
+                self._invalidate_timeline_locked()
+            self._waiting_for_step = True
+            return
+        self._waiting_for_step = False
+        self._deck_page, self._deck_step = page, step
+        moved = page != previous or (previous_step is not None and step != previous_step)
+        if moved:
             self._final_seq += 1
             self._auto_confirm_from = None
-        if self._manual_reobserve_pending and page != previous:
+        if self._manual_reobserve_pending and moved:
             self._manual_reobserve_pending = False
             self._manual_suppress_until = 0.0
-        if previous is not None and page < previous:
-            self._progress = self._last_segment_before(page)
-            self._timeline_revision += 1
-            self._last_matched = None
-            self._pres_speaker = None
-            self._near_miss = None
-            logger.info(f"[演示] 实际页从第{previous}页回到第{page}页，重新等待该页及后续锚点")
+        if previous is not None and step is not None and (page, step) < (previous, previous_step or 0):
+            self._progress = self._last_segment_before(page, step, inclusive=True)
+            self._invalidate_timeline_locked()
+            logger.info("[演示] 确认回到第%d页第%d步，重新等待此位置之后的锚点", page, step)
         else:
-            self._skip_segments_behind(page)
+            self._skip_segments_behind(page, step)
 
     # --- 后台轮询: 翻页事件捕获 + 物理翻页漂移对齐 ---
 
@@ -775,7 +842,8 @@ class PresentationManager:
         st = router.get_status(probe_native=probe_com)
         if st.get('running') and st.get('current_slide'):
             try:
-                return int(st['current_slide']), int(st.get('click_index') or 0)
+                step = st.get('click_index')
+                return int(st['current_slide']), step if type(step) is int and step >= 0 else None
             except (TypeError, ValueError):
                 pass
         return None
@@ -815,11 +883,11 @@ class PresentationManager:
             # 过滤"语音刚跳转、实际页还没更新"的瞬态)
             if self._active and not self._dry_run:
                 ref = self._deck_page
-                if page != ref:
-                    if getattr(self, "_drift_page", None) == page:
+                if (page, step) != (ref, self._deck_step) or self._waiting_for_step:
+                    if getattr(self, "_drift_page", None) == (page, step):
                         self._drift_ticks = getattr(self, "_drift_ticks", 0) + 1
                     else:
-                        self._drift_page = page
+                        self._drift_page = (page, step)
                         self._drift_ticks = 1
                     if self._manual_reobserve_pending or self._drift_ticks >= DRIFT_CONFIRM_TICKS:
                         self._manual_reobserve_pending = False
@@ -827,7 +895,7 @@ class PresentationManager:
                         logger.info(f"[演示] 实际页 第{page}页 与进度 "
                                     f"{ref if ref is not None else '未锚定'} 不一致, "
                                     f"采纳为全局页码进度")
-                        self._adopt_page_locked(page)
+                        self._adopt_page_locked(page, step)
                         self._drift_ticks = 0
                         self._drift_page = None
                 else:
@@ -961,7 +1029,7 @@ class PresentationManager:
         Returns: 命中段 dict (含 position, live=True) 或 None。
         """
         with self._lock:
-            if not self._active or self._voice_paused or self._dry_run:
+            if not self._active or self._voice_paused or self._dry_run or self._waiting_for_step:
                 return None
             if not self._dry_run and time.monotonic() < self._manual_suppress_until:
                 return None
@@ -1023,7 +1091,7 @@ class PresentationManager:
         with self._lock:
             if not self._active:
                 return False, None
-            if self._voice_paused:
+            if self._voice_paused or self._waiting_for_step:
                 return False, None  # 导播屏暂停语音跟页
             if not self._dry_run and time.monotonic() < self._manual_suppress_until:
                 return False, None

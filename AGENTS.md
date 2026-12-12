@@ -7,7 +7,8 @@
 - Manual and voice presentation actions must use the single PresentationRouter registered in main and routes. Select a backend explicitly; never silently fail over. Native deck identity and HTML ACK are still P2 work.
 - Both app entry points require ControlAccessMiddleware, including WebSockets. Do not log control tokens or put them in URLs.
 - Offline regressions: `python -m unittest discover -s tests/unit -v` and `python tests/diagnostic/test_ppt_logic.py`. These do not establish real hardware acceptance.
-- Follow docs/CONSTRUCTION.md and preserve the keyword-only timeline behavior.
+- Follow docs/CONSTRUCTION.md and preserve the keyword-only timeline behavior. HOTKEY_V1 sorts all roles by (page, animation step). Only a confirmed rewind reactivates later positions. Discard matches from an earlier timeline revision.
+- Windows sender hotkeys are opt-in local RegisterHotKey bindings. See docs/contracts/HOTKEY_V1.md. Paired senders can request TV2 selection, TV3 steps and pause/resume automatic actions over pinned TLS. Never relay raw input or expand the LAN surface to the operator console.
 - Video direction and product boundary: follow docs/p0/VIDEO_PIPELINE.md. Windows/macOS senders capture their screens; this Windows host receives/decodes, composes/switches and outputs independent windows through its HDMI/DP to TVs. Never confuse remote display IDs with local physical output targets. No sender keyboard/mouse control or unrelated remote-administration functions in the final product. Full upstream clients are diagnostic references only.
 
 

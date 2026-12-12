@@ -889,6 +889,7 @@ class ListenManager:
             enabled=bleed_enabled,
             window_ms=bleed_window_ms,
             snr_margin_db=float(bleed_cfg.get('snr_margin_db', 6.0)),
+            turn_taking=self._presentation_turn_taking(),
         )
         if suppressed:
             self.log(f"[防串音] 抑制浏览器轨 {browser_track.track_id} (SNR {seg_snr:.1f}dB, 低于主轨 {winner} {margin:.1f}dB)")
@@ -1943,6 +1944,10 @@ class ListenManager:
 
         return on_chunk, reset_turn
 
+    def _presentation_turn_taking(self):
+        manager = getattr(self, '_presentation_manager', None)
+        return bool(manager and manager.active)
+
     def _do_start_server_listen(self):
         from app import storage as _storage
         from app.audio_tracks import DEFAULT_TRACK_ADAPTER_REGISTRY, MultiTrackAudioHub
@@ -1994,6 +1999,7 @@ class ListenManager:
             on_log=self.log,
             max_duration_s=VAD_MAX_SPEECH_MS / 1000.0,
             peer_active_provider=lambda: bool(getattr(self, 'browser_listening', False)),
+            turn_taking_provider=self._presentation_turn_taking,
         )
         ok, msg = hub.start(tracks)
         if not ok:

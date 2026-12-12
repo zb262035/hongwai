@@ -11,6 +11,7 @@ from app.audio_tracks import (
     AudioTrackConfig,
     BrowserTrackAdapter,
     CrossTrackBleedArbiter,
+    MultiTrackAudioHub,
     DEFAULT_TRACK_ADAPTER_REGISTRY,
     SoundDeviceTrackAdapter,
     TrackAdapter,
@@ -153,6 +154,53 @@ class ChannelAndResampleTests(unittest.TestCase):
 
 
 class CrossTrackBleedArbiterTests(unittest.TestCase):
+    def test_four_turns_keep_primary_and_reject_copies(self):
+        arb = CrossTrackBleedArbiter()
+        tracks = 'abcd'
+        for track in tracks:
+            for i in range(10):
+                arb.record_frame(track, 1 + i / 10, .001, False)
+        for turn, speaker in enumerate(tracks):
+            start = 2 + turn * .5
+            for i in range(5):
+                for index, track in enumerate(tracks):
+                    arb.record_frame(track, start + .06 + i / 10 + index * .01,
+                                     .2 if track == speaker else .025, True)
+            for track in tracks:
+                result = arb.should_suppress(track, start, start + .5, 28, turn_taking=True)
+                self.assertEqual(result[:2], (False, None) if track == speaker else (True, speaker))
+                self.assertFalse(arb.should_suppress(track, start, start + .5, 28,
+                                                     enabled=False, turn_taking=True)[0])
+
+    def test_quiet_handoff_excludes_pre_roll_and_one_tail_frame(self):
+        arb = CrossTrackBleedArbiter()
+        for track in ('previous', 'next'):
+            for i in range(10):
+                arb.record_frame(track, 1 + i / 10, .001, False)
+        for i in range(10):
+            arb.record_frame('next', 2.1 + i / 10, .025, True)
+            if i < 7:
+                arb.record_frame('previous', 2.1 + i / 10, .2, True)
+        self.assertTrue(arb.should_suppress('next', 2, 3, 28, turn_taking=True)[0])
+        receive = Mock()
+        hub = MultiTrackAudioHub(bleed_arbiter=arb, turn_taking_provider=lambda: True,
+                                 on_utterance=receive)
+        state = Mock(chunk_samples=1600)
+        state.config.track_id = 'next'
+        hub._emit_segment(state, np.zeros(16000), [28] * 4, .025, 3)
+        receive.assert_called_once()
+        self.assertEqual(receive.call_args.args[0].started_at, 2)
+
+    def test_batch_order_follows_end_time_only_during_presentation(self):
+        active = Mock(return_value=True)
+        hub = MultiTrackAudioHub(turn_taking_provider=active)
+        hub._emit_segment = Mock()
+        batch = [('a', 3), ('b', 2), ('c', 2)]
+        hub._emit_completed(batch.copy())
+        active.return_value = False
+        hub._emit_completed(batch.copy())
+        self.assertEqual([c.args[0] for c in hub._emit_segment.call_args_list], list('bcaabc'))
+
     def test_snr_beats_raw_gain_mismatch(self):
         arb = CrossTrackBleedArbiter()
         # Track A: quiet preamp (noise floor 0.002), strong speaker (0.04 -> ~26 dB SNR)

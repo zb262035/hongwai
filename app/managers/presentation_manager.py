@@ -20,12 +20,13 @@
 - 边际命中提示: 等待段得分落在阈值下方 0.10 内时上报, 导播屏可一键确认
 """
 import logging
+import re
 import threading
 import time
 from difflib import SequenceMatcher
 
 from app import storage
-from app.textnorm import normalize as _normalize, negation_before, to_pinyin
+from app.textnorm import NEG_DOUBLE, NEG_SINGLE, normalize as _normalize, to_pinyin
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +48,20 @@ REHEARSAL_WINDOW_PAD_S = 0.8
 NEAR_MISS_BAND = 0.10
 
 
+_PPT_NEGATIONS = NEG_DOUBLE + ('没有',) + NEG_SINGLE + ('未',)
+
+
+def _negation_suffix(prefix):
+    # “识别设备”“分别进行”中的“别”属于前一个词。
+    if prefix.endswith(('识别', '分别', '区别', '特别', '类别', '级别', '个别', '辨别', '鉴别')):
+        return ''
+    return next((word for word in _PPT_NEGATIONS if prefix.endswith(word)), '')
+
+
 def _contains_anchor(text, anchor):
     start = text.find(anchor)
     while start >= 0:
-        if not negation_before(text[:start]):
+        if not _negation_suffix(text[:start]):
             return True
         start = text.find(anchor, start + 1)
     return False
@@ -62,7 +73,7 @@ def _short_anchor_match(text, anchor):
     similar = False
     for i in range(len(text) - 3):
         word = text[i:i + 4]
-        if not all('一' <= char <= '龥' for char in word) or negation_before(text[:i]):
+        if not all('一' <= char <= '龥' for char in word) or _negation_suffix(text[:i]):
             continue
         diff = [offset for offset, (a, b) in enumerate(zip(anchor, word)) if a != b]
         if len(diff) != 1:
@@ -121,6 +132,40 @@ def _char_overlap_ratio(a: str, b: str) -> float:
         return 0.0
     sa, sb = set(a), set(b)
     return len(sa & sb) / max(1, min(len(sa), len(sb)))
+
+
+def _spoken_match_scores(text, anchor, raw_text):
+    """Keep a directly negated fragment out of both fuzzy-match channels."""
+    if not any(word in text for word in _PPT_NEGATIONS):
+        return _match_scores(text, anchor)
+
+    def negated(part):
+        # Only a literal fragment of the anchor supplies evidence of a negated phrase.
+        return any(b.size >= 2 and _negation_suffix(part[:b.a])
+                   for b in SequenceMatcher(None, part, anchor).get_matching_blocks())
+
+    if not negated(text):
+        return _match_scores(text, anchor)
+
+    best_score = best_cover = 0
+    for clause in re.split(r'[。！？；，,.!?;\n]+', raw_text):
+        part = _normalize(clause)
+        # Final ASR often drops punctuation. A repeated keyword opening can start a
+        # correction. Keep any preceding negation with the attempt that it modifies.
+        cuts = [0]
+        for occurrence in re.finditer(re.escape(anchor[:2]), part):
+            start = occurrence.start()
+            cut = start - len(_negation_suffix(part[:start]))
+            if cut > cuts[-1]:
+                cuts.append(cut)
+        cuts.append(len(part))
+        for begin, end in zip(cuts, cuts[1:]):
+            attempt = part[begin:end]
+            if attempt and not negated(attempt):
+                score, cover = _match_scores(attempt, anchor)
+                best_score = max(best_score, score)
+                best_cover = max(best_cover, cover)
+    return best_score, best_cover
 
 
 class PresentationManager:
@@ -1006,7 +1051,9 @@ class PresentationManager:
                 continue
             exact = anchor_n in text_n
             if exact and not _contains_anchor(text_n, anchor_n):
-                continue
+                if len(anchor_n) <= SUBSTRING_ONLY_MAX_LEN:
+                    continue
+                exact = False  # A later affirmative correction may still match the long anchor.
             if not self._page_in_window(seg_page, deck, window):
                 if exact and deck is not None and seg_page > deck and blocked_match is None:
                     blocked_match = (idx, seg_page)
@@ -1024,7 +1071,7 @@ class PresentationManager:
                 score = 1.0 if exact else 0.95 if homophone else 0.0
                 matched = len(anchor_n) if exact or homophone else 0
             else:
-                score, matched = _match_scores(text_n, anchor_n)
+                score, matched = (1.0, len(anchor_n)) if exact else _spoken_match_scores(text_n, anchor_n, text)
             # 统一字数预算: 可错字数 = 可漏字数 = floor(锚点字数 × (1 - 阈值))。
             # 错字通道看相似度, 漏字通道看按顺序覆盖字数, 共用同一预算 K,
             # 任一通道在预算内即命中 (漏字通道仅长锚点启用, 防短锚误触)
@@ -1054,11 +1101,6 @@ class PresentationManager:
                 wth = float(wseg.get("threshold", DEFAULT_THRESHOLD))
                 wscore = scored[waiting_idx]
                 if short_near or wth - NEAR_MISS_BAND <= wscore < wth:
-                    if not short_near:
-                        # 含否定前缀的残缺词也不能作为连续两句的依据。
-                        blocks = SequenceMatcher(None, text_n, _normalize(wseg["anchor"])).get_matching_blocks()
-                        if negation_before(text_n[:blocks[0].a]):
-                            return False, None
                     with self._lock:
                         if (not self._active or self._voice_paused or revision != self._timeline_revision
                                 or final_seq != self._final_seq or waiting_idx != self._progress + 1

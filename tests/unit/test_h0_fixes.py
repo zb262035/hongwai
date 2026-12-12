@@ -166,6 +166,35 @@ class ProgressTests(unittest.TestCase):
                 self.assertTrue(p.handle_text('自检完成')[1]['auto_confirmed'])
                 self.assertFalse(p.handle_text('自检完成')[0])
 
+    def test_negated_long_anchor_cannot_fire_via_ordered_coverage_or_similarity(self):
+        for threshold in (.65, .85, .95):
+            for phrase in ('设备还没自检完成', '设备不要自检完成', '不要设备自检完',
+                           '设备没有自检完成', '设备自检没有完成', '设备自检未完成'):
+                with self.subTest(threshold=threshold, phrase=phrase):
+                    p = pres()
+                    p._merged = [dict(anchor='设备自检完成', threshold=threshold, page=2, click=0)]
+                    for _ in range(2):
+                        self.assertFalse(p.handle_text(phrase)[0])
+                    self.assertIsNone(p.confirm_near_miss())
+
+    def test_affirmative_corrections_and_filler_still_advance(self):
+        for phrase in ('设备还没自检完成现在设备自检完成了', '设备还没自检完成现在设备已自检完成',
+                       '不要设备自检完。现在设备已自检完成', '不要设备自检完现在设备已自检完成',
+                       '不要设备自检完成现在设备已自检完成', '语音识别，设备已自检完成',
+                       '识别设备已自检完成', '这段我不再重复了设备已自检完成', '设备自检完成后不要重复'):
+            with self.subTest(phrase=phrase):
+                p = pres()
+                p._merged = [dict(anchor='设备自检完成', threshold=.95, page=2, click=0)]
+                self.assertTrue(p.handle_text(phrase)[0])
+
+    def test_recognize_before_an_anchor_is_an_affirmative_verb(self):
+        for final in (False, True):
+            p = pres()
+            p._merged = [dict(anchor='手语方言', page=2, click=0)]
+            utterance = '那么如何让模型识别手语方言呢'
+            result = p.handle_text(utterance)[1] if final else p.handle_live_text(utterance)
+            self.assertEqual(result['page'], 2)
+
     def test_weaker_or_expired_near_result_starts_a_new_pair(self):
         for gap, first, second in ((1, '设备自己完成', '自检完成'),
                                    (16, '自检完成', '设备自己完成')):

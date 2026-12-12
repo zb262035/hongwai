@@ -275,6 +275,7 @@ impl DirectorApp {
             "stale_view" | "expired" | "execution_timeout" | "config_changed" | "device_revoked" |
             "listener_disabled" | "source_not_found" | "presentation_unselected" | "native_unavailable" |
             "deck_mismatch" | "bridge_disconnected" | "ack_timeout" | "step_unsupported" |
+            "step_unconfirmed" | "invalid_ack_evidence" | "bridge_reconnected" | "bridge_unavailable" |
             "program_queue_busy" | "presentation_queue_busy" | "com_timeout" | "not_running" =>code,
             _=>"execution_failed",
         };

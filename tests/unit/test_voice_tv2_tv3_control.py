@@ -171,8 +171,8 @@ class VoiceDirectorStaticTests(unittest.TestCase):
         for marker in ('director-voice-card', 'tv3-speaker-gate-cb', 'sv-mode',
                        'audio-tracks-card', 'mt-tracks-table', 'mt-bleed-enabled',
                        'guide-page', 'video-page', 'audio-page', 'studio-disarm-btn', 'overlay-editor-modal', 'studio-cast-card',
-                       'style.css?v=20261209e', 'app-manage.js?v=20261212hk1', 'app-listen.js?v=20261209c', 'app-studio.js?v=20261212hk1',
-                       'studio-hotkeys', 'hk-resume', 'hotkeys.css?v=20261212hk1', 'app-hotkeys.js?v=20261212hk1',
+                       'style.css?v=20261209e', 'app-manage.js?v=20261212hk2', 'app-listen.js?v=20261209c', 'app-studio.js?v=20261212hk2',
+                       'studio-hotkeys', 'hk-resume', 'hotkeys.css?v=20261212hk1', 'app-hotkeys.js?v=20261212hk2',
                        '<option value="2" selected>'):
             self.assertIn(marker, html)
         for marker in ('com-select', 'bindCom', '红外编码 (HEX)', '未绑定红外码或PPT',

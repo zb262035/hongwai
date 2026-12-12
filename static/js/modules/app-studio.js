@@ -1180,6 +1180,7 @@
     }
 
     function markPanelsStale(panelNames, message) {
+        if (panelNames.includes('status')) hotkeys?.status(null);
         for (const name of panelNames) {
             const prev = STATE.panelMeta[name] || {};
             STATE.panelMeta[name] = {

@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 pub struct BridgeAck { pub status: ActionStatus, pub reason: String, pub observed: Value, pub public_version:Option<(u64,u64)>, _pin:Option<ReceiptPin> }
-struct PendingAction { expected_deck_id:String, connection_epoch:u64, baseline_state_seq:Option<u64>, gate:Arc<CommandGate>, tx:oneshot::Sender<BridgeAck> }
+struct PendingAction { expected_deck_id:String, connection_epoch:u64, baseline_state_seq:Option<u64>, require_steps:bool, gate:Arc<CommandGate>, tx:oneshot::Sender<BridgeAck> }
 #[derive(Default)]
 struct State {
     outbound: Option<mpsc::Sender<BridgeOutbound>>, socket_epoch:u64, connection_epoch:u64, obs_seq:u64,
@@ -108,7 +108,7 @@ impl DirectorHtmlBridge {
             if tokio::time::Instant::now()>=effective_deadline {let raw=value(&s);return Self::finish_ack(self.receipt(ActionStatus::Unknown,"ack_timeout",raw));}
             let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0),"require_steps":require_steps,"expires_in_ms":effective_deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64});
             let gate=CommandGate::new();
-            let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,gate:gate.clone(),tx};
+            let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,require_steps,gate:gate.clone(),tx};
             s.pending.insert(id.clone(),pending);
             let outbound=s.outbound.as_ref().unwrap().clone();
             let out=BridgeOutbound {message:Message::Text(cmd.to_string().into()),deadline:Some(effective_deadline),gate:Some(gate.clone())};
@@ -158,14 +158,20 @@ impl BridgeHandler for DirectorHtmlBridge {
                         && s.bound_deck_id.as_deref()==Some(pending.expected_deck_id.as_str());
                     let evidence=v["state_seq"].as_u64().map_or(false,|seq|seq>=pending.baseline_state_seq.unwrap_or(0) && seq>=s.state_seq.unwrap_or(0))
                         && v["page"].as_u64().map_or(false,|page|page>=1) && pending.connection_epoch==s.connection_epoch;
+                    let confirmed_step=!pending.require_steps || (v["step"].as_u64().is_some()
+                        && v["state_seq"].as_u64()>pending.baseline_state_seq && v["supports_steps"]!=false);
                     let reason=if v["ok"]!=true {v["reason"].as_str().unwrap_or("bridge_failed")}
-                        else if !deck_ok {"deck_mismatch"} else if !evidence {"invalid_ack_evidence"} else {""};
-                    let completed=v["ok"]==true && deck_ok && evidence;
+                        else if !deck_ok {"deck_mismatch"} else if !evidence {"invalid_ack_evidence"}
+                        else if !confirmed_step {"step_unconfirmed"} else {""};
+                    let completed=v["ok"]==true && deck_ok && evidence && confirmed_step;
                     if completed {update(&mut s,&v);}
                     s.last_ack=v["action_id"].as_str().map(str::to_owned);
                     let observed=value(&s);
                     let reason=reason.to_owned();
-                    let ack=self.receipt(if completed {ActionStatus::Completed} else {ActionStatus::Failed},&reason,observed);
+                    let status=if completed {ActionStatus::Completed}
+                        else if pending.require_steps && v["ok"]==true {ActionStatus::Unknown}
+                        else {ActionStatus::Failed};
+                    let ack=self.receipt(status,&reason,observed);
                     drop(s);
                     let _=pending.tx.send(ack);
                 }

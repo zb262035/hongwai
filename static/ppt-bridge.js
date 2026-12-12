@@ -6,6 +6,7 @@
  *
  * 支持三种演示实现 (自动探测, 优先级从高到低):
  *   1. 自定义契约: window.__pptGoto(page, step) + window.__pptStatus()
+ *      热键另需 __pptStep(+1 或 -1)，异步时返回 Promise，完成后状态中应有实际 step。
  *   2. reveal.js:  Reveal.slide(页-1, 0, 步) + 事件回报
  *   3. 键盘兜底:   向页面派发方向键 (仅 next/prev, 无法精确跳页)
  *
@@ -87,11 +88,9 @@
     }
 
     function execStep(dir, requireSteps) {
-        if (typeof window.__pptStep === 'function') { window.__pptStep(dir); return; }
+        if (typeof window.__pptStep === 'function') return window.__pptStep(dir);
         if (requireSteps) {
-            if (dir > 0) Reveal.next();
-            else Reveal.prev();
-            return;
+            return dir > 0 ? Reveal.next() : Reveal.prev();
         }
         key(dir > 0 ? 'ArrowRight' : 'ArrowLeft');
     }
@@ -152,7 +151,9 @@
                 startReports();
             }
         };
-        ws.onmessage = function (ev) {
+        ws.onmessage = async function (ev) {
+            var channel = this;
+            if (channel !== ws) return;
             var msg;
             try { msg = JSON.parse(ev.data); } catch (e) { return; }
             if (msg && msg.type === 'auth_ok') { startReports(); return; }
@@ -165,10 +166,17 @@
                 else if (msg.require_steps && !(collectStatus() || {}).supports_steps) {
                     ok = false; reason = 'step_unsupported';
                 }
-                else if (msg.action === 'next') execStep(1, msg.require_steps);
-                else if (msg.action === 'prev') execStep(-1, msg.require_steps);
+                else if (msg.action === 'next' || msg.action === 'prev') {
+                    if (msg.require_steps && Number.isFinite(msg.expires_in_ms)
+                        && performance.now() - ev.timeStamp >= msg.expires_in_ms) {
+                        ok = false; reason = 'expired';
+                    } else if (await execStep(msg.action === 'next' ? 1 : -1, msg.require_steps) === false) {
+                        ok = false; reason = 'execution_failed';
+                    }
+                }
                 else if (msg.action !== 'ping') { ok = false; reason = 'unknown_action'; }
             } catch (e) { ok = false; reason = 'execution_failed'; }
+            if (!authenticated || channel !== ws) return;
             if (msg.action_id) {
                 send(Object.assign(stateMessage('ack'), {
                     action_id: msg.action_id, ok: ok, reason: reason

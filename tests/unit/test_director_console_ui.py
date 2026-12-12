@@ -48,7 +48,7 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         parser = ShellParser()
         parser.feed(html)
-        self.assertEqual(parser.scripts, ['/static/js/modules/app-hotkeys.js?v=20261212hk1',
+        self.assertEqual(parser.scripts, ['/static/js/modules/app-hotkeys.js?v=20261212hk2',
                                           '/static/js/director-console.js?v=20261212hk1'])
         self.assertEqual(parser.inline, [])
         for forbidden in ['localStorage', 'sessionStorage', 'innerHTML', 'console.log', 'console.debug']:
@@ -258,7 +258,7 @@ assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无
                             self.fail('Director failed to start')
                         time.sleep(.1)
                 for path, content_type in [('/director.html', 'text/html'),
-                                           ('/static/js/modules/app-hotkeys.js?v=20261212hk1', 'application/javascript'),
+                                           ('/static/js/modules/app-hotkeys.js?v=20261212hk2', 'application/javascript'),
                                            ('/static/js/director-console.js?v=20261212hk1', 'application/javascript')]:
                     status, headers, body = request('GET', path)
                     self.assertEqual(status, 200)

@@ -7,12 +7,16 @@ from pathlib import Path
 import secrets
 import ssl
 import subprocess
+import threading
 import unittest
 import time
+from unittest.mock import Mock, patch
 
 from websockets.sync.client import connect
 from app.control.director_client import DirectorUnavailable
+from app.control.speaker_video import SpeakerVideoController
 from tests.unit.test_dual_service_presentation_sync import DirectorProcessCase, free_port
+from tests.unit.test_hotkey_panel import CHROME, ROOT
 
 CLIENT = Path(__file__).resolve().parents[1] / 'hotkey-client/bin/Release/net8.0-windows/HotkeyClientChecks.exe'
 
@@ -91,6 +95,84 @@ class HotkeyIngress(DirectorProcessCase):
 
     def status(self):
         return self.operator._request('GET', self.path)
+
+    def test_cookie_desk_pairs_configures_and_leaves_rust_manual_control_running(self):
+        from fastapi.testclient import TestClient
+        from app.control_access import AccessPolicy
+        from app.control.director_operator_proxy import DirectorOperatorProxy
+        from tests.unit.test_director_operator_proxy import app_for, ORIGIN
+        policy = AccessPolicy([ORIGIN])
+        token = secrets.token_hex(32)
+        policy.initialize(token)
+        policy.mode = 'stack'
+        policy.director_proxy = DirectorOperatorProxy(self.base, policy)
+        self.addCleanup(policy.director_proxy.close)
+        headers = {'Origin': ORIGIN}
+        with TestClient(app_for(policy)) as desk:
+            auth = desk.post('/auth/session',json={'token':token,'operator_token':self.operator._token}, headers=headers)
+            self.assertEqual(auth.status_code,200)
+            api = '/api/director/hotkeys'
+            config = dict(name='讲台 B',source_id='bob',allowed_ip='127.0.0.1')
+            paired = desk.post(api+'/devices',json=config,headers=headers)
+            self.assertEqual(paired.status_code,200)
+            self.assertEqual(paired.headers['Cache-Control'],'no-store')
+            second = Sender(paired.json()['data'])
+            self.addCleanup(second.close)
+            config.update(device_id=second.id, version=1, bindings=self.bindings)
+            self.assertEqual(desk.put(api+'/devices',json=config,headers=headers).json()['data']['version'],2)
+            conflict = desk.put(api+'/devices',json=config,headers=headers)
+            self.assertEqual(conflict.json()['error']['code'],'config_changed')
+            second.send(self.action,second.press('pause_auto'))
+            status = desk.get(api,headers={'Sec-Fetch-Site':'same-origin'})
+            self.assertEqual(status.json()['events'][0]['name'],'讲台 B')
+            self.assertNotIn(second.key, status.text)
+            self.assertTrue(desk.post(api+'/resume',json={},headers=headers).json()['data']['resumed'])
+            self.assertFalse(self.operator._request('GET','/api/control/status')['targets']['program']['locked'])
+            self.assertEqual(desk.post('/api/director/lock',json={},headers=headers).status_code,200)
+            self.assertEqual(desk.get(api,headers={'Sec-Fetch-Site':'same-origin'}).status_code,403)
+        policy.director_proxy.close()
+        # The hotkey path and the built-in operator desk do not call the Python adapter.
+        self.assertEqual(second.send(self.action,second.press('select_source','bob'))['status'],'completed')
+        summary = self.operator._request('GET','/api/control/status')['hotkeys']
+        self.assertEqual(summary['latest']['name'],'讲台 B')
+        self.assertEqual(summary['total'],2)
+        self.assertNotIn(second.key,json.dumps(summary))
+
+    def test_real_watch_invalidates_prompt_debounce_on_same_speaker_cut(self):
+        self.select('native')
+        self.arm()
+        listener = self.listener(self.manager())
+        # The mock receiver has no video frames. Only stub the final program proposal.
+        target = Mock()
+        target.submit_proposal.return_value = {'status':'completed'}
+        controller = SpeakerVideoController(director_client=target)
+        listener._speaker_video_controller = controller
+        prior = listener.refresh_fence_cache()
+        wake, stop = threading.Event(), threading.Event()
+        watcher = threading.Thread(target=listener._watch_control_changes, args=(self.client,stop,wake), daemon=True)
+        def switch(fence):
+            return controller.trigger_prompt_switch('alice','看大屏幕',audio_id=secrets.token_hex(8),
+                                                    ended_at=time.monotonic(),frozen_fence=fence)
+        with patch('app.storage.get_auto_video_mode',return_value='live'), patch(
+                'app.storage.get_speaker_video_binding',return_value={'source_id':'alice','enabled':True}):
+            self.assertEqual(switch(prior)['action'],'completed')
+            self.assertEqual(switch(prior)['action'],'debounced')
+            watcher.start()
+            try:
+                s=self.sender
+                self.assertEqual(s.send(self.action,s.press('select_source','bob'))['status'],'completed')
+                self.assertTrue(wake.wait(2),'watch notification did not wake the refresher')
+                self.assertIsNone(listener._capture_control_fence())
+                self.assertEqual(switch(prior)['reason'],'stale_generation')
+                fresh = listener.refresh_fence_cache()
+                self.assertGreater(fresh['target_generations']['program'],prior['target_generations']['program'])
+                self.assertEqual(switch(fresh)['action'],'completed')
+                self.assertEqual(switch(prior)['reason'],'stale_generation')
+                self.assertEqual(target.submit_proposal.call_count,2)
+            finally:
+                stop.set()
+                watcher.join(3)
+                self.assertFalse(watcher.is_alive())
 
     def test_permissions_pin_config_report_and_no_secret_disclosure(self):
         s = self.sender
@@ -279,6 +361,77 @@ class HotkeyIngress(DirectorProcessCase):
             with self.assertRaises(TimeoutError):
                 ws.recv(timeout=.1)
 
+    @unittest.skipUnless(CHROME.is_file(), 'requires an isolated Chromium test profile')
+    def test_real_html_animation_round_trip_in_offline_browser(self):
+        """Exercise the real deck origin, bundled JS, WS proof and TLS without a display."""
+        self.select('html')
+        deck = Path(self.temp.name)/'decks'/'demo'
+        deck.mkdir(parents=True, exist_ok=True)
+        sample = (ROOT/'templates/html_test.html').read_text(encoding='utf-8')
+        start = sample.index('<script src="/static/ppt-bridge.js')
+        end = sample.index('</script>', start)+len('</script>')
+        (deck/'index.html').write_text(sample[:start]+'<script src="setup.js"></script>'
+                                      '<script src="bridge.js"></script>'+sample[end:],encoding='utf-8')
+        (deck/'bridge.js').write_bytes((ROOT/'static/ppt-bridge.js').read_bytes())
+        # Only the temporary mock's dedicated WS credential, never an operator/control token.
+        # Remove the bootstrap as soon as the disposable browser has authenticated.
+        setup = deck/'setup.js'
+        setup.write_text('window.PPT_BRIDGE_DECK_ID="demo";window.PPT_BRIDGE_TOKEN='
+                         +json.dumps(self.bridge_token)+';window.PPT_BRIDGE_URL='
+                         +json.dumps(self.base.replace('http:', 'ws:')+'/ws/ppt_bridge')+';'
+                         'const step = window.__pptStep;'
+                         'window.__pptStep = async dir => {await new Promise(r=>setTimeout(r,10));step(dir);};',
+                         encoding='utf-8')
+        profile = Path(self.temp.name)/'isolated-profile'
+        with subprocess.Popen([str(CHROME),'--headless=new','--no-first-run','--disable-extensions',
+                               '--disable-background-networking','--disable-sync','--disable-gpu',
+                               '--no-default-browser-check','--disable-component-update','--disable-default-apps',
+                               '--user-data-dir='+str(profile),
+                               self.origin.replace('localhost','127.0.0.1')+'/decks/demo/index.html'],
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as browser:
+            try:
+                limit = time.monotonic()+10
+                while not self.proxy.get_status().get('supports_steps'):
+                    self.assertIsNone(browser.poll(), 'headless test browser closed')
+                    self.assertLess(time.monotonic(),limit,'waiting for the real HTML bridge')
+                    time.sleep(.04)
+                setup.unlink()
+                for action, expected in (('step_next',(1,1)), ('step_next',(1,2)), ('step_next',(2,0)),
+                                         ('step_prev',(1,2)), ('step_prev',(1,1))):
+                    receipt = self.sender.send(self.action,self.sender.press(action))
+                    self.assertEqual(receipt['status'],'completed',receipt.get('reason'))
+                    observation = self.proxy.get_status()
+                    self.assertEqual((observation['page'],observation['step']), expected)
+                # Drive the keyword-only production timeline on the same real deck.
+                self.arm()
+                cues = [dict(username=name, anchor=anchor, page=1, click=click, position=0)
+                        for name, anchor, click in [('a','first animation',1), ('b','second animation',2)]]
+                with patch('app.managers.presentation_manager.storage.get_presentation_segments',
+                           side_effect=lambda: [dict(c) for c in cues]):
+                    manager = self.manager()
+                    listener = self.listener(manager)
+                    cue = manager.handle_live_text('second animation', commit=False)
+                    self.assertIsNotNone(cue)
+                    listener._handle_live_anchor((cue, listener._freeze_capture()))
+                    self.assertEqual((manager._deck_page, manager._deck_step, manager._progress),(1,2,1))
+                    back = self.sender.send(self.action, self.sender.press('step_prev'))
+                    self.assertEqual(back['status'], 'completed')
+                    listener.refresh_fence_cache()
+                    manager._poll_once()
+                    self.assertEqual((manager._deck_page, manager._deck_step, manager._progress),(1,1,0))
+                    self.assertIsNone(manager.commit_hit(1, cue))
+                    self.assertIsNone(manager.handle_live_text('first animation', commit=False))
+                    again = manager.handle_live_text('second animation', commit=False)
+                    self.assertIsNotNone(again)
+                    listener._handle_live_anchor((again, listener._freeze_capture()))
+                    self.assertEqual((manager._deck_page, manager._deck_step, manager._progress),(1,2,1))
+            finally:
+                setup.unlink(missing_ok=True)
+                if browser.poll() is None:
+                    browser.terminate()
+                    browser.wait(timeout=8)
+
     def test_html_requires_step_capability_and_ack(self):
         s = self.sender
         with connect(self.base.replace('http:', 'ws:') + '/ws/ppt_bridge', origin=self.origin, proxy=None) as ws:
@@ -306,4 +459,11 @@ class HotkeyIngress(DirectorProcessCase):
                                         state_seq=3,step=1)))
                 self.assertEqual(task.result()['status'],'completed')
             self.assertEqual(self.proxy.get_status()['step'],1)
+            with ThreadPoolExecutor(1) as pool:
+                task=pool.submit(s.send,self.action,s.press('step_next'))
+                command=json.loads(ws.recv(timeout=2))
+                ws.send(json.dumps(dict(msg,type='ack',ok=True,action_id=command['action_id'],
+                                        state_seq=4,step=None)))
+                result=task.result()
+                self.assertEqual((result['status'],result['reason']),('unknown','step_unconfirmed'))
             self.assertEqual(s.send(self.action,s.press('step_prev'))['status'],'unknown')

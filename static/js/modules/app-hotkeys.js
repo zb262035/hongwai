@@ -19,6 +19,8 @@
         presentation_queue_busy: '演示队列已满', com_timeout: '演示软件超时', not_running: '演示未开始',
         binding_missing: '按键已移除', binding_mismatch: '按键与配置不符', execution_failed: '未执行，请检查现场',
         manual_queue_timeout: '手动操作等待超时', deck_unbound: '未绑定演示文稿',
+        step_unconfirmed: '未能确认实际动画步数', invalid_ack_evidence: '演示回执缺少有效位置',
+        bridge_reconnected: '演示页已重新连接', bridge_unavailable: '演示页暂不可用',
     };
     const keys = new Map(['Page Up', 'Page Down', 'End', 'Home', '←', '↑', '→', '↓'].map((s, i) => [33+i, s]));
     for (let i = 1; i <= 24; ++i) if (i !== 12) keys.set(111+i, 'F'+i);

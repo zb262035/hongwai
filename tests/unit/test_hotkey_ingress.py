@@ -195,10 +195,26 @@ class HotkeyIngress(DirectorProcessCase):
                         except TimeoutError:
                             runner.kill()
                             raise
+                    if not reply:
+                        runner.wait(timeout=3)
+                        # The harness only reports a fixed phase code. Keep credentials out of failures.
+                        phase = runner.stderr.readline().strip()
+                        safe_phase = phase if phase in ('registration', 'conflict', 'release', 'sync', 'step', 'cut',
+                                                       'refresh', 'revoke', 'after_revoke', 'old_event', 'disconnect',
+                                                       'resume', 'stale_after_sleep', 'catch_up', 'reconnect') else 'other'
+                        events = [(e['action'], e['status'], e['reason']) for e in self.status()['events']]
+                        self.fail(f'client exited during {safe_phase}, receipts {events}')
                     self.assertEqual(reply.strip(),expected)
                 exchange(json.dumps(pairing),'ready')
                 self.assertEqual(self.proxy.get_status()['page'],2)
                 self.assertEqual(len(self.status()['devices'][0]['registered']),5)
+                exchange('suspend','awake')
+                self.operator._request('PUT',self.path+'/listener',dict(self.listener_config,enabled=False))
+                exchange('disconnect','offline')
+                self.operator._request('PUT',self.path+'/listener',self.listener_config)
+                exchange('reconnect','online')
+                self.assertEqual(self.proxy.get_status()['page'],3)
+                self.assertEqual(len(self.status()['events']),3)
                 device=dict(name='alice',source_id='alice',device_id=s.id,version=2,bindings=[])
                 self.operator._request('PUT',self.path+'/devices',device)
                 exchange('edit','updated')

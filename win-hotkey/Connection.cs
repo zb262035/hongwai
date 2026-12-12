@@ -18,14 +18,35 @@ internal sealed class Pairing
     internal static Pairing Parse(string text)
     {
         if (text.Length > 2048) throw new FormatException();
-        var p = JsonSerializer.Deserialize<Pairing>(text, Connection.Json) ?? throw new FormatException();
+        using var doc = JsonDocument.Parse(text);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new FormatException();
+        var expected = new HashSet<string> { "host", "port", "fingerprint", "device_id", "secret" };
+        foreach (var field in doc.RootElement.EnumerateObject())
+            if (!expected.Remove(field.Name)) throw new FormatException();
+        if (expected.Count != 0) throw new FormatException();
+        var p = doc.RootElement.Deserialize<Pairing>(Connection.Json) ?? throw new FormatException();
+        return p.Validate();
+    }
+
+    internal Pairing WithEndpoint(string text)
+    {
+        var address = text.Split(':');
+        if (address.Length != 2 || !int.TryParse(address[1], NumberStyles.None, CultureInfo.InvariantCulture, out int port))
+            throw new FormatException();
+        // Relocation must never replace the original pinned certificate or device identity.
+        return new Pairing { Host = address[0], Port = port, Fingerprint = Fingerprint,
+            DeviceId = DeviceId, Secret = Secret }.Validate();
+    }
+
+    private Pairing Validate()
+    {
         static bool IsHex(string? s, int n) => s?.Length == n && s.All(Uri.IsHexDigit);
-        if (!IsHex(p.DeviceId, 32) || !IsHex(p.Secret, 64) || !IsHex(p.Fingerprint, 64) ||
-            p.Port is < 1024 or > 65535 || !IPAddress.TryParse(p.Host, out var ip) ||
-            ip.ToString() != p.Host || ip.GetAddressBytes() is not
+        if (!IsHex(DeviceId, 32) || !IsHex(Secret, 64) || !IsHex(Fingerprint, 64) ||
+            Port is < 1024 or > 65535 || !IPAddress.TryParse(Host, out var ip) ||
+            ip.ToString() != Host || ip.GetAddressBytes() is not
                 ([10, _, _, _] or [172, >= 16 and <= 31, _, _] or [192, 168, _, _] or [127, 0, 0, 1]))
             throw new FormatException();
-        return p;
+        return this;
     }
 
     internal static Pairing? Read(string path)

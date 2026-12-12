@@ -25,8 +25,17 @@ internal static class Program
     {
         try
         {
-            var pairing = Pairing.Parse(Console.ReadLine() ?? "");
+            var raw = Console.ReadLine() ?? "";
+            var pairing = Pairing.Parse(raw);
             Check(pairing.Host == "127.0.0.1", "not_loopback");
+            var moved = pairing.WithEndpoint("192.168.1.7:35892");
+            Check(moved.Host == "192.168.1.7" && moved.Port == 35892 &&
+                  moved.DeviceId == pairing.DeviceId && moved.Fingerprint == pairing.Fingerprint &&
+                  moved.Secret == pairing.Secret, "relocate");
+            try { pairing.WithEndpoint("0.0.0.0:35892"); throw new InvalidOperationException("wildcard"); }
+            catch (FormatException) { }
+            try { Pairing.Parse(raw.Replace("{", "{\"port\":35892,")); throw new InvalidOperationException("duplicate"); }
+            catch (FormatException) { }
             string path = Path.GetFullPath("test-pairing.dpapi");
             pairing.Save(path);
             var stored = Pairing.Read(path);
@@ -60,17 +69,31 @@ internal static class Program
         Check(await session.Poll(), "sync");
         Check(fake.Current.Length > 0, "missing_config");
         var step = fake.Current.Single(b => b.Action == "step_next");
-        Check(await session.Send(step, Environment.TickCount64 - 2000) == "unavailable", "old_event");
-        Check(await session.Send(step, Environment.TickCount64) == "completed", "step");
+        Check(await session.Send(step, HotkeySession.NowMs - 2000) == "unavailable", "old_event");
+        Check(await session.Send(step, HotkeySession.NowMs) == "completed", "step");
         Check(await session.Send(fake.Current.Single(b => b.Action == "select_source"),
-                                 Environment.TickCount64) == "completed", "cut");
+                                 HotkeySession.NowMs) == "completed", "cut");
         Console.WriteLine("ready");
+        Check(await Console.In.ReadLineAsync() == "suspend", "suspend_signal");
+        long before = HotkeySession.NowMs;
+        await Task.Delay(1050);
+        Check(!session.Connected && await session.Send(step, before) == "unavailable", "stale_after_sleep");
+        Check(await session.Poll() && session.Connected && fake.Current.Length > 0, "resume");
+        Check(await session.Send(step, before) == "unavailable", "catch_up");
+        Console.WriteLine("awake");
+        Check(await Console.In.ReadLineAsync() == "disconnect", "disconnect_signal");
+        Check(!await session.Poll() && !session.Connected && fake.Current.Length == 0, "disconnect");
+        Console.WriteLine("offline");
+        Check(await Console.In.ReadLineAsync() == "reconnect", "reconnect_signal");
+        Check(await session.Poll() && session.Connected && fake.Current.Length > 0, "reconnect");
+        Check(await session.Send(step, HotkeySession.NowMs) == "completed", "step");
+        Console.WriteLine("online");
         Check(await Console.In.ReadLineAsync() == "edit", "edit_signal");
         Check(await session.Poll() && fake.Current.Length == 0, "refresh");
         Console.WriteLine("updated");
         Check(await Console.In.ReadLineAsync() == "revoke", "revoke_signal");
         Check(!await session.Poll() && !session.Connected && fake.Current.Length == 0, "revoke");
-        Check(await session.Send(step, Environment.TickCount64) == "unavailable", "after_revoke");
+        Check(await session.Send(step, HotkeySession.NowMs) == "unavailable", "after_revoke");
         Console.WriteLine("ok");
     }
 }

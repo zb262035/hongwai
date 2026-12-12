@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace HongwaiHotkey;
 
 internal interface IKeyRegistry
@@ -19,7 +21,11 @@ internal sealed class HotkeySession : IDisposable
     private bool stopped, polling;
     private long revision;
     internal string Status { get; private set; } = "正在连接导播台";
-    internal bool Connected => view != null && Environment.TickCount64 - received < 1000;
+    // GetTickCount64 can advance in 15.6 ms jumps, causing the receiver to
+    // reject a fresh command as future-dated. Interpolate the server clock
+    // with the performance counter, never with UTC or the coarse UI timer.
+    internal static long NowMs => (long)Stopwatch.GetElapsedTime(0).TotalMilliseconds;
+    internal bool Connected => view != null && NowMs - received < 1000;
     internal HotkeySession(Pairing pairing, IKeyRegistry registry)
     {
         this.registry = registry;
@@ -67,7 +73,7 @@ internal sealed class HotkeySession : IDisposable
             if (view != null && current.ProgramManualGeneration < view.ProgramManualGeneration)
                 current = current with { ProgramManualGeneration = view.ProgramManualGeneration };
             view = current;
-            received = Environment.TickCount64;
+            received = NowMs;
             seq = Math.Max(seq, current.LastSeq);
             return true;
         }
@@ -101,7 +107,7 @@ internal sealed class HotkeySession : IDisposable
         {
             for (int attempt = 0; ; ++attempt)
             {
-                long left = 1000 - (Environment.TickCount64 - pressedAt);
+                long left = 1000 - (NowMs - pressedAt);
                 if (stopped || captured != revision || left <= 0 || left > 1000) return "expired";
                 try
                 {

@@ -18,6 +18,8 @@ internal sealed class KeyWindow : NativeWindow, IKeyRegistry, IDisposable
     private static extern bool UnregisterHotKey(IntPtr hwnd, int id);
     [DllImport("user32.dll")]
     private static extern int GetMessageTime();
+    [DllImport("kernel32.dll")]
+    private static extern uint GetTickCount();
 
     internal KeyWindow()
     {
@@ -52,8 +54,9 @@ internal sealed class KeyWindow : NativeWindow, IKeyRegistry, IDisposable
             if (actual.TryGetValue(message.WParam.ToInt32(), out var b)
                 && (keys & 15) == b.Modifiers && (keys >> 16) == b.Vk)
             {
-                uint age = unchecked((uint)Environment.TickCount - (uint)GetMessageTime());
-                if (age < 1000) Pressed?.Invoke(b, Environment.TickCount64 - age);
+                // WM_HOTKEY timestamps share Win32 uptime, including its 32-bit wrap.
+                uint age = unchecked(GetTickCount() - (uint)GetMessageTime());
+                if (age < 1000) Pressed?.Invoke(b, HotkeySession.NowMs - age);
             }
             return;
         }

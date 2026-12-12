@@ -33,3 +33,7 @@ pub mod overlay_store;
 pub mod lan_cast_backend;
 #[cfg(windows)]
 pub mod lan_cast_ingress;
+#[cfg(windows)]
+pub mod hotkey_devices;
+#[cfg(windows)]
+pub mod hotkey_ingress;

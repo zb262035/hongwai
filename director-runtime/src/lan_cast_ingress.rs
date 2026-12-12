@@ -277,7 +277,7 @@ fn is_virtual_adapter(friendly: &str, desc: &str) -> bool {
     .any(|kw| combined.contains(kw))
 }
 #[cfg(windows)]
-fn collect_windows_lan_ips() -> Vec<String> {
+pub(crate) fn collect_windows_lan_ips() -> Vec<String> {
     use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IF_TYPE_ETHERNET_CSMACD,

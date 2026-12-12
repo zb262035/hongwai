@@ -59,7 +59,15 @@ mod entry {
         let app=DirectorApp::open(&config["state-dir"],pool,enumerate.clone(),Arc::new(router),policy.clone()).map_err(|_|())?.with_vault(vault);
         let mode=match config["output-windows"].as_str() {"visible"=>OutputWindowMode::Visible,"hidden"=>OutputWindowMode::Hidden,"off"=>OutputWindowMode::Off,_=>return Err(())};
         let output_controller=Arc::new(OutputController::start(app.overlays.clone(),app.layout_manager.clone(),app.output_manager.clone(),app.pool.inner.clone(),enumerate,OutputControllerConfig {mode,frame_interval:Duration::from_nanos(1_000_000_000/fps),..Default::default()}).map_err(|_|())?);
-        let app=Arc::new(app.with_output_controller(output_controller.clone()));
+        let mut app=app.with_output_controller(output_controller.clone());
+        match hongwai_director_runtime::hotkey_ingress::HotkeyService::open(&app.state_dir) {
+            Ok(service)=>app.hotkeys=Some(Arc::new(service)),
+            Err(_)=>eprintln!("hotkey_storage_error"),
+        }
+        let app=Arc::new(app);
+        if let Some(service)=&app.hotkeys {
+            if service.attach(&app).is_err() {eprintln!("hotkey_listener_unavailable");}
+        }
         if let Some(backend)=cast {
             let address:std::net::SocketAddrV4=config["cast-listen"].parse().map_err(|_|())?;
             let slots:Vec<String>=config["cast-slots"].split(',').map(str::to_owned).collect();
@@ -82,6 +90,7 @@ mod entry {
         tokio::select! {_=tokio::signal::ctrl_c()=>{},_=rx=>{}}
         let _=expiry_tx.send(());
         let _=expiry.await;
+        if let Some(service)=&shutdown_app.hotkeys {service.shutdown();}
         let transport_result=server.shutdown().await;
         let deck_result=decks.shutdown().await;
         shutdown_app.cast_ingress.lock().unwrap_or_else(|e|e.into_inner()).take();

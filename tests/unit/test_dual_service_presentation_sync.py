@@ -31,13 +31,21 @@ def free_port():
 
 
 @unittest.skipUnless(BINARY.is_file(), 'build hongwai-director first')
-class DualServicePresentationSync(unittest.TestCase):
+class DirectorProcessCase(unittest.TestCase):
     def setUp(self):
         context = patch('app.storage.get_tv3_speaker_gate', return_value=False)
         context.start()
         self.addCleanup(context.stop)
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / 'data')
         self.addCleanup(self.temp.cleanup)
+        self.start_director()
+        self.addCleanup(self.stop_child)
+        self.patch = patch('app.managers.presentation_manager.storage.get_presentation_segments',
+                           side_effect=lambda: [dict(s) for s in SEGMENTS])
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def start_director(self):
         port, deck_port = free_port(), free_port()
         while deck_port == port:
             deck_port = free_port()
@@ -48,11 +56,11 @@ class DualServicePresentationSync(unittest.TestCase):
         env = dict(os.environ, **{f'HONGWAI_{role}_TOKEN': token for role, token in tokens.items()})
         self.child = subprocess.Popen([str(BINARY), '--bind', f'127.0.0.1:{port}',
             '--deck-bind', f'127.0.0.1:{deck_port}', '--state-dir', self.temp.name + '/state',
-            '--deck-root', self.temp.name + '/decks', '--output-windows', 'hidden', '--com-mode', 'mock',
+            '--deck-root', self.temp.name + '/decks', '--output-windows', 'off', '--com-mode', 'mock',
+            '--receiver-backend', 'mock', '--cast-listen', 'off',
             '--python-exe', sys.executable, '--ack-timeout-ms', '150', '--com-timeout-ms', '150',
             '--exit-on-stdin-eof'], cwd=ROOT, env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(self.stop_child)
         lines = queue.Queue()
         threading.Thread(target=lambda: lines.put(self.child.stdout.readline()), daemon=True).start()
         line = lines.get(timeout=15)
@@ -62,10 +70,6 @@ class DualServicePresentationSync(unittest.TestCase):
         self.supervisor = RemoteDirectorClient(self.base, tokens['SUPERVISOR'])
         self.client = RemoteDirectorClient(self.base, tokens['RECOGNITION'])
         self.proxy = RemotePresentationProxy(self.client)
-        self.patch = patch('app.managers.presentation_manager.storage.get_presentation_segments',
-                           side_effect=lambda: [dict(s) for s in SEGMENTS])
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
 
     def stop_child(self):
         if self.child.poll() is None:
@@ -117,6 +121,8 @@ class DualServicePresentationSync(unittest.TestCase):
         self.assertIsNotNone(segment)
         listener._handle_live_anchor((segment, listener._freeze_capture()))
 
+
+class DualServicePresentationSync(DirectorProcessCase):
     def test_native_completed_manual_jump_and_recognition_restart(self):
         self.select('native')
         self.arm()

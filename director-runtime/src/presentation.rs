@@ -14,6 +14,7 @@ struct State {
     outbound: Option<mpsc::Sender<BridgeOutbound>>, socket_epoch:u64, connection_epoch:u64, obs_seq:u64,
     deck_id:Option<String>, bound_deck_id:Option<String>, page:Option<u64>, step:Option<u64>,
     total_pages:Option<u64>, state_seq:Option<u64>, last_ack:Option<String>,
+    supports_steps:bool,
     pending:HashMap<String,PendingAction>, next_action:u64,
 }
 // Strict lock DAG: L1 = html.state OR com_worker.cached (never both).
@@ -36,10 +37,12 @@ pub struct DirectorHtmlBridge { state:Mutex<State>, ack_timeout:Duration, router
 impl Default for DirectorHtmlBridge {fn default()->Self {Self {state:Mutex::new(State::default()),ack_timeout:Duration::from_secs(2),router_normalizer:OnceLock::new()}}}
 fn value(s:&State)->Value { json!({"backend":"html","deck_id":s.deck_id,"bound_deck_id":s.bound_deck_id,
     "obs_seq":s.obs_seq,"connection_epoch":s.connection_epoch,"page":s.page,"step":s.step,
-    "state_seq":s.state_seq,"total_pages":s.total_pages,"connected":s.outbound.is_some()}) }
+    "state_seq":s.state_seq,"total_pages":s.total_pages,"connected":s.outbound.is_some(),
+    "supports_steps":s.supports_steps}) }
 fn update(s:&mut State,v:&Value) {
     s.deck_id=v["deck_id"].as_str().map(str::to_owned);s.state_seq=v["state_seq"].as_u64();
     s.page=v["page"].as_u64().filter(|n|*n>0);s.step=v["step"].as_u64();s.total_pages=v["total_pages"].as_u64();s.obs_seq+=1;
+    s.supports_steps=v["supports_steps"]==true && s.step.is_some() && s.page.is_some();
 }
 fn cv(v:Value)->ControlValue {
     hongwai_director::ActionProposal::from_json(&json!({"target":"presentation","source":"manual","action_kind":"observe","desired_state":v}).to_string()).expect("observation JSON").desired_state
@@ -91,16 +94,19 @@ impl DirectorHtmlBridge {
         self.execute_until(action,page,click,tokio::time::Instant::now()+timeout).await
     }
     pub async fn execute_until(&self,action:&str,page:Option<u64>,click:Option<u64>,deadline:tokio::time::Instant)->(ActionStatus,String,ControlValue) {
+        self.send_until(action,page,click,deadline,false).await
+    }
+    async fn send_until(&self,action:&str,page:Option<u64>,click:Option<u64>,deadline:tokio::time::Instant,require_steps:bool)->(ActionStatus,String,ControlValue) {
         let effective_deadline=deadline.min(tokio::time::Instant::now()+self.ack_timeout);
         if tokio::time::Instant::now()>=effective_deadline {return Self::finish_ack(self.snapshot_receipt(ActionStatus::Unknown,"ack_timeout"));}
         let (id,rx,gate,outbound,out)={
             let mut s=self.state.lock().unwrap();
-            let fail=if s.outbound.is_none() {Some("bridge_disconnected")} else if s.bound_deck_id.is_none() || s.bound_deck_id!=s.deck_id {Some("deck_mismatch")} else {None};
+            let fail=if s.outbound.is_none() {Some("bridge_disconnected")} else if s.bound_deck_id.is_none() || s.bound_deck_id!=s.deck_id {Some("deck_mismatch")} else if require_steps && !s.supports_steps {Some("step_unsupported")} else {None};
             if let Some(reason)=fail {let raw=value(&s);return Self::finish_ack(self.receipt(ActionStatus::Failed,reason,raw));}
             s.next_action+=1;let id=format!("html-{}",s.next_action);
             let (tx,rx)=oneshot::channel();
             if tokio::time::Instant::now()>=effective_deadline {let raw=value(&s);return Self::finish_ack(self.receipt(ActionStatus::Unknown,"ack_timeout",raw));}
-            let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0),"expires_in_ms":effective_deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64});
+            let cmd=json!({"action":action,"action_id":id,"expected_deck_id":s.bound_deck_id,"page":page,"click":click.unwrap_or(0),"require_steps":require_steps,"expires_in_ms":effective_deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64});
             let gate=CommandGate::new();
             let pending=PendingAction {expected_deck_id:s.bound_deck_id.clone().unwrap(),connection_epoch:s.connection_epoch,baseline_state_seq:s.state_seq,gate:gate.clone(),tx};
             s.pending.insert(id.clone(),pending);
@@ -340,6 +346,15 @@ impl DirectorPresentationRouter {
     }
 }
 impl PresentationHook for DirectorPresentationRouter {
+    fn execute_hotkey_until(&self,a:&str,d:&ControlValue,deadline:Instant)->(ActionStatus,String,ControlValue) {
+        if !matches!(a,"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),ControlValue::Null);}
+        if self.observation_state.lock().unwrap().selected_backend==PresentationBackend::Html {
+            let deadline=deadline.min(Instant::now()+self.ack_timeout);
+            return self.normalize_outcome(tokio::runtime::Handle::current().block_on(
+                self.html.send_until(a,None,None,deadline.into(),true)));
+        }
+        self.run_until(a,d,deadline)
+    }
     fn execute_auto_until(&self,a:&str,d:&ControlValue,deadline:Instant)->(ActionStatus,String,ControlValue) {
         if !matches!(a,"goto"|"next"|"prev") {return (ActionStatus::Failed,"forbidden_action".into(),ControlValue::Null);} self.run_until(a,d,deadline)
     }
@@ -861,10 +876,14 @@ mod tests {
             allowed_bridge_origins:["http://localhost:35891".into(),"http://127.0.0.1:35891".into()].into(),..Default::default()
         }).unwrap());
         let app=Arc::new(DirectorApp::open(&dir.0,pool,Arc::new(||Ok(vec![])),Arc::new(router),policy.clone()).unwrap());
-        // Bind the production control port: failure must not silently select another service.
-        let mut server=TransportServer::start(TransportConfig::default(),policy,app,html.clone()).await.unwrap();
+        // Exercise the production Host/Origin allowlists over test-owned sockets.
+        // Never connect to, or compete with, a running director.
+        let mut config=TransportConfig::default();
+        assert_eq!(config.bind_addr.port(),35890);
+        config.bind_addr.set_port(0);
+        let mut server=TransportServer::start(config,policy,app,html.clone()).await.unwrap();
         let addr=server.addr;
-        assert_eq!(addr.port(),35890);
+        assert!(addr.ip().is_loopback() && addr.port()!=0);
         let (status,headers,_)=request(addr,"POST","/auth/session","Origin: http://127.0.0.1:35890\r\n",json!({"token":"o".repeat(32)})).await;
         assert_eq!(status,204);
         let cookie=headers.lines().find_map(|line|line.strip_prefix("set-cookie: ")).unwrap().split(';').next().unwrap().to_owned();

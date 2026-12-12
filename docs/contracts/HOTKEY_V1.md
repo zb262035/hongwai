@@ -1,6 +1,6 @@
-# 发送端热键硬控 — 设计 v2（grill-me + Codex 两轮评审定稿）
+# Windows 发送端热键协议 v1
 
-Codex 评审会话：`01a25f75-0227-7803-9bf6-13c3d0677e4d`。实现基线：主仓库 `C:/hongwai-next`（`develop/h0-isolated`，`d07eded`）。
+设计评审基于 `d07eded`。实现基线为 `develop/h0-isolated` 的 `38e35dc`，包含 12 月 12 日的跟页修复。
 
 ## 1. 产品决策
 | # | 决策 |
@@ -33,7 +33,22 @@ Codex 评审会话：`01a25f75-0227-7803-9bf6-13c3d0677e4d`。实现基线：主
 - 请求字段：`device_id`、`request_id`、设备单调 `seq`、`action ∈ {select_source, step_prev, step_next, pause_auto, resume_auto}`、`source_id?`、`expected_manual_generation?`。服务端自己构造 manual proposal，不接受客户端传任意 target 或 desired_state；拒绝未知字段和重复键。
 - 去重：同一 `(device_id, request_id)` 返回原回执；`seq` 小于等于已记录值且摘要不同就拒绝；去重记录有界保存；重启换 epoch。
 - 防护：认证前限流、全局连接上限、单设备速率限制；吊销设备会让它尚未派发的命令全部失效。
-- 证书：首次启动时生成自签证书并加密保存；导播台显示 SHA-256 指纹。依赖 `rustls 0.23`、`tokio-rustls 0.26`、`ring`，本机离线缓存里已有（证书生成方式待定：用 .NET/PowerShell 生成，或补充 rcgen）。
+- 首次启动使用 rcgen 生成自签证书。私钥、证书、设备密钥的 SHA-256 校验值和配置存入独立的 Windows 当前用户 DPAPI 文件。发送端在提交凭据前核对证书 DER 的 SHA-256 指纹。每台设备的随机密钥为 256 位。
+
+### 线上格式
+
+默认不开启监听。选择私网 IPv4 和端口后启用，回环仅用于本机验证。禁止通配地址。每个连接使用 HTTP/1.1 over TLS，Host 必须与监听地址及端口一致。凭据通过 `X-Hotkey-Device` 和 `Authorization: Bearer …` 传入，禁止查询串、浏览器 Origin、Cookie 和跳转。请求体为 UTF-8 JSON。
+
+| 接口 | 内容 |
+|---|---|
+| GET /hk/v1/config | 当前设备的 source_id、bindings 及下行状态。每个绑定含 id、modifiers、vk、action，切源时还含 source_id。修饰位为 Alt 1、Ctrl 2、Shift 4、Win 8。F12 保留，字母及数字须带修饰键。 |
+| GET /hk/v1/state | boot_epoch、version、server_ms、last_seq、program_manual_generation。加 X-Hotkey-Request 请求头可查本设备近期回执 receipt。 |
+| POST /hk/v1/registration_report | boot_epoch、version 和全部 keys。各项含 id、registered、error。注册成功的 error 为 0。 |
+| POST /hk/v1/action | 除上述请求字段，还须带 boot_epoch、issued_ms、version、binding_id。动作和目标必须与绑定一致。切源须带 expected_manual_generation，其他动作省略。 |
+
+按键时间由最近一次状态回包的 server_ms 加本机经过的毫秒数估计。过期或未来的时间不执行。发送端重启后读取 last_seq 再递增。导播重启后必须重新同步 boot_epoch。每个设备保留最近 128 次按键的原请求和回执，导播台保留 200 条按键事件。请求一旦派发给 COM 或 HTML，超时结果只能标成 unknown，不自动重放。
+
+热键暂停只作用于 TV2、TV3。语音客户端通过原有识别凭据在回环 POST /api/control/watch 等待变更，再单独取得新围栏。通知不授予执行权。HTML 页须明确回报 supports_steps 和有效 step，热键命令禁止使用按键模拟兜底。
 
 ## 4. 实施切片（只做 Windows，约 10–14 人日）
 1. 契约文档 `docs/contracts/HOTKEY_V1.md` + 负向测试：排序、过期、重复、暂停归属、PPT 回退集合。

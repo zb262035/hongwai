@@ -3,6 +3,8 @@
 use crate::auth::{Role, AuthPolicy};
 use crate::session_pool::SessionPool;
 use crate::credential_vault::{CredentialVault, VaultError};
+use crate::hotkey_devices::{Command, Grant};
+use crate::hotkey_ingress::HotkeyService;
 use crate::output_controller::OutputController;
 use crate::local_window::{format_hwnd, parse_hwnd, LocalWindowError, LocalWindowInfo, LocalWindowManager, PlacedWindowSummary, PlacementMode};
 use crate::transport::{HandlerFuture, HttpRequest, HttpResponse, RequestHandler};
@@ -18,6 +20,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 pub trait PresentationHook: Send + Sync {
+    fn execute_hotkey_until(&self, action:&str, desired:&ControlValue, deadline:Instant) -> (ActionStatus,String,ControlValue) {
+        self.execute_manual_until(action,desired,deadline)
+    }
     fn execute_auto_until(&self, action: &str, desired: &ControlValue, _deadline: Instant) -> (ActionStatus,String,ControlValue) { self.execute_auto(action,desired) }
     fn execute_manual_until(&self, action: &str, desired: &ControlValue, _deadline: Instant) -> (ActionStatus,String,ControlValue) { self.execute_manual(action,desired) }
     fn observation(&self) -> Value {
@@ -40,6 +45,7 @@ pub type OutputEnumerator = Arc<dyn Fn() -> Result<Vec<PhysicalOutput>, OutputEr
 
 #[derive(Clone)]
 pub struct DirectorApp {
+    pub hotkeys: Option<Arc<HotkeyService>>,
     pub cast_ingress: Arc<Mutex<Option<Arc<crate::lan_cast_ingress::CastIngress>>>>,
     pub overlays: Arc<crate::overlay_store::OverlayStore>,
     pub authority: Arc<ControlAuthority>,
@@ -136,7 +142,7 @@ fn query_request_id(query: &str) -> Result<String,HttpResponse> {
     found.ok_or_else(||bad("missing_request_id"))
 }
 fn target_state(t: &TargetState) -> Value {
-    json!({"generation":t.generation,"locked":t.locked,"locks":{"operator":t.locks.operator,"supervisor":t.locks.supervisor,"hotkey_pause":t.locks.hotkey_pause},"suppress_until_ms":t.suppress_until_ms,
+    json!({"generation":t.generation,"manual_generation":t.manual_generation,"locked":t.locked,"locks":{"operator":t.locks.operator,"supervisor":t.locks.supervisor,"hotkey_pause":t.locks.hotkey_pause},"suppress_until_ms":t.suppress_until_ms,
         "observed_state":wire(&t.observed_state),"last_action_id":t.last_action_id})
 }
 fn snapshot(s: AuthoritySnapshot) -> Value {
@@ -211,7 +217,7 @@ impl DirectorApp {
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
         Ok(Self {cast_ingress:Arc::new(Mutex::new(None)),overlays:Arc::new(crate::overlay_store::OverlayStore::open(&state_dir)),authority,policy,pool,layout_manager,output_manager,
-            state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_lane:Arc::default(),program_lane:Arc::default(),admission:Arc::default(),config_lock:Arc::new(Mutex::new(())),control_changed:tokio::sync::watch::channel(()).0})
+            state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_lane:Arc::default(),program_lane:Arc::default(),admission:Arc::default(),config_lock:Arc::new(Mutex::new(())),control_changed:tokio::sync::watch::channel(()).0,hotkeys:None})
     }
     pub fn cast_passphrase(&self)->Result<Option<String>,VaultError> {self.vault.as_ref().ok_or(VaultError::InvalidFormat)?.get("__cast_passphrase__")}
     pub fn register_cast_source(&self,id:&str,index:usize)->Result<(),String> {
@@ -237,7 +243,49 @@ impl DirectorApp {
         let (revision,active)=self.layout_manager.active();
         json!({"revision":revision,"active":parsed(&active.to_json()),"draft":parsed(&self.layout_manager.preview().to_json())})
     }
-    fn execute(&self,mut p: ActionProposal) -> ApiResult {
+    pub(crate) fn execute_hotkey(&self, grant: &Grant<'_>) -> Result<Value, &'static str> {
+        let press = grant.press;
+        let (target, action, payload) = match press.action {
+            Command::SelectSource => (ControlTarget::Program, "select_source", json!({"source_id":press.source_id})),
+            Command::StepNext => (ControlTarget::Presentation, "next", json!({})),
+            Command::StepPrev => (ControlTarget::Presentation, "prev", json!({})),
+            Command::PauseAuto | Command::ResumeAuto => {
+                grant.check()?;
+                self.authority.hotkey_pause(press.action==Command::PauseAuto);
+                self.control_changed.send_replace(());
+                return Ok(json!({"status":"completed","reason":"completed"}))
+            }
+        };
+        // The request identifier for replay stays in the per-device window.
+        let id = format!("hk-{}-{}", self.authority.now_ms(), press.request_id_for_authority());
+        let mut p = ActionProposal::manual(id, target, action, cv(&payload).map_err(|_|"invalid_hotkey_payload")?);
+        p.expected_generation = press.expected_manual_generation;
+        let result = self.execute_checked(p,Some(grant));
+        // Never disclose presentation observations or internal action details to a sender.
+        let (status,reason) = match result {
+            Ok(v) => (v["status"].clone(),v["reason"].clone()),
+            Err(response) => {
+                let body=serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
+                (json!("rejected"), body["error"].clone())
+            }
+        };
+        let code=reason.as_str().unwrap_or("");
+        let reason=match code {
+            "" | "completed" if status=="completed"=>"completed",
+            "stale_view" | "expired" | "execution_timeout" | "config_changed" | "device_revoked" |
+            "listener_disabled" | "source_not_found" | "presentation_unselected" | "native_unavailable" |
+            "deck_mismatch" | "bridge_disconnected" | "ack_timeout" | "step_unsupported" |
+            "program_queue_busy" | "presentation_queue_busy" | "com_timeout" | "not_running" =>code,
+            _=>"execution_failed",
+        };
+        Ok(json!({"status":status,"reason":reason}))
+    }
+    fn execute(&self,p: ActionProposal) -> ApiResult {
+        self.execute_checked(p,None)
+    }
+    fn execute_checked(&self,mut p: ActionProposal, hotkey:Option<&Grant<'_>>) -> ApiResult {
+        let wait_until = Instant::now()+Duration::from_millis(800);
+        let wait_until = hotkey.map_or(wait_until, |g|g.deadline.min(wait_until));
         // Validate executor support before consuming arbitration state.
         let mut desired = wire(&p.desired_state);
         if p.target == ControlTarget::Presentation && p.action_kind == "goto" {
@@ -274,7 +322,11 @@ impl DirectorApp {
                 }
             }
         }
-        let r=self.authority.submit_now(p.clone()).map_err(|e|if e.0=="request_id_conflict" {HttpResponse::json(409,json!({"error":e.0}))} else {bad(&e.0)})?;
+        let submitted = if let Some(grant)=hotkey {
+            grant.check().map_err(bad)?;
+            self.authority.submit_hotkey(p.clone())
+        } else {self.authority.submit_now(p.clone())};
+        let r=submitted.map_err(|e|if e.0=="request_id_conflict" {HttpResponse::json(409,json!({"error":e.0}))} else {bad(&e.0)})?;
         if r.status==ActionStatus::Rejected && r.reason=="request_id_conflict" {return Err(HttpResponse::json(409,receipt(&r)));}
         // A repeated request can return its receipt, never its IR send grant.
         if prior.is_some() || r.status!=ActionStatus::Accepted {
@@ -285,8 +337,8 @@ impl DirectorApp {
         let manual = p.source == ActionSource::Manual;
         if manual { self.control_changed.send_replace(()); }
         let permit = match p.target {
-            ControlTarget::Program => self.program_lane.enter(&r.action_id, manual, admission),
-            ControlTarget::Presentation => self.presentation_lane.enter(&r.action_id, manual, admission),
+            ControlTarget::Program => self.program_lane.enter_until(&r.action_id, manual, admission,wait_until),
+            ControlTarget::Presentation => self.presentation_lane.enter_until(&r.action_id, manual, admission,wait_until),
             _ => { drop(admission); None },
         };
         let r=self.authority.mark_executing_now(&r.action_id).map_err(|e|bad(&e.0))?;
@@ -304,6 +356,14 @@ impl DirectorApp {
             return Ok(receipt(&expired));
         }
         let deadline=Instant::now()+Duration::from_millis(remaining_ms as u64);
+        let deadline=hotkey.map_or(deadline,|g|g.deadline.min(deadline));
+        if let Some(grant) = hotkey {
+            if let Err(code) = grant.check() {
+                let outcome=if code=="expired" {"unknown"} else {"failed"};
+                let r=self.authority.finish_internal(&r.action_id,outcome,code,ControlValue::Null,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
+                return Ok(receipt(&r));
+            }
+        }
         if permit.is_none() {
             let busy = if p.target==ControlTarget::Program {"program_queue_busy"} else {"presentation_queue_busy"};
             let r=self.authority.finish_internal(&r.action_id,"failed",busy,ControlValue::Null,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
@@ -313,6 +373,8 @@ impl DirectorApp {
             self.output_manager.select_tv2_source(Some(id.clone()));
             {self.wake_outputs();let status=self.output_status();let tv2=&status["roles"]["tv2_program"];
             (ActionStatus::Completed,"completed".into(),cv(&json!({"source_id":id,"tv2_window_open":tv2["window_open"].as_bool().unwrap_or(false),"tv2_binding_state":tv2["binding_state"].as_str().unwrap_or("unbound")}))?)}
+        } else if hotkey.is_some() {
+            self.presentation_hook.execute_hotkey_until(&p.action_kind,&p.desired_state,deadline)
         } else if p.source==ActionSource::Manual {self.presentation_hook.execute_manual_until(&p.action_kind,&p.desired_state,deadline)} else {self.presentation_hook.execute_auto_until(&p.action_kind,&p.desired_state,deadline)};
         let outcome=match status {ActionStatus::Completed=>"completed",ActionStatus::Failed=>"failed",_=>"unknown"};
         let r=self.authority.finish_internal(&r.action_id,outcome,&reason,observed,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
@@ -336,10 +398,19 @@ impl DirectorApp {
             self.control_changed.send_replace(());
         }
         let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
-        if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") || req.path.starts_with("/api/cast/") || req.path.ends_with("/overlay/bitmap") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
+        if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/hotkeys") || req.path.starts_with("/api/credentials") || req.path.starts_with("/api/cast/") || req.path.ends_with("/overlay/bitmap") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
         response
     }
     fn route(&self, req: &HttpRequest) -> ApiResult {
+        if req.path=="/api/hotkeys" || req.path.starts_with("/api/hotkeys/") {
+            if req.method=="POST" && req.path=="/api/hotkeys/resume" {
+                self.authority.hotkey_pause(false);
+                self.control_changed.send_replace(());
+                return Ok(json!({"resumed":true}));
+            }
+            return self.hotkeys.as_ref().ok_or_else(||bad("hotkey_storage_error"))?
+                .operator(self,&req.method,&req.path,&req.body).map_err(bad)
+        }
         let mut v:Value=if req.body.is_empty() {json!({})} else {serde_json::from_slice(&req.body).map_err(|_|bad("invalid_json"))?};
         let path=req.path.as_str();
         match (req.method.as_str(),path) {
@@ -650,6 +721,7 @@ fn accepts_gzip(headers: &http::HeaderMap) -> bool {
 impl RequestHandler for DirectorApp {
     fn allowed_roles(&self,method:&str,path:&str) -> &'static [Role] {
         use Role::*;
+        if path=="/api/hotkeys" || path.starts_with("/api/hotkeys/") {return &[Operator];}
         if path.starts_with("/api/cast/") {return &[Operator];}
         if path=="/api/sources/overlays" || (path.starts_with("/api/sources/") && (path.ends_with("/overlay") || path.ends_with("/overlay/bitmap"))) {return &[Operator];}
         if path.starts_with("/api/credentials/") {return &[Operator];}

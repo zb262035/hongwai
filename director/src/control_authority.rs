@@ -337,6 +337,9 @@ pub struct PauseLocks {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TargetState {
     pub generation: u64,
+    /// Manual selections only. Arming and pausing change the speech fence,
+    /// but must not invalidate the sender's view of who last cut TV2.
+    pub manual_generation: u64,
     pub locked: bool,
     pub locks: PauseLocks,
     pub suppress_until_ms: i64,
@@ -432,6 +435,7 @@ impl ControlAuthority {
                         t,
                         TargetState {
                             generation: 0,
+                            manual_generation: 0,
                             locked: false,
                             locks: PauseLocks::default(),
                             suppress_until_ms: 0,
@@ -593,6 +597,21 @@ impl ControlAuthority {
     pub fn resume_auto(&self, target: ControlTarget) -> TargetState {
         self.set_pause(target, PauseOwner::Operator, false)
     }
+    /// A paired device never changes arming, operator suppression, or IR.
+    pub fn hotkey_pause(&self, paused: bool) {
+        let mut s = self.lock();
+        for target in [ControlTarget::Program, ControlTarget::Presentation] {
+            let t = s.targets.get_mut(&target).unwrap();
+            if t.locks.hotkey_pause != paused {
+                t.generation = t.generation.checked_add(1).expect("generation exhausted");
+                t.locks.hotkey_pause = paused;
+                t.locked = t.locks.operator || t.locks.supervisor || paused;
+            }
+        }
+    }
+    pub fn program_manual_generation(&self) -> u64 {
+        self.lock().targets[&ControlTarget::Program].manual_generation
+    }
     fn gate(s: &State, t: &TargetState, now: i64) -> &'static str {
         if !s.armed {
             "disarmed"
@@ -674,10 +693,26 @@ impl ControlAuthority {
         proposal: ActionProposal,
         now_ms: i64,
     ) -> Result<ActionReceipt, AuthorityError> {
+        self.submit_inner(proposal, now_ms, false)
+    }
+    /// Device requests have their own bounded replay window and a monotonic
+    /// per-device sequence. Keep only the normal recent operator receipts here.
+    pub fn submit_hotkey(&self, proposal: ActionProposal) -> Result<ActionReceipt, AuthorityError> {
+        if proposal.source != ActionSource::Manual
+            || !matches!((proposal.target, proposal.action_kind.as_str(), proposal.expected_generation),
+                (ControlTarget::Program, "select_source", Some(_))
+                | (ControlTarget::Presentation, "next" | "prev", None)) {
+            return Err(error("invalid_hotkey_action"));
+        }
+        self.submit_inner(proposal, self.now_ms(), true)
+    }
+    fn submit_inner(&self, proposal: ActionProposal, now_ms: i64, hotkey: bool)
+        -> Result<ActionReceipt, AuthorityError> {
         let p = proposal.normalize(self.config.strict_fencing)?;
         let fingerprint = p.fingerprint();
         let mut s = self.lock();
         if let Some((prior, id)) = s.requests.get(&p.request_id) {
+            if hotkey {return Err(error("request_id_conflict"));}
             let mut result = s.receipts[id].clone();
             if prior != &fingerprint {
                 result.status = ActionStatus::Rejected;
@@ -691,6 +726,13 @@ impl ControlAuthority {
         }
         let (mut reason, fence) = if p.source == ActionSource::Manual {
             let t = s.targets.get_mut(&p.target).unwrap();
+            if hotkey && p.target == ControlTarget::Program
+                && p.expected_generation != Some(t.manual_generation) {
+                return Err(error("stale_view"));
+            }
+            if p.target == ControlTarget::Program && p.action_kind == "select_source" {
+                t.manual_generation = t.manual_generation.checked_add(1).expect("generation exhausted");
+            }
             t.generation = t.generation.checked_add(1).expect("generation exhausted");
             (String::new(), None)
         } else {
@@ -744,7 +786,7 @@ impl ControlAuthority {
             exec_deadline_ms: None,
             observed_state: ControlValue::Null,
         };
-        if !p.request_id.is_empty() {
+        if !hotkey && !p.request_id.is_empty() {
             s.requests
                 .insert(p.request_id.clone(), (fingerprint, id.clone()));
         }
@@ -958,6 +1000,31 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn conditional_cuts_only_advance_on_manual_selection() {
+        let a = ControlAuthority::default();
+        a.arm();
+        a.hotkey_pause(true);
+        a.manual_lock(ControlTarget::Presentation);
+        a.hotkey_pause(false);
+        let s = a.snapshot();
+        assert!(s.targets[&ControlTarget::Presentation].locked);
+        assert!(!s.targets[&ControlTarget::Program].locked);
+        assert_eq!(a.program_manual_generation(), 0);
+        let cut = |request: &str, generation: u64| {
+            let mut p = ActionProposal::manual(request, ControlTarget::Program, "select_source", ControlValue::Null);
+            p.expected_generation = Some(generation);
+            a.submit_hotkey(p)
+        };
+        cut("one", 0).unwrap();
+        assert_eq!(cut("two", 0).unwrap_err().0, "stale_view");
+        assert_eq!(a.program_manual_generation(), 1);
+        a.submit_now(ActionProposal::manual("operator", ControlTarget::Program, "select_source", ControlValue::Null)).unwrap();
+        assert_eq!(cut("three", 1).unwrap_err().0, "stale_view");
+        cut("four", 2).unwrap();
+        assert_eq!(a.program_manual_generation(), 3);
+    }
 
     #[test]
     fn hotkey_resume_preserves_operator_and_supervisor() {

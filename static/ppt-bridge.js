@@ -45,13 +45,16 @@
         try {
             if (typeof window.__pptStatus === 'function') {
                 var s = window.__pptStatus() || {};
-                return { page: s.page, step: s.step || 0, total_pages: s.total || s.total_pages };
+                var known = Number.isInteger(s.step) && s.step >= 0;
+                return { page: s.page, step: known ? s.step : null, total_pages: s.total || s.total_pages,
+                    supports_steps: known && typeof window.__pptStep === 'function' };
             }
             if (typeof Reveal !== 'undefined' && Reveal.getIndices) {
                 var idx = Reveal.getIndices();
                 return {
                     page: (idx.h || 0) + 1,
-                    step: idx.f || 0,
+                    step: Number.isInteger(idx.f) ? Math.max(0, idx.f + 1) : 0,
+                    supports_steps: typeof Reveal.next === 'function' && typeof Reveal.prev === 'function',
                     total_pages: Reveal.getTotalSlides ? Reveal.getTotalSlides() : null
                 };
             }
@@ -70,7 +73,7 @@
             return;
         }
         if (typeof Reveal !== 'undefined' && Reveal.slide) {
-            Reveal.slide(page - 1, 0, click || 0);
+            Reveal.slide(page - 1, 0, (click || 0) - 1);
             return;
         }
         // 键盘兜底: 无法精确跳页, 尽力而为(从当前页逐步推进)
@@ -83,8 +86,13 @@
         }
     }
 
-    function execStep(dir) {
+    function execStep(dir, requireSteps) {
         if (typeof window.__pptStep === 'function') { window.__pptStep(dir); return; }
+        if (requireSteps) {
+            if (dir > 0) Reveal.next();
+            else Reveal.prev();
+            return;
+        }
         key(dir > 0 ? 'ArrowRight' : 'ArrowLeft');
     }
 
@@ -154,8 +162,11 @@
                 if (msg.expected_deck_id && msg.expected_deck_id !== deckId()) {
                     ok = false; reason = 'deck_mismatch';
                 } else if (msg.action === 'goto') execGoto(msg.page, msg.click || 0);
-                else if (msg.action === 'next') execStep(1);
-                else if (msg.action === 'prev') execStep(-1);
+                else if (msg.require_steps && !(collectStatus() || {}).supports_steps) {
+                    ok = false; reason = 'step_unsupported';
+                }
+                else if (msg.action === 'next') execStep(1, msg.require_steps);
+                else if (msg.action === 'prev') execStep(-1, msg.require_steps);
                 else if (msg.action !== 'ping') { ok = false; reason = 'unknown_action'; }
             } catch (e) { ok = false; reason = 'execution_failed'; }
             if (msg.action_id) {

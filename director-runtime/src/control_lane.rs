@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(test)]
+use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Lane {
@@ -9,13 +11,27 @@ pub(super) struct Lane {
 }
 pub(super) struct Permit<'a>(&'a Lane);
 impl Lane {
+    #[cfg(test)]
     pub(super) fn enter(
         &self,
         id: &str,
         manual: bool,
         admission: impl Sized,
     ) -> Option<Permit<'_>> {
-        let deadline = Instant::now() + Duration::from_millis(800);
+        self.enter_until(
+            id,
+            manual,
+            admission,
+            Instant::now() + Duration::from_millis(800),
+        )
+    }
+    pub(super) fn enter_until(
+        &self,
+        id: &str,
+        manual: bool,
+        admission: impl Sized,
+        deadline: Instant,
+    ) -> Option<Permit<'_>> {
         let mut q = self.queue.lock().unwrap();
         // The head holds the permit through receipt completion.
         if q.len() >= 32 || (!manual && !q.is_empty()) {

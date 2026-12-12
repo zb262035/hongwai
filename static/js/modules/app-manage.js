@@ -7,7 +7,7 @@ let _hctrlTimer = null;
     const el = document.getElementById('hctrl-snippet');
     if (!el) return;
     el.textContent = '<script src="' + location.protocol + '//' + location.host
-        + '/static/ppt-bridge.js?v=20260908a"><\/script>';
+        + '/static/ppt-bridge.js?v=20261212hk1"><\/script>';
 })();
 
 async function refreshHtmlCtrl() {

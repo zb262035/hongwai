@@ -1,22 +1,23 @@
 {
   "schema_version": 1,
   "workspace": {
-    "path": "C:/hongwai-next",
-    "branch": "develop/h0-isolated",
+    "path": "C:/hongwai-next/.hotkey-dev",
+    "branch": "codex/hotkey-v1",
     "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
-    "protocol_commit": "586691acadf342269f615038ad719b2d39bcc740",
-    "source_file_count": 234,
-    "source_tree_sha256": "b55aaf0de27b7c6b26855aef4eceabd2035ff5678a554ac4e8ca0bb9d66ac508",
+    "protocol_commit": "9c7ba5d16a73f2d5c6ee4f539ddfe2749e0b7dc2",
+    "source_file_count": 256,
+    "source_tree_sha256": "4c4c27d2588e74b8fdc02f15fb22c8da4724eafa49efaa94a9fef772d9b44b9c",
     "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
     "sha256": {
-      "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",
-      "docs/contracts/PROTOCOL_V1.md": "dc68dead5a9ab0c2ecc80cad1d2d88e31ff5fc083a1c60e37bc3b0806b24a781",
+      "docs/MASTER_PLAN_V2.md": "da3d5c3756239da7d5cec611a3103a7afc4e71aee30939ec8b39d2f00fee8d06",
+      "docs/contracts/PROTOCOL_V1.md": "d590f58df260ef9a4b35a81839ae715031ec7e56e06aadc0eaeb8209dbeff09d",
+      "docs/contracts/HOTKEY_V1.md": "bdc703baaa4de5edb4964a04720688a5d6b4128afdab1300836a8cb6155405e2",
       "docs/contracts/control_authority_vectors.json": "e0c0d6c7dc9f1908f25092890780609039517ef3ce5ea34a6f3a2318f85ebddc"
     }
   },
   "rustdesk_p0": {
     "source_file_count": 1140,
-    "source_tree_sha256": "e8c8ada4a2edbe5c7fbd20567eb87f7bb7eb462f57f9379411d9c30df6e4dcf7",
+    "source_tree_sha256": "d5381810fc8747769f6dbf123e12c3c2278c7897ea300249bedbff73e3a2af30",
     "dirty": true,
     "branch": "infrared/p0-isolated-ui",
     "head_commit": "392fd487672c10f44936a5b99223e079dd6ccb9f",
@@ -54,11 +55,11 @@
   "director": {
     "pure_std": true,
     "external_crate_count": 0,
-    "cargo_toml_sha256": "b41d86f2ef2b85b602925649762a04b9443c07116dd86e9a5b80794dea4459bc"
+    "cargo_toml_sha256": "b948206d6bad4eb24cc23d76e5976d9ea09d5568ec5463b4c13f17e0f13357a3"
   },
   "director_runtime": {
-    "cargo_toml_sha256": "3c31e8e8b49d24af7748da5ce7337670fa1adfb2700faade8b6bbe2b5743dc70",
-    "cargo_lock_sha256": "abf79754a0f6101267ea6f178cd4f9a69815383b967fd155a6db6209fb360aab",
+    "cargo_toml_sha256": "8095ca405ca4774e1f6dfb91b4e1b8c069370f5918787468311a64ac507c3230",
+    "cargo_lock_sha256": "65eae1371ade2057086e2097c547da7b50530804887e797d92096ae2b1ddac49",
     "locked_crates": [
       {
         "name": "addr2line",
@@ -131,6 +132,11 @@
         "kind": "external"
       },
       {
+        "name": "deranged",
+        "version": "0.3.11",
+        "kind": "external"
+      },
+      {
         "name": "digest",
         "version": "0.10.7",
         "kind": "external"
@@ -177,12 +183,22 @@
       },
       {
         "name": "getrandom",
+        "version": "0.2.15",
+        "kind": "external"
+      },
+      {
+        "name": "getrandom",
         "version": "0.3.2",
         "kind": "external"
       },
       {
         "name": "gimli",
         "version": "0.29.0",
+        "kind": "external"
+      },
+      {
+        "name": "hex",
+        "version": "0.4.3",
         "kind": "external"
       },
       {
@@ -241,8 +257,18 @@
         "kind": "external"
       },
       {
+        "name": "num-conv",
+        "version": "0.1.0",
+        "kind": "external"
+      },
+      {
         "name": "object",
         "version": "0.36.1",
+        "kind": "external"
+      },
+      {
+        "name": "once_cell",
+        "version": "1.19.0",
         "kind": "external"
       },
       {
@@ -253,6 +279,11 @@
       {
         "name": "pin-utils",
         "version": "0.1.0",
+        "kind": "external"
+      },
+      {
+        "name": "powerfmt",
+        "version": "0.2.0",
         "kind": "external"
       },
       {
@@ -291,8 +322,33 @@
         "kind": "external"
       },
       {
+        "name": "rcgen",
+        "version": "0.13.2",
+        "kind": "external"
+      },
+      {
+        "name": "ring",
+        "version": "0.17.14",
+        "kind": "external"
+      },
+      {
         "name": "rustc-demangle",
         "version": "0.1.24",
+        "kind": "external"
+      },
+      {
+        "name": "rustls",
+        "version": "0.23.28",
+        "kind": "external"
+      },
+      {
+        "name": "rustls-pki-types",
+        "version": "1.15.1",
+        "kind": "external"
+      },
+      {
+        "name": "rustls-webpki",
+        "version": "0.103.16",
         "kind": "external"
       },
       {
@@ -351,6 +407,11 @@
         "kind": "external"
       },
       {
+        "name": "subtle",
+        "version": "2.6.1",
+        "kind": "external"
+      },
+      {
         "name": "syn",
         "version": "2.0.98",
         "kind": "external"
@@ -366,6 +427,16 @@
         "kind": "external"
       },
       {
+        "name": "time",
+        "version": "0.3.36",
+        "kind": "external"
+      },
+      {
+        "name": "time-core",
+        "version": "0.1.2",
+        "kind": "external"
+      },
+      {
         "name": "tokio",
         "version": "1.44.2",
         "kind": "external"
@@ -373,6 +444,11 @@
       {
         "name": "tokio-macros",
         "version": "2.5.0",
+        "kind": "external"
+      },
+      {
+        "name": "tokio-rustls",
+        "version": "0.26.0",
         "kind": "external"
       },
       {
@@ -393,6 +469,11 @@
       {
         "name": "unicode-ident",
         "version": "1.0.12",
+        "kind": "external"
+      },
+      {
+        "name": "untrusted",
+        "version": "0.9.0",
         "kind": "external"
       },
       {
@@ -514,11 +595,21 @@
         "name": "wit-bindgen-rt",
         "version": "0.39.0",
         "kind": "external"
+      },
+      {
+        "name": "yasna",
+        "version": "0.5.2",
+        "kind": "external"
+      },
+      {
+        "name": "zeroize",
+        "version": "1.8.1",
+        "kind": "external"
       }
     ]
   },
   "sender_distribution_policy": {
-    "scope": "Windows/macOS senders use standard unidirectional screen sharing only.",
+    "scope": "Windows/macOS share screens over unidirectional video channels. A separately paired Windows companion sends only configured TV2 source, TV3 step and pause/resume commands to the Director over pinned TLS.",
     "excluded": [
       "remote keyboard/mouse injection",
       "clipboard",
@@ -541,6 +632,7 @@
     "pending_hardware_acceptance": [
       "3 physical TVs plus Operator output binding/hotplug",
       "Wireless Windows/macOS senders: 1/2/4 x 1080p30",
+      "Two Windows hotkey devices, actual sleep/wake and private LAN reconnection",
       "Real microphone 500-clip corpus (corpus_kind=real)",
       "Real serial IR emitter",
       "Real PowerPoint COM slideshow and independent HTML window",

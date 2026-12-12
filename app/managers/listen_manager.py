@@ -167,19 +167,58 @@ class ListenManager:
         remote = getattr(self, '_remote_ir_authorizer', None)
         client = getattr(router, 'client', None) or getattr(remote, 'client', None)
         fetched_at = time.monotonic()
+        with self._cached_fence_lock:
+            version = getattr(self, '_fence_version', 0)
         try:
             fence = deepcopy(client.fetch_fence(ttl_ms=ttl_ms)) if client else None
             if fence is not None:
                 fence['expires_at_monotonic'] = fetched_at + ttl_ms / 1000.0
-            with self._cached_fence_lock:
-                if _stop is None or not _stop.is_set():
-                    self._cached_fence = fence
-            return deepcopy(fence)
         except Exception:
+            fence = None
+        with self._cached_fence_lock:
+            if ((_stop is not None and _stop.is_set())
+                    or version != getattr(self, '_fence_version', 0)):
+                return None
+            self._cached_fence = fence
+            controller = getattr(self, '_speaker_video_controller', None)
+            if controller is not None:
+                controller.observe_fence(fence)
+        return deepcopy(fence)
+
+    def _watch_control_changes(self, client, stop, wake):
+        """Wait off the audio and refresh threads. A notice is never itself a fence."""
+        while not stop.is_set():
             with self._cached_fence_lock:
-                if _stop is None or not _stop.is_set():
-                    self._cached_fence = None
-            return None
+                prior = self._cached_fence
+            if prior is None:
+                stop.wait(0.025)
+                continue
+            try:
+                observed = client.wait_for_control_change(prior)
+                if observed is None:
+                    continue
+            except Exception:
+                # The normal refresh also covers older Directors and reconnects.
+                # Never stamp a queued utterance with a fence fetched after capture.
+                stop.wait(0.25)
+                wake.set()
+                continue
+            with self._cached_fence_lock:
+                current = self._cached_fence
+                if stop.is_set() or current is None:
+                    continue
+                fields = ('boot_epoch', 'recognition_session_id', 'target_generations')
+                if any(current.get(k) != prior.get(k) for k in fields):
+                    continue  # A concurrent refresh already discovered a change.
+                self._fence_version = getattr(self, '_fence_version', 0) + 1
+                self._cached_fence = None
+                controller = getattr(self, '_speaker_video_controller', None)
+                if controller is not None and (
+                        observed['boot_epoch'] != prior['boot_epoch']
+                        or observed['recognition_session_id'] != prior['recognition_session_id']
+                        or observed['target_generations']['program'] != prior['target_generations']['program']):
+                    controller.observe_fence(None)
+            wake.set()
 
     def _fence_refresher_loop(self, stop):
         while not stop.is_set():
@@ -213,6 +252,13 @@ class ListenManager:
                                       args=(stop_event,), name='fence-refresher', daemon=True)
             self._fence_thread = self._fence_refresher_thread = thread
             thread.start()
+            client = getattr(router, 'client', None) or getattr(remote, 'client', None)
+            if callable(getattr(type(client), 'wait_for_control_change', None)):
+                self._fence_watch_thread = threading.Thread(
+                    target=self._watch_control_changes,
+                    args=(client, stop_event, self._fence_refresher_wake),
+                    name='director-generation-watch', daemon=True)
+                self._fence_watch_thread.start()
         elif not active:
             stop = getattr(self, '_fence_stop_event', None)
             if stop is not None:
@@ -222,7 +268,11 @@ class ListenManager:
                 wake.set()
             self._fence_thread = self._fence_refresher_thread = None
             with self._cached_fence_lock:
+                self._fence_version = getattr(self, '_fence_version', 0) + 1
                 self._cached_fence = None
+                controller = getattr(self, '_speaker_video_controller', None)
+                if controller is not None:
+                    controller.observe_fence(None)
 
     def _capture_control_fence(self, ttl_ms=5000):
         captured_at = time.monotonic()

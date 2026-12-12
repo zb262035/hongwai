@@ -523,7 +523,7 @@ async fn dispatch(
     if !protocol_scope(role, &request.method, &request.path) {
         return failure(403);
     }
-    if matches!((request.method.as_str(), request.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals"))
+    if matches!((request.method.as_str(), request.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals" | "/api/control/watch"))
         && !principal.as_ref().map_or(false, |p| p.active) { return failure(403); }
     request.recognition_principal = principal;
     request.role = Some(role);
@@ -552,7 +552,7 @@ fn protocol_scope(role: Role, method: &str, path: &str) -> bool {
                     || path.starts_with("/api/actions/")
                     || path.starts_with("/api/observations/")))
                 || (method == "POST"
-                    && (path == "/api/proposals"
+                    && (path == "/api/proposals" || path == "/api/control/watch"
                         || (path.starts_with("/api/actions/") && path.ends_with("/result"))))
         }
     }

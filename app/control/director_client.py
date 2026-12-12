@@ -101,6 +101,19 @@ class RemoteDirectorClient:
             raise ValueError("Invalid fence TTL")
         return self._request("GET", "/api/control/fence?" + parse.urlencode({"ttl_ms": ttl_ms}))
 
+    def wait_for_control_change(self, fence):
+        """Long poll the authenticated loopback port. Never renew captured evidence."""
+        keys = ("boot_epoch", "recognition_session_id", "target_generations")
+        current = {k: fence[k] for k in keys}
+        observed = self._request("POST", "/api/control/watch", current)
+        if (not isinstance(observed.get("boot_epoch"), str)
+                or not isinstance(observed.get("recognition_session_id"), str)
+                or not isinstance(observed.get("target_generations"), dict)
+                or set(observed["target_generations"]) != set(current["target_generations"])
+                or any(type(g) is not int or g < 0 for g in observed["target_generations"].values())):
+            raise DirectorUnavailable("director_invalid_observation")
+        return observed if observed != current else None
+
     def capture_fence_snapshot(self, ttl_ms=5000):
         captured_at = time.monotonic()
         try:

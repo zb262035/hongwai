@@ -180,6 +180,48 @@ class PolicyTests(DatabaseCase):
             self.assertEqual(self.controller.handle_decision(evidence, duplicate, frozen_fence=self.fence)['action'], 'noop')
         self.assertEqual(len(self.director.calls), 2)
 
+    def test_manual_cut_invalidates_same_speaker_and_stale_receipt(self):
+        storage.set_auto_video_mode('live')
+        c = self.controller
+        first = self.fence
+        second = self.director.fetch_fence(5000)
+        c.observe_fence(first)
+        def late(_):
+            c.observe_fence(second)
+            return {'status': 'completed'}
+        self.director.submit_proposal = late
+        c.handle_decision(self.evidence, self.decision, frozen_fence=first)
+        self.assertIsNone(c._applied_speaker)
+        fresh = replace(self.evidence, audio_id='new')
+        maintained = self.tracker.ingest(fresh)
+        self.assertFalse(maintained.switched)
+        self.assertEqual(c.handle_decision(fresh, maintained, frozen_fence=first)['reason'], 'stale_generation')
+        self.assertEqual(c.handle_decision(fresh, maintained, frozen_fence=second)['action'], 'completed')
+        self.assertEqual(c.handle_decision(fresh, maintained, frozen_fence=second)['action'], 'noop')
+        third = self.director.fetch_fence(5000)
+        c.observe_fence(third)
+        self.director.submit_proposal = lambda _: {'status': 'completed'}
+        self.assertEqual(c.handle_decision(fresh, maintained, frozen_fence=third)['action'], 'completed')
+
+    def test_prompt_debounce_is_scoped_to_current_program_and_boot(self):
+        storage.set_auto_video_mode('live')
+        self.director.status = 'completed'
+        c = self.controller
+        def hit(fence):
+            return c.trigger_prompt_switch('alice', '看大屏幕', audio_id='a',
+                ended_at=self.now, frozen_fence=fence)['action']
+        c.observe_fence(self.fence)
+        self.assertEqual(hit(self.fence), 'completed')
+        self.assertEqual(hit(self.fence), 'debounced')
+        second = self.director.fetch_fence(5000)
+        c.observe_fence(second)
+        self.assertEqual(hit(self.fence), 'rejected')
+        self.assertEqual(hit(second), 'completed')
+        restart = dict(second, boot_epoch='new')
+        c.observe_fence(restart)
+        self.assertEqual(hit(restart), 'completed')
+        self.assertEqual(len(self.director.calls), 3)
+
     def test_off(self):
         self.assertEqual(self.controller.handle_decision(self.evidence, self.decision, frozen_fence=self.fence),
                          {'mode': 'off', 'action': 'ignored', 'reason': 'mode_off'})

@@ -93,6 +93,38 @@ class ListenSpeakerEvidenceTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertIsNone(m._cached_fence)
 
+    def test_generation_notice_rejects_refresh_that_started_before_cut(self):
+        import threading
+        from types import SimpleNamespace
+        m = self.listener
+        prior = dict(boot_epoch='boot', recognition_session_id='sid',
+                     target_generations={'program': 0}, fence_id='prior')
+        current = dict(prior, target_generations={'program': 1}, fence_id='fresh')
+        client = Mock()
+        m._presentation_router = SimpleNamespace(client=client)
+        m._cached_fence = prior
+        m._cached_fence_lock = threading.Lock()
+        m._speaker_video_controller = Mock()
+        stop, wake = threading.Event(), threading.Event()
+        client.wait_for_control_change.return_value = current
+        def late(**kwargs):
+            thread = threading.Thread(target=m._watch_control_changes, args=(client, stop, wake))
+            thread.start()
+            try:
+                self.assertTrue(wake.wait(1))
+            finally:
+                stop.set()
+                thread.join(2)
+            return prior
+        client.fetch_fence.side_effect = late
+        self.assertIsNone(m.refresh_fence_cache())
+        self.assertIsNone(m._capture_control_fence())
+        m._speaker_video_controller.observe_fence.assert_called_once_with(None)
+        client.fetch_fence.side_effect = None
+        client.fetch_fence.return_value = current
+        m.refresh_fence_cache()
+        self.assertEqual(m._capture_control_fence()['fence_id'], 'fresh')
+
     def test_browser_and_server_share_fence_refresher_lifecycle(self):
         import threading
         from types import SimpleNamespace

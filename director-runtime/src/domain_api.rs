@@ -60,6 +60,7 @@ pub struct DirectorApp {
     presentation_lane: Arc<control_lane::Lane>,
     program_lane: Arc<control_lane::Lane>,
     admission: Arc<Mutex<()>>,
+    control_changed: tokio::sync::watch::Sender<()>,
 }
 
 type ApiResult = Result<Value, HttpResponse>;
@@ -210,7 +211,7 @@ impl DirectorApp {
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
         Ok(Self {cast_ingress:Arc::new(Mutex::new(None)),overlays:Arc::new(crate::overlay_store::OverlayStore::open(&state_dir)),authority,policy,pool,layout_manager,output_manager,
-            state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_lane:Arc::default(),program_lane:Arc::default(),admission:Arc::default(),config_lock:Arc::new(Mutex::new(()))})
+            state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_lane:Arc::default(),program_lane:Arc::default(),admission:Arc::default(),config_lock:Arc::new(Mutex::new(())),control_changed:tokio::sync::watch::channel(()).0})
     }
     pub fn cast_passphrase(&self)->Result<Option<String>,VaultError> {self.vault.as_ref().ok_or(VaultError::InvalidFormat)?.get("__cast_passphrase__")}
     pub fn register_cast_source(&self,id:&str,index:usize)->Result<(),String> {
@@ -282,6 +283,7 @@ impl DirectorApp {
         // Admission/dedup precedes serialization; execution deadline starts only
         // once this action owns the presentation dispatch lane.
         let manual = p.source == ActionSource::Manual;
+        if manual { self.control_changed.send_replace(()); }
         let permit = match p.target {
             ControlTarget::Program => self.program_lane.enter(&r.action_id, manual, admission),
             ControlTarget::Presentation => self.presentation_lane.enter(&r.action_id, manual, admission),
@@ -321,7 +323,7 @@ impl DirectorApp {
         if !req.role.map_or(false,|r|allowed.contains(&r)) {return HttpResponse::empty(403);}
         if req.method=="GET" && req.path.starts_with("/api/preview/") {return self.preview(&req.path, accepts_gzip(&req.headers));}
         if matches!((req.method.as_str(), req.path.as_str()), ("GET", "/api/control/fence") | ("POST", "/api/proposals")) && !req.recognition_principal.as_ref().map_or(false, |p|p.active) {return HttpResponse::empty(403);}
-        let guarded=matches!((req.method.as_str(),req.path.as_str()),("GET","/api/control/fence")|("POST","/api/proposals")|("POST","/api/control/recognition_session/rotate"));
+        let guarded=matches!((req.method.as_str(),req.path.as_str()),("GET","/api/control/fence")|("POST","/api/control/recognition_session/rotate"));
         let _rotation=if guarded {Some(self.rotation_lock.lock().unwrap_or_else(|e|e.into_inner()))} else {None};
         if matches!(req.path.as_str(),"/api/control/fence"|"/api/proposals") {
             let valid=req.recognition_principal.as_ref().map_or(false,|p|p.active
@@ -330,6 +332,9 @@ impl DirectorApp {
             if !valid {return HttpResponse::empty(403);}
         }
         let result=self.route(&req);
+        if result.is_ok() && req.method == "POST" && req.path.starts_with("/api/control/") {
+            self.control_changed.send_replace(());
+        }
         let mut response=match result {Ok(v)=>HttpResponse::json(200,v),Err(r)=>r};
         if req.path=="/api/control/recognition_session/rotate" || req.path.starts_with("/api/credentials") || req.path.starts_with("/api/cast/") || req.path.ends_with("/overlay/bitmap") {response.headers.push(("Cache-Control".into(),"no-store".into()));}
         response
@@ -650,7 +655,7 @@ impl RequestHandler for DirectorApp {
             ("GET","/api/presentation/target")|("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>&[Operator],
             ("POST","/api/control/recognition_session/rotate")=>&[Supervisor],
             ("POST","/api/control/disarm")=>&[Operator,Supervisor],
-            ("GET","/api/control/fence")|("POST","/api/proposals")=>&[Recognition],
+            ("GET","/api/control/fence")|("POST","/api/proposals"|"/api/control/watch")=>&[Recognition],
             ("GET","/api/observations/presentation"|"/api/actions")=>&[Operator,Recognition],
             ("GET","/api/control/status"|"/api/sources"|"/api/layout"|"/api/outputs/physical"|"/api/outputs/bindings"|"/api/preview/tv1.bmp"|"/api/preview/tv2.bmp")|
             ("POST","/api/control/arm"|"/api/control/lock"|"/api/control/resume"|"/api/control/override"|"/api/sources"|"/api/layout/apply"|"/api/layout/discard"|"/api/program/select"|"/api/outputs/bind")|
@@ -672,6 +677,9 @@ impl RequestHandler for DirectorApp {
     }
     fn handle(&self,request:HttpRequest) -> HandlerFuture<'_,HttpResponse> {
         Box::pin(async move {
+            if request.method == "POST" && request.path == "/api/control/watch" {
+                return self.watch_control(&request).await;
+            }
             let permit=if request.method=="GET" && request.path.starts_with("/api/preview/") {
                 if !request.role.map_or(false,|r|self.allowed_roles(&request.method,&request.path).contains(&r)) {return HttpResponse::empty(403);}
                 match self.previews.clone().try_acquire_owned() {Ok(p)=>Some(p),Err(_)=>return HttpResponse::empty(503)}
@@ -679,6 +687,40 @@ impl RequestHandler for DirectorApp {
             let app=self.clone();
             tokio::task::spawn_blocking(move||{let _permit=permit;app.dispatch(request)}).await.unwrap_or_else(|_|internal())
         })
+    }
+}
+
+impl DirectorApp {
+    // Subscribe before reading the snapshot. A missed notification during
+    // reconnect is recovered by comparing the last known generation tuple.
+    async fn watch_control(&self, req: &HttpRequest) -> HttpResponse {
+        let Some(principal) = req.recognition_principal.as_ref()
+            .filter(|p| p.active && matches!(req.role, Some(Role::Recognition))) else {
+            return HttpResponse::empty(403);
+        };
+        let Ok(prior) = serde_json::from_slice::<Value>(&req.body) else {
+            return bad("invalid_watch");
+        };
+        let mut subscription = self.control_changed.subscribe();
+        let view = || {
+            let snapshot = self.authority.snapshot();
+            if !self.policy.is_active_session(&principal.session_id)
+                || snapshot.recognition_session_id.as_ref() != Some(&principal.session_id) {
+                return None;
+            }
+            let generations: BTreeMap<_, _> = snapshot.targets.iter()
+                .map(|(target, state)| (target.as_str(), state.generation)).collect();
+            Some(json!({"boot_epoch":snapshot.boot_epoch,
+                "recognition_session_id":snapshot.recognition_session_id,
+                "target_generations":generations}))
+        };
+        let Some(current) = view() else {return HttpResponse::empty(403)};
+        if current != prior {return HttpResponse::json(200, current)}
+        let _ = tokio::time::timeout(Duration::from_millis(850), subscription.changed()).await;
+        match view() {
+            Some(value) => HttpResponse::json(200, value),
+            None => HttpResponse::empty(403),
+        }
     }
 }
 
@@ -1117,6 +1159,30 @@ mod tests {
             "expected_generation":fence["target_generations"][target],"ttl_ms":5000,"capture_age_ms":0})
     }
 
+    #[tokio::test]
+    async fn generation_watch_is_session_scoped_and_recovers_missed_changes() {
+        let dir = StateDir::new();
+        let mut f = Fixture::open(&dir.0).await;
+        let url = "/api/control/watch";
+        let prior = f.json("r","POST",url,json!({})).await;
+        assert!(prior.get("fence_id").is_none());
+        assert_eq!(f.request("o","POST",url,json!({})).await.0,403);
+        let notice = f.json("r","POST",url,prior.clone());
+        let manual = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            f.json("o","POST","/api/control/override",json!({"target":"program"})).await;
+        };
+        let (changed, _) = tokio::time::timeout(Duration::from_millis(650), async {
+            tokio::join!(notice, manual)
+        }).await.unwrap();
+        assert_eq!(changed["boot_epoch"],prior["boot_epoch"]);
+        assert_eq!(changed["target_generations"]["program"].as_u64().unwrap(),
+            prior["target_generations"]["program"].as_u64().unwrap()+1);
+        assert_eq!(f.json("r","POST",url,prior).await,changed);
+        f.json("s","POST","/api/control/recognition_session/rotate",json!({})).await;
+        assert_eq!(f.request("r","POST",url,changed).await.0,403);
+        f.server.shutdown().await.unwrap();
+    }
     #[tokio::test]
     async fn session_bound_results_whitelist_and_receipt_recovery() {
         let dir=StateDir::new();let mut f=Fixture::open(&dir.0).await;

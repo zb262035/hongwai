@@ -247,11 +247,14 @@ class CrossTrackBleedArbiter:
     def should_suppress(self, track_id: str, started_at: float, ended_at: float,
                         segment_snr_db: float, *, enabled: bool = True, window_ms: int = 200,
                         snr_margin_db: float = 6.0, min_envelope_corr: float = 0.45,
-                        strong_speaker_snr_db: float = 18.0) -> tuple[bool, str | None, float]:
+                        strong_speaker_snr_db: float = 18.0,
+                        turn_taking: bool = False) -> tuple[bool, str | None, float]:
         if not enabled:
             return False, None, 0.0
         window = window_ms / 1000
         with self._lock:
+            if turn_taking:
+                return self._overlapping_source(track_id, started_at, ended_at, window, snr_margin_db)
             own_env = [(t, r) for t, _s, r, _sp in self._frames.get(track_id, ())
                        if started_at - window <= t <= ended_at + window]
             contenders = {}
@@ -276,6 +279,36 @@ class CrossTrackBleedArbiter:
                 if corr is not None and corr < min_envelope_corr:
                     return False, None, margin
             return True, winner, margin
+
+    def _overlapping_source(self, track_id, start, end, window, required_margin):
+        """Only suppress a copy when another mic dominates most voiced frames."""
+        own = [(t, snr) for t, snr, _, _ in self._frames.get(track_id, ())
+               if start < t <= end and snr >= 6]
+        if not own:
+            return False, None, 0.0
+        # Both capture paths timestamp 100 ms chunks. Align to the nearest frame
+        # without letting the previous speaker's tail win the next turn.
+        tolerance = min(window, 0.05)
+        winner = None
+        best_margin = required_margin
+        for other, frames in self._frames.items():
+            if other == track_id:
+                continue
+            peers = [(t, snr) for t, snr, _, _ in frames
+                     if start - tolerance <= t <= end + tolerance and snr >= 6]
+            if not peers:
+                continue
+            margins = []
+            for timestamp, snr in own:
+                nearest, level = min(peers, key=lambda frame: abs(frame[0] - timestamp))
+                if abs(nearest - timestamp) <= tolerance:
+                    margins.append(level - snr)
+            if sum(delta > required_margin for delta in margins) * 2 <= len(own):
+                continue
+            margin = float(np.median(margins))
+            if margin > best_margin:
+                winner, best_margin = other, margin
+        return (True, winner, best_margin) if winner else (False, None, 0.0)
 
     def has_other_tracks(self, track_id: str) -> bool:
         with self._lock:
@@ -858,6 +891,7 @@ class MultiTrackAudioHub:
         max_duration_s: float = 8.0,
         adapter_kwargs: dict[str, dict[str, Any]] | None = None,
         peer_active_provider: Callable[[], bool] | None = None,
+        turn_taking_provider: Callable[[], bool] | None = None,
     ) -> None:
         self._registry = registry
         self._arbiter = bleed_arbiter or CrossTrackBleedArbiter()
@@ -871,6 +905,7 @@ class MultiTrackAudioHub:
         self._max_duration_s = max_duration_s
         self._adapter_kwargs = adapter_kwargs or {}
         self._peer_active_provider = peer_active_provider or (lambda: False)
+        self._turn_taking_provider = turn_taking_provider or (lambda: False)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -991,11 +1026,18 @@ class MultiTrackAudioHub:
         bleed_window_ms = int(bleed_cfg.get('window_ms', 200))
         if bleed_enabled and bleed_window_ms > 0 and self._peer_active_provider() and not self._stop_event.is_set():
             self._stop_event.wait(min(bleed_window_ms, 200) / 1000.0)
+        turn_taking = self._turn_taking_provider()
+        compare_from = started_at
+        if turn_taking and snrs:
+            # Frame timestamps mark chunk ends. Exclude pre-roll from the vote,
+            # but keep it in the waveform for recognition.
+            compare_from = max(started_at, ended_at - (len(snrs) - 0.5) * state.chunk_samples / 16000)
         suppressed, winner, margin = self._arbiter.should_suppress(
-            state.config.track_id, started_at, ended_at, seg_snr,
+            state.config.track_id, compare_from, ended_at, seg_snr,
             enabled=bleed_enabled,
             window_ms=bleed_window_ms,
             snr_margin_db=float(bleed_cfg.get('snr_margin_db', 6.0)),
+            turn_taking=turn_taking,
         )
         if suppressed:
             with self._lock:
@@ -1113,6 +1155,12 @@ class MultiTrackAudioHub:
                     state.vad.reset()
         return True, completed
 
+    def _emit_completed(self, completed):
+        if len(completed) > 1 and self._turn_taking_provider():
+            completed.sort(key=lambda segment: segment[-1])
+        for item in completed:
+            self._emit_segment(*item)
+
     def _vad_loop(self) -> None:
         while not self._stop_event.is_set():
             self._frame_event.wait(timeout=0.03)
@@ -1132,8 +1180,7 @@ class MultiTrackAudioHub:
                         completed.extend(segs)
                 if not progressed:
                     break
-            for item in completed:
-                self._emit_segment(*item)
+            self._emit_completed(completed)
         # Flush trailing speech segments on clean stop.
         with self._lock:
             states = list(self._states.values())
@@ -1145,8 +1192,7 @@ class MultiTrackAudioHub:
                 seg = self._pop_segment(state, state.last_ts or time.monotonic())
                 if seg is not None:
                     completed.append(seg)
-        for item in completed:
-            self._emit_segment(*item)
+        self._emit_completed(completed)
 
     def get_statuses(self) -> list[dict]:
         with self._lock:

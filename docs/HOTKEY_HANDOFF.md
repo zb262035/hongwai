@@ -1,6 +1,6 @@
 # Windows 发送端热键 v1 验收交接
 
-开发分支 `codex/hotkey-v1` 从 `38e35dc` 开始。当前验收目录为 `C:\hongwai-next\.hotkey-dev`，和现场使用的父工作区隔离。对应 agy 会话 `a642167d-5b11-4f52-ba26-c875fb8db15b`。设计和接口见 [HOTKEY_V1](contracts/HOTKEY_V1.md)。
+开发分支 `codex/hotkey-v1` 从 `38e35dc` 开始，交接前已同步开发主线至 `ec4613d`，包含多人轮流发言和取消慢推理自动降级的修复。以下评审差异以 `ec4613d` 为基准。当前验收目录为 `C:\hongwai-next\.hotkey-dev`，和现场使用的父工作区隔离。对应 agy 会话 `a642167d-5b11-4f52-ba26-c875fb8db15b`。设计和接口见 [HOTKEY_V1](contracts/HOTKEY_V1.md)。
 
 ## 从这里复核
 
@@ -9,8 +9,8 @@
 ```powershell
 Set-Location -LiteralPath C:\hongwai-next\.hotkey-dev
 git status --short --branch
-git diff --stat 38e35dc..HEAD
-git log --oneline 38e35dc..HEAD
+git diff --stat ec4613d..HEAD
+git log --oneline ec4613d..HEAD
 
 $py = 'C:/hongwai-next-tools/python-env/python.exe'
 & $py scripts/verify_hotkey_v1.py --packages

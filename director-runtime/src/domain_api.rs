@@ -57,7 +57,9 @@ pub struct DirectorApp {
     // Serializes file configuration mutations only; never backend teardown or authority.
     config_lock: Arc<Mutex<()>>,
     rotation_lock: Arc<Mutex<()>>,
-    presentation_exec_lock: Arc<Mutex<()>>,
+    presentation_lane: Arc<control_lane::Lane>,
+    program_lane: Arc<control_lane::Lane>,
+    admission: Arc<Mutex<()>>,
 }
 
 type ApiResult = Result<Value, HttpResponse>;
@@ -133,7 +135,7 @@ fn query_request_id(query: &str) -> Result<String,HttpResponse> {
     found.ok_or_else(||bad("missing_request_id"))
 }
 fn target_state(t: &TargetState) -> Value {
-    json!({"generation":t.generation,"locked":t.locked,"suppress_until_ms":t.suppress_until_ms,
+    json!({"generation":t.generation,"locked":t.locked,"locks":{"operator":t.locks.operator,"supervisor":t.locks.supervisor,"hotkey_pause":t.locks.hotkey_pause},"suppress_until_ms":t.suppress_until_ms,
         "observed_state":wire(&t.observed_state),"last_action_id":t.last_action_id})
 }
 fn snapshot(s: AuthoritySnapshot) -> Value {
@@ -208,7 +210,7 @@ impl DirectorApp {
         authority.rotate_recognition_session(Some("bootstrap".into())).map_err(io::Error::other)?;
         policy.bind_initial_session("bootstrap");
         Ok(Self {cast_ingress:Arc::new(Mutex::new(None)),overlays:Arc::new(crate::overlay_store::OverlayStore::open(&state_dir)),authority,policy,pool,layout_manager,output_manager,
-            state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_exec_lock:Arc::new(Mutex::new(())),config_lock:Arc::new(Mutex::new(()))})
+            state_dir,enumerate_outputs,presentation_hook,local_windows:Arc::new(LocalWindowManager::win32()),vault:None,output_controller:None,previews:Arc::new(Semaphore::new(2)),rotation_lock:Arc::new(Mutex::new(())),presentation_lane:Arc::default(),program_lane:Arc::default(),admission:Arc::default(),config_lock:Arc::new(Mutex::new(()))})
     }
     pub fn cast_passphrase(&self)->Result<Option<String>,VaultError> {self.vault.as_ref().ok_or(VaultError::InvalidFormat)?.get("__cast_passphrase__")}
     pub fn register_cast_source(&self,id:&str,index:usize)->Result<(),String> {
@@ -259,6 +261,7 @@ impl DirectorApp {
             Some(id)
         } else {None};
         if !matches!(p.target,ControlTarget::Program|ControlTarget::Ir|ControlTarget::Presentation) {return Err(bad("unsupported_target"));}
+        let admission=self.admission.lock().unwrap();
         let prior=self.authority.get_receipt_by_request_id(&p.request_id);
         if prior.is_none() {
             if let Some(ref id) = selected {
@@ -278,7 +281,12 @@ impl DirectorApp {
         }
         // Admission/dedup precedes serialization; execution deadline starts only
         // once this action owns the presentation dispatch lane.
-        let _presentation = if p.target==ControlTarget::Presentation {Some(self.presentation_exec_lock.try_lock())} else {None};
+        let manual = p.source == ActionSource::Manual;
+        let permit = match p.target {
+            ControlTarget::Program => self.program_lane.enter(&r.action_id, manual, admission),
+            ControlTarget::Presentation => self.presentation_lane.enter(&r.action_id, manual, admission),
+            _ => { drop(admission); None },
+        };
         let r=self.authority.mark_executing_now(&r.action_id).map_err(|e|bad(&e.0))?;
         if r.status!=ActionStatus::Executing {return Ok(receipt(&r));}
         if p.target==ControlTarget::Ir {return Ok(receipt(&r));}
@@ -294,8 +302,9 @@ impl DirectorApp {
             return Ok(receipt(&expired));
         }
         let deadline=Instant::now()+Duration::from_millis(remaining_ms as u64);
-        if matches!(_presentation,Some(Err(_))) {
-            let r=self.authority.finish_internal(&r.action_id,"failed","presentation_queue_busy",ControlValue::Null,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
+        if permit.is_none() {
+            let busy = if p.target==ControlTarget::Program {"program_queue_busy"} else {"presentation_queue_busy"};
+            let r=self.authority.finish_internal(&r.action_id,"failed",busy,ControlValue::Null,self.authority.now_ms()).map_err(|e|bad(&e.0))?;
             return Ok(receipt(&r));
         }
         let (status,reason,observed)=if let Some(id)=selected {
@@ -415,9 +424,10 @@ impl DirectorApp {
             }
             ("POST","/api/control/lock"|"/api/control/resume"|"/api/control/override")=>{
                 let target=ControlTarget::parse(field(&v,"target")?).map_err(|e|bad(&e.0))?;
+                let owner=if matches!(req.role, Some(Role::Supervisor)) {PauseOwner::Supervisor} else {PauseOwner::Operator};
                 let state=match path {
-                    "/api/control/lock"=>self.authority.manual_lock(target),
-                    "/api/control/resume"=>self.authority.resume_auto(target),
+                    "/api/control/lock"=>self.authority.set_pause(target,owner,true),
+                    "/api/control/resume"=>self.authority.set_pause(target,owner,false),
                     _=>self.authority.manual_override_now(target,v.get("suppress_ms").map_or(Some(1000),Value::as_i64).filter(|n|*n>=0).ok_or_else(||bad("invalid_suppress_ms"))?),
                 };Ok(target_state(&state))
             }
@@ -732,7 +742,7 @@ mod tests {
         let dir=StateDir::new();let hook=Arc::new(HookSpy::default());
         let pool=Arc::new(SessionPool::new(Arc::new(SourceRegistry::default()),Arc::new(FrameDistributor::new()),Arc::new(MockReceiverBackend::default()),None));
         let app=DirectorApp::open(&dir.0,pool,Arc::new(||Ok(vec![])),hook.clone(),Arc::new(AuthPolicy::new(test_config()).unwrap())).unwrap();
-        let lane=app.presentation_exec_lock.lock().unwrap();
+        let lane=app.presentation_lane.enter("held",false,()).unwrap();
         let proposal=ActionProposal::manual("queued",ControlTarget::Presentation,"goto",cv(&json!({"page":3,"step":2})).ok().unwrap());
         let result=app.execute(proposal.clone()).ok().unwrap();assert_eq!(result["status"],"failed");assert_eq!(result["reason"],"presentation_queue_busy");
         drop(lane);assert_eq!(app.execute(proposal).ok().unwrap(),result);assert_eq!(hook.0.load(Ordering::SeqCst),0);
@@ -1338,3 +1348,6 @@ mod tests {
         f.server.shutdown().await.unwrap();
     }
 }
+
+#[path = "control_lane.rs"]
+mod control_lane;

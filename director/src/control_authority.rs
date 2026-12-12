@@ -324,10 +324,21 @@ impl FenceRecord {
 fn target_map<T>(m: &BTreeMap<ControlTarget, T>, f: impl Fn(&T) -> ControlValue) -> ControlValue {
     ControlValue::Object(m.iter().map(|(t, v)| (t.as_str().into(), f(v))).collect())
 }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PauseOwner { Operator, Supervisor, Hotkey }
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PauseLocks {
+    pub operator: bool,
+    pub supervisor: bool,
+    pub hotkey_pause: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TargetState {
     pub generation: u64,
     pub locked: bool,
+    pub locks: PauseLocks,
     pub suppress_until_ms: i64,
     pub observed_state: ControlValue,
     pub last_action_id: Option<String>,
@@ -422,6 +433,7 @@ impl ControlAuthority {
                         TargetState {
                             generation: 0,
                             locked: false,
+                            locks: PauseLocks::default(),
                             suppress_until_ms: 0,
                             observed_state: ControlValue::Null,
                             last_action_id: None,
@@ -542,10 +554,23 @@ impl ControlAuthority {
         self.issue_fence(ttl_ms, None, self.now_ms())
     }
     pub fn manual_lock(&self, target: ControlTarget) -> TargetState {
+        self.set_pause(target, PauseOwner::Operator, true)
+    }
+    pub fn set_pause(&self, target: ControlTarget, owner: PauseOwner, paused: bool) -> TargetState {
         let mut s = self.lock();
         let t = s.targets.get_mut(&target).unwrap();
-        t.generation = t.generation.checked_add(1).expect("generation exhausted");
-        t.locked = true;
+        if paused {
+            t.generation = t.generation.checked_add(1).expect("generation exhausted");
+        }
+        match owner {
+            PauseOwner::Operator => t.locks.operator = paused,
+            PauseOwner::Supervisor => t.locks.supervisor = paused,
+            PauseOwner::Hotkey => t.locks.hotkey_pause = paused,
+        }
+        t.locked = t.locks.operator || t.locks.supervisor || t.locks.hotkey_pause;
+        if !paused && owner == PauseOwner::Operator {
+            t.suppress_until_ms = 0;
+        }
         t.clone()
     }
     pub fn manual_override(
@@ -566,11 +591,7 @@ impl ControlAuthority {
         self.manual_override(target, suppress_ms, self.now_ms())
     }
     pub fn resume_auto(&self, target: ControlTarget) -> TargetState {
-        let mut s = self.lock();
-        let t = s.targets.get_mut(&target).unwrap();
-        t.locked = false;
-        t.suppress_until_ms = 0;
-        t.clone()
+        self.set_pause(target, PauseOwner::Operator, false)
     }
     fn gate(s: &State, t: &TargetState, now: i64) -> &'static str {
         if !s.armed {
@@ -937,6 +958,20 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn hotkey_resume_preserves_operator_and_supervisor() {
+        let a = ControlAuthority::default();
+        let t = ControlTarget::Program;
+        a.manual_lock(t);
+        a.set_pause(t, PauseOwner::Supervisor, true);
+        a.set_pause(t, PauseOwner::Hotkey, true);
+        let state = a.set_pause(t, PauseOwner::Hotkey, false);
+        assert!(state.locked && state.locks.operator && state.locks.supervisor);
+        assert!(!state.locks.hotkey_pause);
+        assert!(a.resume_auto(t).locked);
+        assert!(!a.set_pause(t, PauseOwner::Supervisor, false).locked);
+    }
 
     #[test]
     fn internal_completion_cannot_overwrite_expired_execution() {

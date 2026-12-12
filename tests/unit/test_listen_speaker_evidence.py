@@ -125,6 +125,32 @@ class ListenSpeakerEvidenceTests(unittest.TestCase):
         m.refresh_fence_cache()
         self.assertEqual(m._capture_control_fence()['fence_id'], 'fresh')
 
+    def test_new_generation_cannot_escape_while_timeline_is_still_invalidating(self):
+        import threading
+        from types import SimpleNamespace
+        m = self.listener
+        entered, release = threading.Event(), threading.Event()
+        m._cached_fence_lock = threading.Lock()
+        m._cached_fence = dict(boot_epoch='boot',target_generations={'presentation':1})
+        client = Mock()
+        m._presentation_router = SimpleNamespace(client=client)
+        client.fetch_fence.return_value = dict(boot_epoch='boot',target_generations={'presentation':2},
+                                               fence_id='new')
+        def block(epoch, generation):
+            entered.set()
+            release.wait(4)
+        m._presentation_manager = SimpleNamespace(on_director_generation=block)
+        worker = threading.Thread(target=m.refresh_fence_cache)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertIsNone(m._capture_control_fence())
+            self.assertTrue(worker.is_alive())
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertEqual(m._capture_control_fence()['fence_id'], 'new')
+
     def test_browser_and_server_share_fence_refresher_lifecycle(self):
         import threading
         from types import SimpleNamespace

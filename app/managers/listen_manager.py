@@ -161,6 +161,16 @@ class ListenManager:
                 "started_at": max(0.0, ended_at - len(audio_np) / TARGET_SAMPLE_RATE),
                 "ended_at": ended_at}
 
+    def _fence_publication_lock(self):
+        # Serializes publishers only. Neither capture nor network I/O takes this lock.
+        return self.__dict__.setdefault('_fence_publisher', threading.Lock())
+
+    def _observe_presentation_generation(self, view):
+        presentation = getattr(self, '_presentation_manager', None)
+        generation = (view or {}).get('target_generations', {}).get('presentation')
+        if presentation is not None and type(generation) is int and view.get('boot_epoch'):
+            presentation.on_director_generation(view['boot_epoch'], generation)
+
     def refresh_fence_cache(self, ttl_ms=5000, *, _stop=None):
         from copy import deepcopy
         router = getattr(self, '_presentation_router', None)
@@ -175,19 +185,26 @@ class ListenManager:
                 fence['expires_at_monotonic'] = fetched_at + ttl_ms / 1000.0
         except Exception:
             fence = None
-        with self._cached_fence_lock:
-            if ((_stop is not None and _stop.is_set())
-                    or version != getattr(self, '_fence_version', 0)):
-                return None
-            self._cached_fence = fence
-            controller = getattr(self, '_speaker_video_controller', None)
-            if controller is not None:
-                controller.observe_fence(fence)
-        presentation = getattr(self, '_presentation_manager', None)
-        generation = (fence or {}).get('target_generations', {}).get('presentation')
-        if (presentation is not None and type(generation) is int
-                and fence.get('boot_epoch') and (_stop is None or not _stop.is_set())):
-            presentation.on_director_generation(fence['boot_epoch'], generation)
+        with self._fence_publication_lock():
+            with self._cached_fence_lock:
+                if ((_stop is not None and _stop.is_set())
+                        or version != getattr(self, '_fence_version', 0)):
+                    return None
+                previous = self._cached_fence
+                if previous and any(previous.get(k) != (fence or {}).get(k)
+                                    for k in ('boot_epoch','recognition_session_id','target_generations')):
+                    self._cached_fence = None
+            # Invalidate in-flight hits before any new capture can freeze this
+            # generation. A slow script lock must never block the audio thread.
+            self._observe_presentation_generation(fence)
+            with self._cached_fence_lock:
+                if ((_stop is not None and _stop.is_set())
+                        or version != getattr(self, '_fence_version', 0)):
+                    return None
+                self._cached_fence = fence
+                controller = getattr(self, '_speaker_video_controller', None)
+                if controller is not None:
+                    controller.observe_fence(fence)
         return deepcopy(fence)
 
     def _watch_control_changes(self, client, stop, wake):
@@ -208,21 +225,24 @@ class ListenManager:
                 stop.wait(0.25)
                 wake.set()
                 continue
-            with self._cached_fence_lock:
-                current = self._cached_fence
-                if stop.is_set() or current is None:
-                    continue
-                fields = ('boot_epoch', 'recognition_session_id', 'target_generations')
-                if any(current.get(k) != prior.get(k) for k in fields):
-                    continue  # A concurrent refresh already discovered a change.
-                self._fence_version = getattr(self, '_fence_version', 0) + 1
-                self._cached_fence = None
-                controller = getattr(self, '_speaker_video_controller', None)
-                if controller is not None and (
-                        observed['boot_epoch'] != prior['boot_epoch']
-                        or observed['recognition_session_id'] != prior['recognition_session_id']
-                        or observed['target_generations']['program'] != prior['target_generations']['program']):
-                    controller.observe_fence(None)
+            with self._fence_publication_lock():
+                with self._cached_fence_lock:
+                    current = self._cached_fence
+                    if stop.is_set() or current is None:
+                        continue
+                    fields = ('boot_epoch', 'recognition_session_id', 'target_generations')
+                    if any(current.get(k) != prior.get(k) for k in fields):
+                        continue  # A concurrent refresh already discovered a change.
+                    self._fence_version = getattr(self, '_fence_version', 0) + 1
+                    self._cached_fence = None
+                    controller = getattr(self, '_speaker_video_controller', None)
+                    if controller is not None and (
+                            observed['boot_epoch'] != prior['boot_epoch']
+                            or observed['recognition_session_id'] != prior['recognition_session_id']
+                            or observed['target_generations']['program'] != prior['target_generations']['program']):
+                        controller.observe_fence(None)
+                # A notice can cancel old work immediately, never authorize new work.
+                self._observe_presentation_generation(observed)
             wake.set()
 
     def _fence_refresher_loop(self, stop):

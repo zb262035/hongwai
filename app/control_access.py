@@ -285,7 +285,9 @@ class ControlAccessMiddleware:
                 return await fail('invalid_origin', 403)
             if method == 'GET' and path.startswith('/api/director/') and not origin_ok and headers.get('sec-fetch-site') != 'same-origin':
                 return await fail('invalid_origin', 403)
-            background = method == 'GET' and (path in ('/api/director/overview','/api/director/capabilities','/api/logs') or path.startswith('/api/director/preview/'))
+            background = method == 'GET' and (path in ('/api/director/overview','/api/director/capabilities',
+                                                        '/api/director/hotkeys','/api/logs')
+                                              or path.startswith('/api/director/preview/'))
             if not background: p.registry.get_session(s.session_id, touch=True)
             scope['hongwai_session_id'] = s.session_id
         scope['hongwai_auth_kind'] = kind

@@ -37,6 +37,10 @@ async def main():
                 status,body=await asyncio.to_thread(request,port,path,auth)
                 assert status==expected,(port,path,status)
                 checks[f'{port}:{path}:auth={auth}']=status
+        status,page=await asyncio.to_thread(request,35989,'/',True)
+        assert status==200 and 'id="hk-editor"' in page and '<!-- studio-hotkeys -->' not in page
+        assert '/static/js/modules/app-hotkeys.js?' in page
+        checks['35989:studio-hotkeys']=status
         assert not listen_manager.is_listening
         assert serial_manager.serial_conn is None
         assert not voiceprint_manager.loaded

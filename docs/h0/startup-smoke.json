@@ -8,7 +8,8 @@
     "35988:/auth:auth=False": 200,
     "35988:/api/users:auth=False": 401,
     "35988:/api/users:auth=True": 200,
-    "35988:/api/listening_status:auth=True": 200
+    "35988:/api/listening_status:auth=True": 200,
+    "35989:studio-hotkeys": 200
   },
   "listening": false,
   "serial_bound": false,

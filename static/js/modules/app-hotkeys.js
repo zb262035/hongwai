@@ -76,7 +76,7 @@
         const visible = () => unlocked() && !document.hidden && state.currentTab === 'video' && root.open;
         const sourceName = id => state.sources.find(s => s.source_id === id)?.alias || id;
         let active = false, loading = false, writing = false, generation = 0, expiry;
-        let data = null, editor = null, dirty = false, addresses = '', logs = '', rows = [];
+        let data = null, editor = null, dirty = false, networkEdited = false, addresses = '', logs = '', rows = [];
         const notice = (text, severity = '') => {
             show($('notice'), text, severity);
             $('notice').hidden = !text;
@@ -286,7 +286,10 @@
                 }
                 $('ip').value = ips.includes(preferred) ? preferred : listener.bind_ip;
             }
-            if (!$('port').value && document.activeElement !== $('port')) $('port').value = listener.port;
+            if (!networkEdited) {
+                $('ip').value = listener.bind_ip;
+                $('port').value = listener.port;
+            }
             const addr = listener.bind_ip + ':' + listener.port;
             show($('state'), active ? '正在监听 ' + addr : listener.enabled
                 ? '监听中断，请检查网卡后重新启用' : '热键监听已关闭', active ? 'ok' : listener.enabled ? 'err' : '');
@@ -391,6 +394,7 @@
         $('editor').addEventListener('submit', save);
         $('editor').addEventListener('input', () => { dirty = true; registrations(); });
         $('editor').addEventListener('change', () => { dirty = true; registrations(); });
+        $('network').addEventListener('input', () => { networkEdited = true; });
         $('network').addEventListener('submit', e => {
             e.preventDefault();
             const bind_ip = $('ip').value, port = Number($('port').value);
@@ -398,12 +402,12 @@
             const changed = bind_ip !== data.listener.bind_ip || port !== data.listener.port;
             if (changed && data.devices.length && !window.confirm('更换后旧地址将不再接收热键，已配对电脑需要更新连接信息。继续吗？')) return;
             if (changed) forget();
-            write('listener', 'PUT', {enabled: true, bind_ip, port}, '热键监听已启用');
+            write('listener', 'PUT', {enabled: true, bind_ip, port}, '热键监听已启用', () => { networkEdited = false; });
         });
         $('stop').addEventListener('click', () => {
             if (!window.confirm('关闭后，所有发送端的快捷键都将失效。已有暂停保持不变。继续吗？')) return;
             forget();
-            write('listener', 'PUT', {...data.listener, enabled: false}, '已关闭监听，保留配对配置');
+            write('listener', 'PUT', {...data.listener, enabled: false}, '已关闭监听，保留配对配置', () => { networkEdited = false; });
         });
         $('add').addEventListener('click', () => {
             if (!mayDiscard()) return;
@@ -455,6 +459,15 @@
         function status(st) {
             const hk = st?.hotkeys;
             const paused = Boolean(st?.targets?.program?.locks?.hotkey_pause || st?.targets?.presentation?.locks?.hotkey_pause);
+            const restrictions = [];
+            for (const [target, screen] of [['program', 'TV2'], ['presentation', 'TV3']]) {
+                const locks = st?.targets?.[target]?.locks;
+                if (locks?.operator) restrictions.push(screen + ' 导播锁');
+                if (locks?.supervisor) restrictions.push(screen + ' 监控进程锁');
+            }
+            if (st?.armed === false) restrictions.push('全局自动联动未开启');
+            $('locks').hidden = restrictions.length === 0;
+            $('locks').textContent = restrictions.length ? restrictions.join(' · ') + '。热键无法解除这些限制。' : '';
             const summary = !hk ? '状态待确认' : hk.active ? hk.online + ' / ' + hk.total + ' 台在线' : hk.enabled ? '监听中断' : '监听关闭';
             $('summary').textContent = summary + (paused ? ' · 热键已暂停自动联动' : '');
             $('open').textContent = '发送端热键 · ' + summary;
@@ -462,7 +475,8 @@
             const event = hk?.latest;
             const recent = event ? [eventTime(event), event.name, combo(event.binding), actionText(event),
                 results[event.status] || '待确认', event.reason !== 'completed' && reasons[event.reason]].filter(Boolean).join(' · ') : '';
-            const text = (paused ? 'TV2、TV3 自动联动已被热键暂停　' : '') + recent;
+            const text = [paused ? 'TV2、TV3 自动联动已被热键暂停' : '',
+                ...restrictions.filter(s => s.includes('锁')), recent].filter(Boolean).join('　');
             show($('latest'), text, paused || (hk?.enabled && !hk.active) ? 'warn' : event ? tone(event.status) : '');
         }
         function sync() {
@@ -470,6 +484,7 @@
             root.hidden = $('live').hidden = !ready;
             if (!ready && data) {
                 data = null;
+                networkEdited = false;
                 logs = addresses = '';
                 $('events').replaceChildren();
                 $('settings').disabled = true;

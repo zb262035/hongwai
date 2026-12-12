@@ -81,7 +81,8 @@
     check(get('bindings').textContent.includes('1409'), 'registration conflict');
     d.events = [{time_ms:Date.now(),device_id:d.devices[0].device_id,name:d.devices[0].name,
         action:'select_source',binding:d.devices[0].bindings[0],status:'rejected',reason:'stale_view'}];
-    panel.status({hotkeys:{active:true, online:1,total:1,latest:d.events[0]}, targets:{program:{locks:{hotkey_pause:true}}}});
+    panel.status({hotkeys:{active:true, online:1,total:1,latest:d.events[0]}, targets:{program:{locks:{hotkey_pause:true,operator:true}}}});
+    check(get('locks').textContent.includes('TV2 导播锁'), 'operator lock must remain visible');
     click('refresh');
     await tick();
     check(get('events').textContent.includes('Ctrl+A') && get('events').textContent.includes('其他设备已手切'), 'log');

@@ -370,7 +370,7 @@ class OperatorHTTPTests(unittest.TestCase):
         sid = self.client.cookies.get(COOKIE_NAME)
         initial = self.policy.registry.get_session(sid,touch=False).last_seen_at
         for path in ('/api/auth/session','/api/director/overview?panels=status,sources',
-                     '/api/director/preview/tv1.bmp','/api/director/capabilities','/api/logs'):
+                     '/api/director/preview/tv1.bmp','/api/director/capabilities','/api/director/hotkeys','/api/logs'):
             now[0] += 60
             self.assertEqual(self.get(path).status_code,200,path)
             self.assertEqual(self.policy.registry.get_session(sid,touch=False).last_seen_at,initial)
@@ -384,7 +384,8 @@ class OperatorHTTPTests(unittest.TestCase):
         count = len(self.upstream.calls)
         for method,path,body in (
             ('GET','/api/director/overview',None),('GET','/api/director/capabilities',None),
-            ('GET','/api/director/preview/tv1.bmp',None),
+            ('GET','/api/director/preview/tv1.bmp',None),('GET','/api/director/hotkeys',None),
+            ('POST','/api/director/hotkeys/resume',{}),
             ('POST','/api/director/unlock',{'operator_token':OPERATOR}),
             ('POST','/api/director/control/disarm',{}),('POST','/api/director/lock',{}),
         ):

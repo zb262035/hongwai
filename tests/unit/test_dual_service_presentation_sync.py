@@ -20,6 +20,8 @@ from app.managers.listen_manager import ListenManager
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / 'director-runtime/target/debug/hongwai-director.exe'
+if os.environ.get('HONGWAI_TEST_PACKAGED_DIRECTOR') == '1':
+    BINARY = ROOT / 'dist/release/HongwaiStudio-App-win-x64/director-runtime/target/release/hongwai-director.exe'
 SEGMENTS = [dict(username='speaker', anchor=anchor, page=i, click=0, position=i-1)
             for i, anchor in enumerate(('opening keyword', 'second keyword', 'third keyword', 'fourth keyword'), 1)]
 

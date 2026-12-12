@@ -13,6 +13,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ROOT / 'data/hotkey-checks'
 TOOLS = Path('C:/hongwai-next-tools')
+# Windows CreateProcess resolves the executable before applying the child's PATH.
+CARGO = TOOLS / 'cargo/bin/cargo.exe'
 REPORT = ROOT / 'dist/hotkey-verification.json'
 
 
@@ -48,11 +50,15 @@ def run(options):
         started = time.monotonic()
         log = CHECKS/(name+'.log')
         with log.open('wb') as stream:
-            rc = subprocess.run(args, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT).returncode
+            try:
+                rc = subprocess.run(args, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT).returncode
+            except OSError as exc:
+                stream.write(f'Cannot start {args[0]}: {exc}\n'.encode('utf-8'))
+                rc = 1
         row = {'name':name, 'passed':rc==0, 'elapsed_s':round(time.monotonic()-started,2)}
         report['checks'].append(row)
         summary = log.read_text(encoding='utf-8',errors='replace')
-        if name=='unit':
+        if name in ('unit', 'packaged-ingress'):
             count = re.search(r'^Ran (\d+) tests?', summary, re.M)
             row['tests'] = int(count[1]) if count else 0
             row['skipped'] = len(re.findall(r'\.\.\. skipped ', summary))
@@ -67,13 +73,13 @@ def run(options):
         check('source-manifest',python,'scripts/generate_compliance_manifest.py','--verify')
         cargo = ('--offline','--locked','--manifest-path')
         for mode in ('debug','release'):
-            check('build-'+mode,'cargo','build',*cargo,'director-runtime/Cargo.toml','--bin','hongwai-director',
+            check('build-'+mode,CARGO,'build',*cargo,'director-runtime/Cargo.toml','--bin','hongwai-director',
                   *(['--release'] if mode=='release' else []))
         for project in ('win-hotkey','tests/hotkey-client'):
             check('build-'+Path(project).name,'dotnet','build',project,'-c','Release','--source',str(local),
                   '-p:NuGetAudit=false','-p:UseSharedCompilation=false')
         for project in ('director','director-runtime'):
-            check(project,'cargo','test',*cargo,project+'/Cargo.toml','--','--test-threads=1')
+            check(project,CARGO,'test',*cargo,project+'/Cargo.toml','--','--test-threads=1')
         check('unit',python,'-m','unittest','discover','-s','tests/unit','-v')
         check('ppt',python,'tests/diagnostic/test_ppt_logic.py')
         check('startup',python,'-m','scripts.h0_startup_smoke')
@@ -87,10 +93,12 @@ def run(options):
             report['sha256'] = {name:digest(ROOT/name) for name in artifacts}
             studio = ROOT/'dist/release/HongwaiStudio-App-win-x64'
             for name in (*artifacts[:2], 'director-runtime/target/release/hongwai-director.exe',
-                         'templates/hotkeys.html','static/js/modules/app-hotkeys.js',
+                         'templates/hotkeys.html','static/js/modules/app-hotkeys.js','static/css/hotkeys.css',
                          'static/ppt-bridge.js','app/managers/listen_manager.py','app/managers/presentation_manager.py'):
                 if digest(ROOT/name) != digest(studio/name):
                     raise SystemExit('Studio package differs from checkout: '+name)
+            env['HONGWAI_TEST_PACKAGED_DIRECTOR'] = '1'
+            check('packaged-ingress', python, '-m', 'unittest', 'tests.unit.test_hotkey_ingress', '-v')
         report['passed'] = True
     finally:
         report['finished_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()

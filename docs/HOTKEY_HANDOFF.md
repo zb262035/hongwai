@@ -16,7 +16,7 @@ $py = 'C:/hongwai-next-tools/python-env/python.exe'
 & $py scripts/verify_hotkey_v1.py --packages
 ```
 
-- 结果保存在 `dist/hotkey-verification.json`，其中包括当前提交、各组结果和三个压缩包的 SHA-256。详细输出在 `data/hotkey-checks/`。删掉 `--packages` 可单独复测代码。
+- 结果保存在 `dist/hotkey-verification.json`，其中包括当前提交、各组结果和三个压缩包的 SHA-256。详细输出在 `data/hotkey-checks/`。`packaged-ingress` 使用主包内的 Release 版 Director 复跑热键联调测试，这一组不计入新增用例。删掉 `--packages` 可单独复测代码。
 - 核验需要本机已有的 .NET 8、离线 NuGet 缓存、Rust 工具链及离线缓存、Node.js、Chrome 和隔离 Python。界面检查使用独立临时浏览器配置。客户端测试短暂注册 Ctrl+Alt+Shift+F20 做冲突检查，不合成键盘输入。
 - 常规接口使用回环临时端口。真实无设备启动检查沿用 35989 和 35988。若端口被占用，请在空闲环境复核。不要停止现有服务，也不要启动现场启动脚本。
 - 核验会校验源码清单。若本地已做新改动，先检查 `git diff` 和子仓库差异。当前清单绑定分支、工作目录、嵌套仓库和工作树字节，审核时请保留原件。

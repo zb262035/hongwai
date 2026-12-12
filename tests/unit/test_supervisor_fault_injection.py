@@ -369,13 +369,36 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
                            ('/api/presentation/bind_deck', {'deck_id': 'demo'})]:
             self.assertEqual(self.call(path, body)['status'], 'completed')
         prior = self.call('/api/program/select', {'request_id': 'prior-manual', 'source_id': 'src-a'})
+        from tests.unit.test_hotkey_ingress import Sender, free_port
+        self.call('/api/hotkeys/listener', dict(enabled=True,bind_ip='127.0.0.1',port=free_port()), 'PUT')
+        device = dict(name='presenter',source_id='src-a',allowed_ip='127.0.0.1')
+        sender = Sender(self.call('/api/hotkeys/devices',device))
+        self.addCleanup(sender.close)
+        keys = [dict(id='select_source',action='select_source',vk=70,modifiers=3,source_id='src-b'),
+                dict(id='step_next',action='step_next',vk=71,modifiers=3)]
+        self.call('/api/hotkeys/devices',dict(device,device_id=sender.id,version=1,bindings=keys),'PUT')
         self.call('/api/control/arm', {})
         self.call('/api/control/lock', {'target': 'layout'})
         old_fence = self.recognition.fetch_fence()
         old_pid = stack.rec_proc.pid
         director_pid = stack.director_proc.pid
-        stack.rec_proc.kill()
+        hotkey_press = sender.press('select_source','src-b')
+        crashed = stack.rec_proc
+        crashed.kill()
+        crashed.wait(timeout=3)
         latencies = {}
+        for key in ('select_source','step_next'):
+            started = time.perf_counter()
+            press = hotkey_press if key == 'select_source' else sender.press(key)
+            receipt = sender.send('/hk/v1/action',press)
+            latencies[key] = (time.perf_counter()-started)*1000
+            self.assertEqual(receipt['status'],'completed',receipt.get('reason'))
+            self.assertLess(latencies[key],1000)
+            self.assertEqual(stack.director_proc.pid,director_pid)
+        during = self.call('/api/control/status',method='GET')
+        self.assertEqual(during['targets']['program']['observed_state']['source_id'],'src-b')
+        self.assertEqual(during['hotkeys']['latest']['action'],'step_next')
+        self.assertEqual(self.call('/api/observations/presentation',method='GET')['page'],2)
         for name, path, body in [('TV2 switch', '/api/program/select', {'request_id': 'during-fault', 'source_id': 'src-b'}),
                                  ('TV3 goto', '/api/presentation/goto', {'page': 3})]:
             started = time.perf_counter()
@@ -401,6 +424,8 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
         state = self.call('/api/control/status', method='GET')
         self.assertFalse(state['armed'])
         self.assertTrue(state['targets']['layout']['locked'])
+        self.assertEqual(len(self.call('/api/hotkeys',method='GET')['events']),2)
+        self.assertEqual(sender.send('/hk/v1/state')['last_seq'],2)
         self.assertNotEqual(state['recognition_session_id'], old_fence['recognition_session_id'])
         self.assertEqual(self.operator.get_action_receipt(prior['action_id']), prior)
         for method, path, body in [('GET', '/api/control/fence', None),
@@ -431,6 +456,7 @@ class SupervisorFaultInjectionTests(unittest.TestCase):
         for path in files:
             if path.is_file():
                 contents = path.read_bytes()
+                self.assertFalse(sender.key.encode() in contents, 'Hotkey secret leaked into log')
                 for token in all_tokens:
                     self.assertFalse(token.encode() in contents, 'Secret leaked into log')
 

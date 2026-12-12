@@ -50,7 +50,24 @@
 
 热键暂停只作用于 TV2、TV3。语音客户端通过原有识别凭据在回环 POST /api/control/watch 等待变更，再单独取得新围栏。通知不授予执行权。HTML 页须明确回报 supports_steps 和有效 step，热键命令禁止使用按键模拟兜底。
 
-## 4. 实施切片（只做 Windows，约 10–14 人日）
+## 4. 导播台接口
+
+仅本机操作员可用。独立 Director 使用下表的路径。一体台通过同源 Cookie 和已解锁的导播会话访问，将前缀 `/api/hotkeys` 替换为 `/api/director/hotkeys`。两边均禁止缓存，写入不自动重试。
+
+| 操作 | 路径 | 请求和回执 |
+|---|---|---|
+| 查看 | GET /api/hotkeys | 当前监听配置、实际监听状态、候选地址、指纹、设备、注册情况和最近按键记录，无密钥 |
+| 监听 | PUT /api/hotkeys/listener | enabled、bind_ip、port。网卡丢失后需显式重新启用 |
+| 配对 | POST /api/hotkeys/devices | name、source_id、可选 allowed_ip。仅此响应包含设备密钥。完整配对对象为 device_id、host、port、fingerprint、secret |
+| 配置 | PUT /api/hotkeys/devices | device_id、version、name、source_id、可选 allowed_ip、bindings。设备版本过期返回 config_changed |
+| 吊销 | POST /api/hotkeys/revoke | device_id。重新配对会生成新的设备身份 |
+| 解除热键暂停 | POST /api/hotkeys/resume | 空对象。保留其他锁和急停状态 |
+
+上限为 32 台设备，每台 32 组快捷键。四秒没有成功认证的请求即显示离线。工作台首页的在线计数和最近一条按键从既有控制状态读取，展开设备面板才请求完整记录。配对信息在面板收起、切换页面、锁定或超过两分钟时清除。已经复制到系统剪贴板的内容由操作员清除。
+
+每次成功配对后没有默认按键。Win32 注册冲突的错误号为 1409。仅更新 IP 或端口时，发送端可以保留原指纹和授权。更换证书须由导播台重新配对。HTML 自定义演示应提供 `__pptStep(direction)` 和 `__pptStatus()`，异步动画应在状态可读时完成 Promise。缺少有效步数的成功回执按结果未知处理。
+
+## 5. 实施切片（Windows）
 1. 契约文档 `docs/contracts/HOTKEY_V1.md` + 负向测试：排序、过期、重复、暂停归属、PPT 回退集合。
 2. Director 执行器（S3）+ 锁归属（S4）。
 3. 自动闭环（S1、S2）。

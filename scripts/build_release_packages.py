@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = 'HongwaiStudio-App-win-x64'
 MODELS = 'HongwaiStudio-Models-win-x64'
 EXCLUDED = {'models', 'data', '.git', '__pycache__', 'logs', '.env', '.aws', '.codex', '.agents'}
+DIRECTOR_ASSETS = ('templates/director.html', 'templates/hotkeys.html', 'static/css/hotkeys.css',
+                   'static/js/director-console.js', 'static/js/modules/app-hotkeys.js')
 
 
 def copy_tree(source, target, exclude=True):
@@ -35,6 +37,33 @@ def archive(root, target):
     with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as z:
         for name,p in sorted(files(root).items()):
             z.write(p, name)
+
+
+def verify_hotkey_payload(app_dir):
+    """Both bundled senders must ship the same companion, even after repackaging."""
+    from hashlib import sha256
+    if not (app_dir/'templates/hotkeys.html').is_file():
+        return  # Legacy Studio package without the hotkey desk.
+    for name in DIRECTOR_ASSETS:
+        if (app_dir/name).read_bytes() != (app_dir/'corresponding-source'/name).read_bytes():
+            raise ValueError('Director 编译时引用的导播台文件与主包不一致')
+    checksums = set()
+    for archive_name, member in (('hongwai-sender-win-x64.zip','hongwai-sender-win-x64/hongwai-hotkey.exe'),
+                                 ('hongwai-cast-sender-win-x64.zip','hongwai-hotkey.exe')):
+        path = app_dir/'dist'/archive_name
+        if not path.is_file():
+            if archive_name == 'hongwai-cast-sender-win-x64.zip': continue
+            raise ValueError('缺少 Windows 发送端')
+        with zipfile.ZipFile(path) as inner:
+            if inner.namelist().count(member) != 1 or not inner.getinfo(member).file_size:
+                raise ValueError('发送端缺少唯一的热键程序')
+            h = sha256()
+            with inner.open(member) as stream:
+                for chunk in iter(lambda: stream.read(1024*1024), b''):
+                    h.update(chunk)
+            checksums.add(h.digest())
+    if len(checksums) != 1:
+        raise ValueError('两个发送端的热键程序版本不一致')
 
 
 def build_app(root=ROOT, include_python_env=False, shell_publish_dir='publish'):
@@ -76,6 +105,13 @@ def build_app(root=ROOT, include_python_env=False, shell_publish_dir='publish'):
     shutil.copy2(root/'docs/p4/compliance-manifest.json', compliance/'compliance-manifest.json')
     # Include actual corresponding source and build documentation, not an empty source offer.
     sources = dest/'corresponding-source'
+    # Rust's include_str!/include_bytes! paths are relative to src/transport.rs.
+    if (dest/'templates/hotkeys.html').is_file():
+        for name in DIRECTOR_ASSETS:
+            target = sources/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dest/name, target)
+        verify_hotkey_payload(dest)
     for name in ('rustdesk-p0', 'director', 'director-runtime', 'desktop-shell', 'docs',
                  'win-hotkey', 'win-sender-tray', 'cast-sender'):
         src = root/name
@@ -156,6 +192,7 @@ def build_models(root=ROOT):
 def verify_release(root=ROOT):
     out = safe_path(root/'dist/release')
     verify_tree(out/APP, 'SHA256SUMS.txt')
+    verify_hotkey_payload(out/APP)
     try:
         from .import_models_pack import digest
     except ImportError:
@@ -173,6 +210,8 @@ def verify_release(root=ROOT):
             raise ValueError('发布归档 SHA-256 失败')
         with tempfile.TemporaryDirectory(prefix='.verify-', dir=out) as temp:
             extract_verified(out/name, Path(temp), 'SHA256SUMS.txt' if name == APP+'.zip' else 'MODELS_SHA256SUMS.txt', max_total=64*1024**3 if name == APP+'.zip' else 12*1024**3)
+            if name == APP+'.zip':
+                verify_hotkey_payload(Path(temp))
     print('主包及已有模型包完整性校验通过')
 
 

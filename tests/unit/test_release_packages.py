@@ -48,6 +48,31 @@ class ReleasePackagesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             models.verify_tree(dest, 'SHA256SUMS.txt')
 
+    def test_hotkey_companion_equality_and_rust_embedded_assets(self):
+        for name in build.DIRECTOR_ASSETS + ('director-runtime/src/bin/hongwai-director.rs',
+                                            'win-hotkey/Program.cs', 'win-hotkey/bin/Debug/generated.txt'):
+            path = self.root/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        with zipfile.ZipFile(self.root/'dist/hongwai-sender-win-x64.zip', 'w') as inner:
+            inner.writestr('hongwai-sender-win-x64/hongwai-hotkey.exe', b'client')
+        cast = self.root/'dist/hongwai-cast-sender-win-x64.zip'
+        with zipfile.ZipFile(cast, 'w') as inner:
+            inner.writestr('hongwai-hotkey.exe', b'wrong-build')
+        with self.assertRaisesRegex(ValueError, '热键程序版本不一致'):
+            build.build_app(self.root)
+        with zipfile.ZipFile(cast, 'w') as inner:
+            inner.writestr('hongwai-hotkey.exe', b'client')
+        dest = build.build_app(self.root)
+        build.verify_release(self.root)
+        source = dest/'corresponding-source'
+        self.assertTrue((source/'win-hotkey/Program.cs').is_file())
+        self.assertFalse((source/'win-hotkey/bin').exists())
+        self.assertTrue((source/'director-runtime/src/bin/hongwai-director.rs').is_file())
+        (source/'templates/hotkeys.html').write_text('out-of-date')
+        with self.assertRaisesRegex(ValueError, '导播台文件'):
+            build.verify_hotkey_payload(dest)
+
     def test_optional_cast_tools_and_sender(self):
         names = ('dist/cast-tools/ffmpeg.exe', 'dist/cast-tools/FFmpeg-LICENSE.txt',
                  'dist/hongwai-cast-sender-win-x64.zip')

@@ -115,12 +115,13 @@ def generate_manifest():
                    'interaction source access where applicable.')
     return {
         'schema_version': 1,
-        'workspace': {'path': 'C:/hongwai-next', 'branch': git('.', 'rev-parse', '--abbrev-ref', 'HEAD'),
+        'workspace': {'path': ROOT.as_posix(), 'branch': git('.', 'rev-parse', '--abbrev-ref', 'HEAD'),
                       'plan_commit': git('.', 'log', '-1', '--format=%H', '--', 'docs/MASTER_PLAN_V2.md'),
                       'protocol_commit': git('.', 'log', '-1', '--format=%H', '--', 'docs/contracts/PROTOCOL_V1.md'),
                       'source_file_count': workspace_count, 'source_tree_sha256': workspace_hash,
                       'metadata_scope': 'Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit',
-                      'sha256': {p: digest(p) for p in ('docs/MASTER_PLAN_V2.md', 'docs/contracts/PROTOCOL_V1.md', 'docs/contracts/control_authority_vectors.json')}},
+                      'sha256': {p: digest(p) for p in ('docs/MASTER_PLAN_V2.md', 'docs/contracts/PROTOCOL_V1.md',
+                                                        'docs/contracts/HOTKEY_V1.md', 'docs/contracts/control_authority_vectors.json')}},
         'rustdesk_p0': {'source_file_count': rust_count, 'source_tree_sha256': rust_hash,
                        'dirty': bool(git(rust, 'status', '--porcelain')), 'branch': git(rust, 'rev-parse', '--abbrev-ref', 'HEAD'),
                        'head_commit': git(rust, 'rev-parse', 'HEAD'), 'license': 'AGPL-3.0',
@@ -135,7 +136,7 @@ def generate_manifest():
         'director_runtime': {'cargo_toml_sha256': digest('director-runtime/Cargo.toml'),
                              'cargo_lock_sha256': digest('director-runtime/Cargo.lock'), 'locked_crates': locked_packages()},
         'sender_distribution_policy': {
-            'scope': 'Windows/macOS senders use standard unidirectional screen sharing only.',
+            'scope': 'Windows/macOS share screens over unidirectional video channels. A separately paired Windows companion sends only configured TV2 source, TV3 step and pause/resume commands to the Director over pinned TLS.',
             'excluded': ['remote keyboard/mouse injection', 'clipboard', 'file transfer', 'terminal', 'RDP', 'camera injection'],
             'notices_and_source_offer': obligations,
             'release_gate': 'Full upstream clients are diagnostic references only; final sender capability restriction and source/notice bundle must be reviewed before distribution.'},
@@ -144,6 +145,7 @@ def generate_manifest():
                                   'Local-window Win32/D3D lifecycle verification scope', 'Dual-process automated fault-injection verification scope'],
             'evidence_scope': 'These describe software verification layers, not fresh test receipts from this generator or physical field acceptance. Consult construction log and test reports.',
             'pending_hardware_acceptance': ['3 physical TVs plus Operator output binding/hotplug', 'Wireless Windows/macOS senders: 1/2/4 x 1080p30',
+                                            'Two Windows hotkey devices, actual sleep/wake and private LAN reconnection',
                                             'Real microphone 500-clip corpus (corpus_kind=real)', 'Real serial IR emitter',
                                             'Real PowerPoint COM slideshow and independent HTML window', '8-hour/rehearsal soak'],
             'field_status': 'pending', 'runbook': 'docs/p4/HARDWARE_ACCEPTANCE_RUNBOOK.md'}}

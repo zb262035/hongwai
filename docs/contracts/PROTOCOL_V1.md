@@ -35,9 +35,9 @@ runtime memory/environment, never URLs, diagnostics, receipts or logs.
 
 | Role | Transport | Allowed | Forbidden |
 |---|---|---|---|
-| `operator` | Same-origin login to Host-only HttpOnly; SameSite=Strict cookie, or loopback Authorization: Bearer `<operator_token>`; Origin allowlist | Director console, manual proposals, source/layout/output configuration, previews, observations/receipts, arm/disarm/lock/resume | Credentials in URLs/logs; supervisor-only session rotation |
+| `operator` | Same-origin login to Host-only HttpOnly; SameSite=Strict cookie, or loopback Authorization: Bearer `<operator_token>`; Origin allowlist | Director console, manual proposals, source/layout/output configuration, previews, observations/receipts, arm/disarm/lock/resume, hotkey device administration | Credentials in URLs/logs; supervisor-only session rotation |
 | `supervisor` | Loopback Authorization: Bearer `<supervisor_token>`, no Origin | POST /api/control/disarm; POST /api/control/recognition_session/rotate; GET /health; GET /ready | Arm, manual actions, business configuration, every other route |
-| `recognition` | Loopback Authorization: Bearer `<recognition_token>`, no Origin; bound to active session | GET /api/control/fence; POST /api/proposals (source=auto only); POST /api/actions/{action_id}/result for owned executing action; GET /api/observations/*; GET /api/actions/*; GET /health | Manual proposals, arm/disarm/lock/resume, rotate, configuration |
+| `recognition` | Loopback Authorization: Bearer `<recognition_token>`, no Origin; bound to active session | GET /api/control/fence; POST /api/control/watch; POST /api/proposals (source=auto only); POST /api/actions/{action_id}/result for owned executing action; GET /api/observations/*; GET /api/actions/*; GET /health | Manual proposals, arm/disarm/lock/resume, rotate, configuration |
 | `bridge` | Dedicated `<bridge_token>` in first JSON frame after /ws/ppt_bridge connection, within 5000 ms | Only bridge WS commands and hello/status/ack messages | Every /api/* route; operator-token fallback |
 
 All unlisted role/route combinations return 403. Missing/invalid credentials
@@ -46,6 +46,22 @@ ownership is also checked against the authenticated reporter session; a payload
 cannot impersonate another session. Supervisor disarms then rotates when replacing
 Recognition (each call has its own generation increment). Recognition credentials
 are rebound to the new session; the replaced process cannot obtain new fences.
+
+### Windows companion extension
+
+The [Windows hotkey contract](HOTKEY_V1.md) defines a separate pinned TLS listener.
+Its device credentials grant no role on the control or deck origins. The
+operator can read `GET /api/hotkeys`, change the listener, pair, configure and
+revoke devices, and clear the hotkey pause through the loopback desk. Paired
+senders may request only a configured TV2 selection, TV3 step or hotkey
+pause/resume. The Director builds the manual proposal internally and enforces
+the device deadline and replay window before dispatch.
+
+Recognition posts its last `boot_epoch`, `recognition_session_id` and
+`target_generations` to `/api/control/watch`. The response contains the current
+tuple, immediately on change or after a bounded wait. Only a separate fence
+request can authorize future audio. Previously captured evidence keeps its
+original tuple. Reconnection compares the entire tuple again.
 
 Console origin is `http://127.0.0.1:35890`; read-only deck origin is
 `http://localhost:35891`. Validate Host against the configured listener allowlist,
@@ -83,7 +99,14 @@ four generations. It does not roll back EXECUTING actions.
 `manual_lock(target)` increments only that target generation and sets its lock.
 `manual_override(target, suppress_ms)` increments only that generation and sets
 suppress_until_ms=max(previous, now_ms+suppress_ms) when suppress_ms>0.
-`resume_auto(target)` clears lock and suppression without incrementing generation.
+`resume_auto(target)` clears the operator lock and suppression without incrementing generation.
+The stack reports the individual `locks` fields `operator`, `supervisor` and
+`hotkey_pause`. The legacy `locked` field is their logical OR. Toggling the
+hotkey pause increments both program and presentation generations once per
+change. It preserves all other locks, suppression and arming. Only an admitted
+manual program selection advances `program.manual_generation`. The sender
+sees that counter as `program_manual_generation` and supplies its frozen
+value as `expected_manual_generation` on a cut.
 Suppression is active iff now_ms < suppress_until_ms. Lock and suppression restrict
 AUTO only. Accepted MANUAL submit increments only its target generation once,
 bypasses disarm/lock/suppression/fences/TTL/dedup, and does not itself clear gates.

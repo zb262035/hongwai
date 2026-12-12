@@ -6,11 +6,15 @@ import json
 from pathlib import Path
 import secrets
 import ssl
+import subprocess
+import unittest
 import time
 
 from websockets.sync.client import connect
 from app.control.director_client import DirectorUnavailable
 from tests.unit.test_dual_service_presentation_sync import DirectorProcessCase, free_port
+
+CLIENT = Path(__file__).resolve().parents[1] / 'hotkey-client/bin/Release/net8.0-windows/HotkeyClientChecks.exe'
 
 
 class Sender:
@@ -167,6 +171,43 @@ class HotkeyIngress(DirectorProcessCase):
         self.assertEqual(s.send(self.action,s.press('step_prev'))['status'],'completed')
         self.assertEqual(self.proxy.get_status()['page'],1)
         self.assertNotIn('observed_state', first)
+
+    @unittest.skipUnless(CLIENT.is_file(), 'build tests/hotkey-client first')
+    def test_windows_client_pins_registers_refreshes_and_fails_closed(self):
+        self.select('native')
+        s=self.sender
+        pairing=dict(device_id=s.id,secret=s.key,fingerprint=s.pin,host='127.0.0.1',port=s.port)
+        args=dict(cwd=self.temp.name,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+                  creationflags=subprocess.CREATE_NO_WINDOW)
+        wrong=subprocess.run([str(CLIENT)],input=json.dumps(dict(pairing,fingerprint='0'*64))+'\n',
+                             timeout=10,**args)
+        self.assertNotEqual(wrong.returncode,0)
+        self.assertEqual(wrong.stderr.strip(),'sync')
+        with subprocess.Popen([str(CLIENT)],stdin=subprocess.PIPE,**args) as runner:
+            try:
+                def exchange(value, expected):
+                    runner.stdin.write(value+'\n')
+                    runner.stdin.flush()
+                    with ThreadPoolExecutor(1) as workers:
+                        result=workers.submit(runner.stdout.readline)
+                        try:
+                            reply=result.result(timeout=8)
+                        except TimeoutError:
+                            runner.kill()
+                            raise
+                    self.assertEqual(reply.strip(),expected)
+                exchange(json.dumps(pairing),'ready')
+                self.assertEqual(self.proxy.get_status()['page'],2)
+                self.assertEqual(len(self.status()['devices'][0]['registered']),5)
+                device=dict(name='alice',source_id='alice',device_id=s.id,version=2,bindings=[])
+                self.operator._request('PUT',self.path+'/devices',device)
+                exchange('edit','updated')
+                self.post(self.path+'/revoke',dict(device_id=s.id))
+                exchange('revoke','ok')
+                self.assertEqual(runner.wait(timeout=3),0)
+            finally:
+                if runner.poll() is None:
+                    runner.kill()
 
     def test_restart_preserves_certificate_and_pairing_but_discards_old_epoch(self):
         s=self.sender

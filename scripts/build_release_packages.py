@@ -76,18 +76,23 @@ def build_app(root=ROOT, include_python_env=False, shell_publish_dir='publish'):
     shutil.copy2(root/'docs/p4/compliance-manifest.json', compliance/'compliance-manifest.json')
     # Include actual corresponding source and build documentation, not an empty source offer.
     sources = dest/'corresponding-source'
-    for name in ('rustdesk-p0', 'director', 'director-runtime', 'desktop-shell', 'docs'):
+    for name in ('rustdesk-p0', 'director', 'director-runtime', 'desktop-shell', 'docs',
+                 'win-hotkey', 'win-sender-tray', 'cast-sender'):
         src = root/name
         entries = {}
         for directory, dirs, names in os.walk(src, followlinks=False):
-            dirs[:] = [n for n in dirs if n.lower() not in EXCLUDED | {'target', 'build', 'publish', 'bin', 'obj', '.dart_tool', 'node_modules', 'ephemeral', '.plugin_symlinks'}]
+            excluded_dirs = EXCLUDED | {'target', 'build', 'publish', 'publish-next', 'obj',
+                                         '.dart_tool', 'node_modules', 'ephemeral', '.plugin_symlinks'}
+            if Path(directory).name != 'src':
+                excluded_dirs.add('bin')
+            dirs[:] = [n for n in dirs if n.lower() not in excluded_dirs]
             for n in dirs:
                 safe_path(Path(directory)/n)
             for n in names:
                 p = safe_path(Path(directory)/n)
                 entries[p.relative_to(src).as_posix()] = p
         for relative,p in entries.items():
-            if any(x.lower() in EXCLUDED | {'target', 'build', 'publish', 'bin', 'obj', '.dart_tool', 'node_modules', 'ephemeral', '.plugin_symlinks'} for x in Path(relative).parts):
+            if any(x.lower() in EXCLUDED for x in Path(relative).parts):
                 continue
             if p.suffix.lower() in {'.pyc', '.dll', '.exe', '.pdb', '.zip'}:
                 continue
@@ -96,7 +101,7 @@ def build_app(root=ROOT, include_python_env=False, shell_publish_dir='publish'):
             shutil.copy2(p, dst)
     notice = 'AGPL-3.0：动态加载 librustdesk.dll 不免除许可义务。对应源码及修改后的完整文件位于 corresponding-source/（含 rustdesk-p0/libs/hbb_common、director、director-runtime），应用 Python 源码位于 app/、scripts/。修改文件/补丁基线、提交、依赖及合规清单见 compliance/compliance-manifest.json；构建说明及硬件验收边界见 corresponding-source/docs/。完整修改文件可对清单基线生成补丁。分发前须复核源码、版权通知、第三方许可、网络交互源码访问及发送端能力限制；本构建不表示硬件验收或对外发布批准。\n'
     if include_cast_tools:
-        notice += 'FFmpeg: ???????? dist/cast-tools/FFmpeg-LICENSE.txt?\n'
+        notice += 'FFmpeg 许可条款见 dist/cast-tools/FFmpeg-LICENSE.txt。\n'
     (dest/'THIRD_PARTY_NOTICES.txt').write_text(notice, encoding='utf-8')
     if include_python_env:
         # Explicit read-only exception for the requested isolated environment.

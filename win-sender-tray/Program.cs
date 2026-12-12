@@ -18,6 +18,7 @@ static class Program
     [STAThread] static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        HotkeyLauncher.StartIfPaired();
         var name = "HongwaiSenderTray-" + WindowsIdentity.GetCurrent().User!.Value;
         using var mutex = new Mutex(true, @"Global\" + name, out bool first);
         if (!first) { try { using var pipe = new NamedPipeClientStream(".", name, PipeDirection.Out); pipe.Connect(2500); pipe.WriteByte(1); } catch { } return; }

@@ -27,6 +27,10 @@ def checked_path(path):
 def safe_workspace_path(path):
     p = checked_path(path)
     root = WORKSPACE.absolute()
+    # A linked checkout under the development root owns only its own builds.
+    checkout = Path(__file__).resolve().parents[1]
+    if checkout.is_relative_to(root) and (checkout / '.git').is_file():
+        root = checkout
     if not p.is_relative_to(root) or p == root:
         raise ValueError('路径必须位于 C:/hongwai-next 内部，禁止操作受保护目录')
     return p

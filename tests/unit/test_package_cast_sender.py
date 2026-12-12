@@ -16,6 +16,7 @@ class PackageCastSenderTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for relative, data in {
             "cast-sender/publish/HongwaiCast.exe": b"fake sender executable",
+            "win-hotkey/publish/hongwai-hotkey.exe": b"fake hotkey executable",
             "cast-sender/publish/HongwaiCast.pdb": b"excluded debug symbols",
             "dist/cast-tools/ffmpeg.exe": b"fake ffmpeg executable",
             "dist/cast-tools/FFmpeg-LICENSE.txt": b"fake offline license",

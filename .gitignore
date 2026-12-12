@@ -34,4 +34,9 @@ cast-sender/bin/
 cast-sender/obj/
 cast-sender/publish/
 webview2/
+win-hotkey/bin/
+win-hotkey/obj/
+win-hotkey/publish/
+tests/hotkey-client/bin/
+tests/hotkey-client/obj/
 

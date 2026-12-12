@@ -5,6 +5,8 @@ internal static class Program
     static void Main()
     {
         ApplicationConfiguration.Initialize();
+        // Launch before the capture job. Both sender apps share the companion.
+        HotkeyLauncher.StartIfPaired();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, _) => MessageBox.Show("操作未能完成，请关闭发送端后重新打开。", "高速投屏发送端");
         try { WorkerJob.ProtectLifetime(); Application.Run(new SenderForm()); }

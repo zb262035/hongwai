@@ -11,7 +11,7 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = "hongwai-cast-sender-win-x64.zip"
 README_NAME = "README-高速投屏发送端说明.txt"
 MANIFEST = "SHA256SUMS.txt"
-REQUIRED = {"HongwaiCast.exe", "ffmpeg.exe", "FFmpeg-LICENSE.txt", README_NAME}
+REQUIRED = {"HongwaiCast.exe", "hongwai-hotkey.exe", "ffmpeg.exe", "FFmpeg-LICENSE.txt", README_NAME}
 README = r"""高速投屏发送端使用说明
 
 一、完整解压压缩包到一个文件夹，双击 HongwaiCast.exe。
@@ -24,6 +24,9 @@ README = r"""高速投屏发送端使用说明
 五、点击“开始共享”，并在导播台确认画面；本机编码发送状态不代表接收成功。
 六、“测试推流（5秒）”会向当前所选机位发送测试画面，可能替换该机位画面。
     正在共享时不能测试。点击“停止共享”或关闭窗口结束发送。
+七、如需切源和翻页，双击 hongwai-hotkey.exe，粘贴现场导播生成的配对信息并验证。
+    默认不设键。配对后两种发送端都会自动拉起同一个热键程序，按键由导播台统一配置。
+    再次双击热键程序可解除本机配对或退出。只发送指定的导播动作，不传输原始键鼠输入。
 
 接收机地址、起始端口、机位、画质和编码器自动保存在
 %LOCALAPPDATA%\HongwaiCast\settings.json；投屏口令绝不写入偏好文件。
@@ -81,14 +84,15 @@ def allowed_name(name: str) -> bool:
     return name in REQUIRED or (name.lower().endswith(".dll") and name.isascii())
 
 
-def verify_package(root: Path = WORKSPACE, output: Path | None = None) -> Path:
+def verify_package(root: Path = WORKSPACE, output: Path | None = None, *, allow_previous=False) -> Path:
     root, output = layout(root, output)
     try:
         with zipfile.ZipFile(output) as archive:
             names = archive.namelist()
             if len(names) != len(set(n.casefold() for n in names)):
                 raise PackageError("压缩包存在重复文件")
-            if MANIFEST not in names or not REQUIRED.issubset(names):
+            required = REQUIRED - {"hongwai-hotkey.exe"} if allow_previous else REQUIRED
+            if MANIFEST not in names or not required.issubset(names):
                 raise PackageError("压缩包缺少必需文件")
             if any(n != MANIFEST and not allowed_name(n) for n in names):
                 raise PackageError("压缩包存在非法路径或非包文件")
@@ -119,6 +123,7 @@ def build_package(root: Path = WORKSPACE, output: Path | None = None) -> Path:
     root, output = layout(root, output)
     sources = {
         "HongwaiCast.exe": root / "cast-sender/publish/HongwaiCast.exe",
+        "hongwai-hotkey.exe": root / "win-hotkey/publish/hongwai-hotkey.exe",
         "ffmpeg.exe": root / "dist/cast-tools/ffmpeg.exe",
         "FFmpeg-LICENSE.txt": root / "dist/cast-tools/FFmpeg-LICENSE.txt",
     }
@@ -135,7 +140,7 @@ def build_package(root: Path = WORKSPACE, output: Path | None = None) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     # An existing unrelated ZIP is never overwritten, even at the target name.
     if output.exists():
-        verify_package(root, output)
+        verify_package(root, output, allow_previous=True)
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".cast-package-", suffix=".tmp", delete=False) as stream:

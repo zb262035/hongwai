@@ -11,9 +11,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 README_NAME = "README-Windows发送端说明.txt"
 PAYLOAD = sorted(["hongwai-sender.exe", "start-sender.bat", README_NAME,
-                  "LICENSE-AGPL-3.0.txt", "HongwaiSenderTray.exe"])
+                  "LICENSE-AGPL-3.0.txt", "HongwaiSenderTray.exe", "hongwai-hotkey.exe"])
 FILES = sorted(PAYLOAD + ["SHA256SUMS.txt"])
-LEGACY_PAYLOAD = sorted(set(PAYLOAD) - {"HongwaiSenderTray.exe"})
+TRAY_FILES = sorted(set(FILES) - {"hongwai-hotkey.exe"})
+LEGACY_PAYLOAD = sorted(set(PAYLOAD) - {"HongwaiSenderTray.exe", "hongwai-hotkey.exe"})
 LEGACY_FILES = sorted(LEGACY_PAYLOAD + ["SHA256SUMS.txt"])
 STAMP = (2026, 1, 1, 0, 0, 0)
 
@@ -21,6 +22,7 @@ LAUNCHER = r'''@echo off
 chcp 65001 >nul
 setlocal DisableDelayedExpansion
 cd /d "%~dp0"
+if exist "%LOCALAPPDATA%\HongwaiHotkey\pairing.dpapi" if exist "hongwai-hotkey.exe" start "" /b "hongwai-hotkey.exe" --background
 powershell.exe -NoLogo -NoProfile -Command "$ErrorActionPreference='Stop'; try { [Console]::OutputEncoding = [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false); $portText=Read-Host '监听端口 [回车默认 21118]'; if ($portText -eq '') { $portText='21118' }; $port=0; if ($portText -notmatch '^[0-9]+$' -or -not [int]::TryParse($portText,[ref]$port) -or $port -lt 1 -or $port -gt 65535) { throw 'Port must be an integer from 1 to 65535' }; & '.\hongwai-sender.exe' --port $port; exit $LASTEXITCODE } catch { Write-Host 'Sender failed. Check port and executable.'; exit 1 }"
 set "SENDER_EXIT=%ERRORLEVEL%"
 pause
@@ -28,7 +30,11 @@ exit /b %SENDER_EXIT%
 '''
 
 GUIDE = '''Windows 发送端部署（4 台电脑）
-在每台 Windows 电脑分别解压本包，双击 start-sender.bat。
+在每台 Windows 电脑分别解压本包，双击 HongwaiSenderTray.exe。也可用 start-sender.bat 进入命令行模式。
+如需手动切屏和翻页，双击 hongwai-hotkey.exe，粘贴现场导播台生成的配对信息并验证。
+按键由导播台分配。没有默认组合键。配对后发送端会自动拉起热键程序，两种发送端共用一份。
+再次双击热键程序可解除本机配对或退出。热键只请求导播动作，不传输键盘或鼠标输入。
+下列说明适用于命令行模式。
 端口默认 21118；按回车接受，然后输入本次会话密码（发送端原生控制台无回显输入，至少6位）。
 如 21118 被占用，在 PowerShell 交互提示时输入其他 1..65535 整数端口。
 直连局域网模式无传输层加密，请仅在受信任的局域网内使用。
@@ -74,12 +80,12 @@ def validate_previous_package(staging):
         raise ValueError(message)
     children = list(staging.iterdir())
     names = sorted(p.name for p in children)
-    if (names not in (FILES, LEGACY_FILES)
+    if (names not in (FILES, TRAY_FILES, LEGACY_FILES)
             or any(is_link_or_reparse(p) or not p.is_file() for p in children)):
         raise ValueError(message)
     try:
         validate_contents({item: (staging / item).read_bytes() for item in names},
-                          PAYLOAD if names == FILES else LEGACY_PAYLOAD)
+                          [item for item in names if item != "SHA256SUMS.txt"])
     except ValueError as error:
         raise ValueError(message) from error
 
@@ -88,15 +94,17 @@ def verify_zip(path, name, allow_legacy=False):
     with zipfile.ZipFile(path) as archive:
         names = sorted(archive.namelist())
         files = FILES
-        if allow_legacy and names == sorted(name + "/" + item for item in LEGACY_FILES):
-            files = LEGACY_FILES
+        if allow_legacy:
+            for previous in (TRAY_FILES, LEGACY_FILES):
+                if names == sorted(name + "/" + item for item in previous):
+                    files = previous
         if names != sorted(name + "/" + item for item in files):
-            raise ValueError("Zip must contain exactly the six required files")
+            raise ValueError("Zip must contain the exact sender file inventory")
         if any(i.is_dir() or i.flag_bits & 1 or
                ((i.external_attr >> 16) & 0o170000) == 0o120000 for i in archive.infolist()):
             raise ValueError("Zip contains invalid file entries")
         contents = {item: archive.read(name + "/" + item) for item in files}
-    validate_contents(contents, PAYLOAD if files == FILES else LEGACY_PAYLOAD)
+    validate_contents(contents, [item for item in files if item != "SHA256SUMS.txt"])
     return contents
 
 
@@ -106,12 +114,13 @@ def main(argv=None):
     parser.add_argument("--sender-exe", type=Path, default=preferred if preferred.is_file()
                         else ROOT / "rustdesk-p0/target/release/hongwai-sender.exe")
     parser.add_argument("--tray-exe", type=Path, default=ROOT / "win-sender-tray/publish/HongwaiSenderTray.exe")
+    parser.add_argument("--hotkey-exe", type=Path, default=ROOT / "win-hotkey/publish/hongwai-hotkey.exe")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--package-name", default="hongwai-sender-win-x64")
     parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args(argv)
     try:
-        if ROOT != Path("C:/hongwai-next").resolve():
+        if not ROOT.is_relative_to(Path("C:/hongwai-next").resolve()):
             raise ValueError("Packager must run from C:/hongwai-next")
         name = args.package_name
         if (not name or name in (".", "..") or name.endswith(".") or
@@ -119,6 +128,7 @@ def main(argv=None):
             raise ValueError("Unsafe package name")
         sender = inside(args.sender_exe)
         tray = inside(args.tray_exe)
+        hotkey = inside(args.hotkey_exe)
         output = inside(args.output_dir)
         protected = ROOT / "rustdesk-p0"
         if output == protected or output.is_relative_to(protected):
@@ -138,7 +148,7 @@ def main(argv=None):
         zip_path = inside(zip_entry)
         if staging != output / name or zip_path != output / (name + ".zip"):
             raise ValueError("Package destinations must not be redirected by links")
-        if any(source == staging or source.is_relative_to(staging) or source == zip_path for source in (sender, tray)):
+        if any(source == staging or source.is_relative_to(staging) or source == zip_path for source in (sender, tray, hotkey)):
             raise ValueError("Output would overwrite sender input")
         if not args.verify_only:
             if not sender.is_file():
@@ -148,6 +158,8 @@ def main(argv=None):
                     raise ValueError("Sender executable is missing MZ PE header")
             if not tray.is_file() or tray.read_bytes()[:2] != b"MZ":
                 raise ValueError("Tray executable is missing or missing MZ PE header")
+            if not hotkey.is_file() or hotkey.read_bytes()[:2] != b"MZ":
+                raise ValueError("Hotkey executable is missing or missing MZ PE header")
             license_source = ROOT / "rustdesk-p0/LICENCE"
             license_path = inside(license_source)
             if license_source.is_symlink() or license_path != license_source.resolve():
@@ -167,6 +179,7 @@ def main(argv=None):
             staging.mkdir(parents=True)
             shutil.copyfile(sender, staging / "hongwai-sender.exe")
             shutil.copyfile(tray, staging / "HongwaiSenderTray.exe")
+            shutil.copyfile(hotkey, staging / "hongwai-hotkey.exe")
             shutil.copyfile(license_path, staging / "LICENSE-AGPL-3.0.txt")
             for filename, content in [("start-sender.bat", LAUNCHER), (README_NAME, GUIDE)]:
                 (staging / filename).write_bytes(content.replace("\n", "\r\n").encode("utf-8"))

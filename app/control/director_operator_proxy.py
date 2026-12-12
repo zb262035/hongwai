@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
+from ipaddress import IPv4Address, IPv4Network
 import json
 import math
 import re
@@ -24,6 +25,18 @@ from app.control_access import utc_now
 
 
 _MESSAGES = {
+    'invalid_hotkey_address': '请选择本机私网 IPv4 地址和 1024 至 65535 之间的端口',
+    'hotkey_bind_failed': '无法启用热键监听，请检查网卡和端口占用',
+    'hotkey_storage_error': '热键配置无法读取或保存，请检查 Windows 用户和数据目录',
+    'invalid_hotkey_device': '请检查设备名称、关联来源和可选的发送端 IP',
+    'invalid_hotkey_binding': '请检查重复组合键、保留键和动作目标',
+    'invalid_hotkey_payload': '热键配置格式不正确，请刷新后重试',
+    'too_many_hotkey_devices': '最多配对 32 台设备，请先吊销不再使用的设备',
+    'config_changed': '其他窗口已修改配置，请重新载入后编辑',
+    'device_revoked': '该热键设备已被吊销，请刷新设备列表',
+    'step_unsupported': '演示页未提供可确认的动画步进',
+    'manual_pending': '正在等待手动操作完成',
+    'stale_view': '其他设备已手动切换画面',
     'invalid_cast_passphrase': '投屏口令格式不正确（须为 10~64 位常见可见字符，不含空格或 ? & # %）',
     'reserved_credential_ref': '该密码组名称为系统保留名称，请换一个名称',
     'overlay_not_found': '该画面尚未保存标签图片',
@@ -115,11 +128,71 @@ def _integer(v, low, high):
     if type(v) is not int or not low <= v <= high: raise ProxyError('invalid_request', 400)
 
 
+_HOTKEY_NETWORKS = tuple(IPv4Network(net) for net in (
+    '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.1/32'))
+
+
+def _hotkey_address(value):
+    try:
+        if isinstance(value, str) and any(IPv4Address(value) in net for net in _HOTKEY_NETWORKS):
+            return
+    except ValueError:
+        pass
+    raise ProxyError('invalid_hotkey_address', 400)
+
+
+def _validate_hotkey_write(method, path, v):
+    if (method, path) == ('PUT', 'hotkeys/listener'):
+        _obj(v, ('enabled', 'bind_ip', 'port'))
+        if type(v['enabled']) is not bool: raise ProxyError('invalid_request', 400)
+        _hotkey_address(v['bind_ip'])
+        _integer(v['port'], 1024, 65535)
+        return
+    if (method, path) == ('POST', 'hotkeys/resume'):
+        _obj(v)
+        return
+    if (method, path) == ('POST', 'hotkeys/revoke'):
+        _obj(v, ('device_id',))
+    elif path == 'hotkeys/devices' and method in ('POST', 'PUT'):
+        fields = ('name', 'source_id') + (('device_id', 'bindings', 'version') if method == 'PUT' else ())
+        _obj(v, fields, ('allowed_ip',))
+        _text(v['name'], 48)
+        _text(v['source_id'], identifier=True)
+        if v.get('allowed_ip') is not None: _hotkey_address(v['allowed_ip'])
+        if method == 'POST': return
+        _integer(v['version'], 1, 2**53-1)
+        if not isinstance(v['bindings'], list) or len(v['bindings']) > 32:
+            raise ProxyError('invalid_hotkey_binding', 400)
+        ids, combos = set(), set()
+        for binding in v['bindings']:
+            _obj(binding, ('id', 'modifiers', 'vk', 'action'), ('source_id',))
+            _text(binding['id'], 64, identifier=True)
+            mods, vk = binding['modifiers'], binding['vk']
+            _integer(mods, 0, 15)
+            _integer(vk, 0x21, 0x87)
+            if (binding['id'] in ids or (mods, vk) in combos or
+                    not (0x21 <= vk <= 0x28 or 0x70 <= vk <= 0x87 and vk != 0x7b
+                         or mods and (0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5a or 0x60 <= vk <= 0x69))):
+                raise ProxyError('invalid_hotkey_binding', 400)
+            ids.add(binding['id'])
+            combos.add((mods, vk))
+            if binding['action'] == 'select_source':
+                _text(binding.get('source_id'), identifier=True)
+            elif binding['action'] not in ('step_prev', 'step_next', 'pause_auto', 'resume_auto') or 'source_id' in binding:
+                raise ProxyError('invalid_hotkey_binding', 400)
+    else:
+        raise ProxyError('invalid_request', 404)
+    if not isinstance(v['device_id'], str) or not re.fullmatch('[0-9a-f]{32}', v['device_id']):
+        raise ProxyError('invalid_hotkey_device', 400)
+
+
 def validate_write(method, path, payload):
     """Return a canonical upstream path, validated body and response category."""
     v = deepcopy(payload)
     kind = 'configuration'
-    if path in ('control/arm','control/disarm','layout/apply','layout/discard','tv3/window/restore') and method == 'POST':
+    if path.startswith('hotkeys/'):
+        _validate_hotkey_write(method, path, v)
+    elif path in ('control/arm','control/disarm','layout/apply','layout/discard','tv3/window/restore') and method == 'POST':
         _obj(v)
     elif path in ('control/lock','control/resume','control/override') and method == 'POST':
         _obj(v, ('target',))
@@ -407,6 +480,13 @@ class DirectorOperatorProxy:
                 data['error']=translate_director_error(data['reason'])
                 data['reason']=data['error']['code']
         return dict(schema_version=1,result_kind=kind,**({'receipt':data} if kind=='action' else {'data':data}),checked_at=utc_now())
+
+    async def hotkeys(self, sid):
+        s = self._session(sid)
+        data = await self._run('read', lambda: self._request(sid, s.auth_version, 'GET', '/api/hotkeys'))
+        if not isinstance(data, dict):
+            raise ProxyError('director_invalid_response', 502)
+        return data
 
     async def overlay_bitmap(self,sid,source_id):
         if not isinstance(source_id,str) or not IDENTIFIER.fullmatch(source_id):

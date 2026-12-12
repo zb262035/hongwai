@@ -56,7 +56,7 @@ import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from app.control_access import AccessPolicy, ControlAccessMiddleware
 from app.config import CONTROL_ALLOWED_ORIGINS
@@ -534,12 +534,17 @@ app.add_middleware(CORSMiddleware, allow_origins=CONTROL_ALLOWED_ORIGINS,
 app.add_middleware(ControlAccessMiddleware, policy=control_access)
 
 
+def _studio_html():
+    path = os.path.join(TEMPLATES_DIR, "index.html")
+    with open(path, encoding='utf-8') as page, open(
+        os.path.join(TEMPLATES_DIR, 'hotkeys.html'), encoding='utf-8'
+    ) as hotkeys:
+        return page.read().replace('<!-- studio-hotkeys -->', hotkeys.read())
+
+
 @app.get("/")
 async def serve_index():
-    path = os.path.join(TEMPLATES_DIR, "index.html")
-    if os.path.exists(path):
-        return FileResponse(path)
-    return {"message": "Voice-controlled IR system running. Visit /docs for API."}
+    return HTMLResponse(await asyncio.to_thread(_studio_html), headers={'Cache-Control': 'no-store'})
 
 
 @app.get("/gpu_debug.html")

@@ -2,6 +2,9 @@
 (() => {
   const $ = id => document.getElementById(id);
   const routes = {
+    hotkeys: ['GET', '/api/hotkeys'], listener: ['PUT', '/api/hotkeys/listener'],
+    pairDevice: ['POST', '/api/hotkeys/devices'], editDevice: ['PUT', '/api/hotkeys/devices'],
+    revokeDevice: ['POST', '/api/hotkeys/revoke'], resumeHotkey: ['POST', '/api/hotkeys/resume'],
     status: ['GET', '/api/control/status'], sources: ['GET', '/api/sources'],
     addSource: ['POST', '/api/sources'], connect: ['POST', '/api/sources/{id}/connect'],
     disconnect: ['POST', '/api/sources/{id}/disconnect'], deleteSource: ['DELETE', '/api/sources/{id}'],
@@ -47,7 +50,21 @@
       state.url = null; $(id).removeAttribute('src');
     }
   }
-  function requireLogin() { authenticated = false; $('auth').hidden = false; clearPreviews(); }
+  // Keep manual control and device administration independent of the Python process.
+  const hotkeys = window.createHotkeyPanel?.({
+    state: {mode: 'stack', currentTab: 'video', get sources() {return sources;},
+      get operatorState() {return authenticated ? 'unlocked' : 'locked';}},
+    makeId: requestId, refreshLive: refresh, url: routes.hotkeys[1], showVideo() {},
+    feedback(message) { $('message').textContent = message; },
+    async fetch(path, {method = 'GET', body} = {}) {
+      const key = ['hotkeys', 'listener', 'pairDevice', 'editDevice', 'revokeDevice', 'resumeHotkey']
+        .find(k => routes[k][0] === method && routes[k][1] === path);
+      if (!key) throw new Error('无效的操作');
+      const data = await api(key, body);
+      return method === 'GET' ? data : {data};
+    },
+  });
+  function requireLogin() { authenticated = false; $('auth').hidden = false; clearPreviews(); hotkeys?.sync(); }
   async function response(path, options = {}) {
     const r = await fetch(path, {credentials: 'same-origin', cache: 'no-store', ...options});
     if (r.status === 401) { requireLogin(); throw new Error('需要操作员登录'); }
@@ -141,6 +158,8 @@
     refreshing = true;
     try {
       const status = await api('status'); authenticated = true; $('auth').hidden = true;
+      hotkeys?.sync();
+      hotkeys?.status(status);
       $('armed').textContent = status.armed ? '已布防 ARMED' : '已撤防 DISARMED'; $('armed').className = `badge ${status.armed ? 'armed' : 'disarmed'}`;
       $('global').textContent = pretty({boot_epoch:status.boot_epoch, recognition_session_id:status.recognition_session_id});
       $('targets').replaceChildren();

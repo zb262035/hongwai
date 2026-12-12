@@ -94,6 +94,10 @@ impl HotkeyService {
         *running = Some(Running { enabled, task });
         Ok(())
     }
+    pub fn summary(&self) -> Value {
+        let running = self.running.lock().unwrap();
+        self.devices.summary(running.as_ref().is_some_and(|r| !r.task.is_finished()))
+    }
     pub fn operator(
         &self,
         app: &DirectorApp,

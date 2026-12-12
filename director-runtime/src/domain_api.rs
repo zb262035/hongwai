@@ -404,6 +404,9 @@ impl DirectorApp {
     fn route(&self, req: &HttpRequest) -> ApiResult {
         if req.path=="/api/hotkeys" || req.path.starts_with("/api/hotkeys/") {
             if req.method=="POST" && req.path=="/api/hotkeys/resume" {
+                if !req.body.is_empty() && serde_json::from_slice::<Value>(&req.body).ok()!=Some(json!({})) {
+                    return Err(bad("invalid_hotkey_payload"));
+                }
                 self.authority.hotkey_pause(false);
                 self.control_changed.send_replace(());
                 return Ok(json!({"resumed":true}));
@@ -484,7 +487,11 @@ impl DirectorApp {
                 let mut payload=v.clone();payload.as_object_mut().ok_or_else(||bad("invalid_payload"))?.remove("request_id");
                 self.execute(ActionProposal::manual(id,ControlTarget::Presentation,action,cv(&payload)?))
             }
-            ("GET","/api/control/status")=>Ok(snapshot(self.authority.snapshot())),
+            ("GET","/api/control/status")=>{
+                let mut value=snapshot(self.authority.snapshot());
+                if let Some(service)=&self.hotkeys {value["hotkeys"]=service.summary();}
+                Ok(value)
+            }
             ("POST","/api/control/arm")=>Ok(snapshot(self.authority.arm())),
             ("POST","/api/control/disarm")=>Ok(snapshot(self.authority.disarm())),
             ("POST","/api/control/recognition_session/rotate")=>{
@@ -721,11 +728,12 @@ fn accepts_gzip(headers: &http::HeaderMap) -> bool {
 impl RequestHandler for DirectorApp {
     fn allowed_roles(&self,method:&str,path:&str) -> &'static [Role] {
         use Role::*;
-        if path=="/api/hotkeys" || path.starts_with("/api/hotkeys/") {return &[Operator];}
         if path.starts_with("/api/cast/") {return &[Operator];}
         if path=="/api/sources/overlays" || (path.starts_with("/api/sources/") && (path.ends_with("/overlay") || path.ends_with("/overlay/bitmap"))) {return &[Operator];}
         if path.starts_with("/api/credentials/") {return &[Operator];}
         match (method,path) {
+            ("GET","/api/hotkeys") | ("PUT","/api/hotkeys/listener"|"/api/hotkeys/devices") |
+            ("POST","/api/hotkeys/devices"|"/api/hotkeys/revoke"|"/api/hotkeys/resume") => &[Operator],
             ("GET", "/api/tv3/windows") | ("POST", "/api/tv3/window/place" | "/api/tv3/window/restore") => &[Operator],
             ("GET","/api/credentials"|"/api/outputs/status")|("POST","/api/credentials"|"/api/presentation/place")=>&[Operator],
             ("GET","/api/presentation/target")|("POST","/api/presentation/target"|"/api/presentation/bind_deck"|"/api/presentation/goto"|"/api/presentation/next"|"/api/presentation/prev")=>&[Operator],

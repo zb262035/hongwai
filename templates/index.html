@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>声纹智能导播一体台</title>
     <link rel="stylesheet" href="/static/css/style.css?v=20261209e">
+    <link rel="stylesheet" href="/static/css/hotkeys.css?v=20261212hk1">
     <script>
         (function () {
             var saved = localStorage.getItem('theme');
@@ -206,6 +207,12 @@
                 </div>
             </section>
 
+            <section class="hk-bar" id="hk-live" aria-label="发送端热键状态" hidden>
+                <button type="button" id="hk-open" class="secondary small-btn">发送端热键</button>
+                <span id="hk-latest"></span>
+                <button type="button" id="hk-resume" class="secondary small-btn" hidden>解除热键暂停</button>
+            </section>
+
             <!-- 双监看核心区：左 TV1 总览与排版 | 右 TV2 特写与一键点切 -->
             <div class="monitor-stage">
                 <!-- TV1 多画面总览 -->
@@ -392,6 +399,8 @@
                 <div id="studio-cast-slots-grid" class="cards-grid"></div>
                 </div>
             </section>
+
+            <!-- studio-hotkeys -->
 
             <section class="card full-width">
                 <div class="card-head">
@@ -910,7 +919,8 @@
     <script src="/static/js/modules/app-voiceprint.js?v=20260912d"></script>
     <script src="/static/js/modules/app-listen.js?v=20261209c"></script>
     <script src="/static/js/modules/app-utils.js?v=20260918a"></script>
-    <script src="/static/js/modules/app-studio.js?v=20261209e"></script></script>
+    <script src="/static/js/modules/app-hotkeys.js?v=20261212hk1"></script>
+    <script src="/static/js/modules/app-studio.js?v=20261212hk1"></script>
     <script>
         function toggleTheme() {
             var html = document.documentElement;

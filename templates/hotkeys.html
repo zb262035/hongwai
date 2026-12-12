@@ -1,0 +1,72 @@
+<details id="studio-hotkeys" class="card full-width hk" hidden>
+    <summary><strong>Windows 发送端热键</strong><span id="hk-summary">展开管理设备</span></summary>
+    <div id="hk-shell">
+        <div class="hk-row hk-section">
+            <span id="hk-state" role="status">正在读取热键状态…</span>
+            <button type="button" class="secondary small-btn" id="hk-refresh">刷新</button>
+            <button type="button" class="secondary small-btn" id="hk-resume-panel" hidden>解除热键暂停</button>
+        </div>
+        <div class="hk-note" id="hk-notice" role="status" hidden></div>
+        <fieldset id="hk-settings" disabled>
+            <form class="hk-row" id="hk-network" autocomplete="off">
+                <label>导播机监听地址<select id="hk-ip" required></select></label>
+                <label>端口<input id="hk-port" type="number" min="1024" max="65535" required></label>
+                <button type="submit" class="primary small-btn" id="hk-start">启用监听</button>
+                <button type="button" class="secondary small-btn" id="hk-stop">关闭监听</button>
+            </form>
+            <div class="hk-hint">只在选定网卡上接收热键。更换地址或端口后，发送端需要更新配对信息。</div>
+            <div class="hk-hint">证书指纹（SHA-256）<code id="hk-fingerprint"></code></div>
+            <div class="hk-row hk-section">
+                <strong>已配对设备</strong>
+                <button type="button" class="secondary small-btn" id="hk-add">＋ 配对设备</button>
+            </div>
+            <div id="hk-devices" class="hk-device-list"></div>
+            <div id="hk-pairing" class="hk-pairing" hidden>
+                <strong id="hk-pair-title">配对信息仅本次可见</strong>
+                <p>在对应电脑上打开 hongwai-hotkey.exe，粘贴整段配对信息并核对指纹。请通过可信渠道传递，用完清空剪贴板。信息将在 2 分钟后隐藏，遗失需吊销后重新配对。</p>
+                <div class="hk-row">
+                    <input id="hk-credential" type="password" readonly autocomplete="off" aria-label="一次性配对信息" spellcheck="false">
+                    <button type="button" class="secondary small-btn" id="hk-reveal">显示</button>
+                    <button type="button" class="primary small-btn" id="hk-copy">复制配对信息</button>
+                    <button type="button" class="secondary small-btn" id="hk-forget">用完并清除</button>
+                </div>
+            </div>
+            <form id="hk-editor" class="hk-editor" autocomplete="off" hidden>
+                <div class="hk-row">
+                    <strong id="hk-title"></strong>
+                    <span id="hk-edit-state" role="status"></span>
+                </div>
+                <div class="hk-row">
+                    <label>设备名称<input id="hk-name" maxlength="48" placeholder="如 讲台笔记本" required></label>
+                    <label>关联画面源<select id="hk-source" required></select></label>
+                    <label>仅允许此发送端 IP（可选）<input id="hk-allowed" maxlength="15" placeholder="留空不限私网 IP"></label>
+                </div>
+                <div id="hk-rules" hidden>
+                    <div class="hk-row hk-section">
+                        <strong>快捷键与动作</strong>
+                        <button type="button" class="secondary small-btn" id="hk-add-rule">＋ 添加快捷键</button>
+                    </div>
+                    <p class="hk-hint">每台最多 32 组，可切到任意来源。字母和数字须搭配修饰键，F12 由系统保留。按键冲突请在此改键并重新保存。</p>
+                    <div id="hk-bindings"></div>
+                </div>
+                <div class="hk-row">
+                    <button type="submit" id="hk-save" class="primary small-btn">生成配对信息</button>
+                    <button type="button" id="hk-reload" class="secondary small-btn" hidden>重新载入</button>
+                    <button type="button" id="hk-close" class="secondary small-btn">关闭</button>
+                    <button type="button" id="hk-revoke" class="danger small-btn" hidden>吊销设备</button>
+                </div>
+            </form>
+        </fieldset>
+        <div class="hk-row hk-section">
+            <strong>按键记录</strong>
+            <span class="hk-hint">本次启动最近 200 条 · 结果未知时先核对现场画面</span>
+        </div>
+        <div class="hk-log" tabindex="0" aria-label="热键执行记录">
+            <table>
+                <thead><tr><th>时间</th><th>设备</th><th>组合键</th><th>动作</th><th>结果</th><th>原因</th></tr></thead>
+                <tbody id="hk-events"></tbody>
+            </table>
+            <p class="hk-hint" id="hk-no-events">还没有按键记录</p>
+        </div>
+    </div>
+</details>

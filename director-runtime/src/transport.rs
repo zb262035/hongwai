@@ -458,6 +458,14 @@ async fn serve(
 struct Login {
     token: String,
 }
+fn console_html() -> &'static [u8] {
+    static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HTML.get_or_init(|| {
+        include_str!("../../templates/director.html")
+            .replace("<!-- studio-hotkeys -->", include_str!("../../templates/hotkeys.html"))
+            .replace("/* hotkeys.css */", include_str!("../../static/css/hotkeys.css"))
+    }).as_bytes()
+}
 async fn dispatch(
     mut request: HttpRequest,
     policy: &AuthPolicy,
@@ -465,7 +473,8 @@ async fn dispatch(
 ) -> HttpResponse {
     if request.method == "GET" {
         let asset = match request.path.as_str() {
-            "/" | "/director.html" => Some(("text/html; charset=utf-8", include_bytes!("../../templates/director.html").as_slice())),
+            "/" | "/director.html" => Some(("text/html; charset=utf-8", console_html())),
+            "/static/js/modules/app-hotkeys.js" => Some(("application/javascript; charset=utf-8", include_bytes!("../../static/js/modules/app-hotkeys.js").as_slice())),
             "/static/js/director-console.js" => Some(("application/javascript; charset=utf-8", include_bytes!("../../static/js/director-console.js").as_slice())),
             _ => None,
         };
@@ -1088,7 +1097,7 @@ mod tests {
     #[tokio::test]
     async fn console_assets_and_same_origin_cookie_get() {
         let mut f = Fixture::start().await;
-        for path in ["/", "/director.html", "/static/js/director-console.js?v=20261206b"] {
+        for path in ["/", "/director.html", "/static/js/director-console.js?v=20261212hk1", "/static/js/modules/app-hotkeys.js?v=20261212hk1"] {
             let r = f.request("GET", path, &[], b"").await;
             assert_eq!(status(&r), 200);
             assert_eq!(response_header(&r, "Cache-Control").as_deref(), Some("no-store"));

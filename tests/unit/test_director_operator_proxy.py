@@ -164,6 +164,57 @@ class OperatorHTTPTests(unittest.TestCase):
             self.assertEqual(r.status_code,400,r.text)
         self.assertEqual(self.client.put('/api/director/sources/bad.id',json=body,headers={'Origin':ORIGIN}).status_code,400)
 
+    def test_hotkeys_operator_only_no_cache_and_no_dynamic_proxy(self):
+        base = '/api/director/hotkeys'
+        device = dict(name='讲台 A', source_id='s1', allowed_ip=None)
+        self.login(unlock=False)
+        self.assertEqual(self.get(base).status_code, 403)
+        self.assertEqual(self.post(base+'/devices', device).status_code, 403)
+        self.login()
+        def reply(method, path, _body):
+            if (method, path) == ('POST', '/api/hotkeys/devices'):
+                return 200, {}, dict(device_id='d'*32, secret='f'*64, fingerprint='e'*64, host='192.168.1.1', port=35892)
+            return 200, {}, dict(devices=[], events=[])
+        self.upstream.reply = reply
+        result = self.post(base+'/devices', device)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.headers['cache-control'], 'no-store')
+        self.assertEqual(result.json()['data']['secret'], 'f'*64)
+        self.assertEqual(self.upstream.calls[-1][:2], ('POST', '/api/hotkeys/devices'))
+        self.assertEqual(self.upstream.calls[-1][3], device)
+        status = self.get(base)
+        self.assertEqual(status.headers['cache-control'], 'no-store')
+        self.assertNotIn('secret', status.text)
+        self.assertEqual(self.upstream.calls[-1][:2], ('GET', '/api/hotkeys'))
+        config = dict(device, device_id='d'*32, version=1, allowed_ip='172.16.0.1',
+                      bindings=[dict(id='k1', action='select_source', source_id='s2', vk=65, modifiers=3)])
+        for path, body in (('listener', dict(enabled=True, bind_ip='192.168.1.1', port=35892)), ('devices', config)):
+            result = self.client.put(base+'/'+path, json=body, headers={'Origin': ORIGIN})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(self.upstream.calls[-1][3], body)
+        self.assertEqual(self.post(base+'/resume').status_code, 200)
+        self.assertEqual(self.post(base+'/revoke', {'device_id': 'd'*32}).status_code, 200)
+        count = len(self.upstream.calls)
+        self.assertEqual(self.get(base+'?k=x').status_code, 400)
+        self.assertEqual(self.post(base+'/action').status_code, 404)
+        self.assertEqual(self.post(base+'/resume', dict(scope='operator')).status_code, 400)
+        self.assertEqual(self.post(base+'/devices', dict(device, secret='123')).status_code, 400)
+        self.assertEqual(self.client.post(base+'/devices', json=device, headers={'Origin':'https://example.com'}).status_code, 403)
+        self.assertEqual(len(self.upstream.calls), count)
+
+    def test_hotkey_bad_commands_never_leave_python(self):
+        for addr in ('0.0.0.0','8.8.8.8','127.0.0.2','172.32.1.1','192.168.1.999','localhost',1,None):
+            with self.assertRaises(ProxyError):
+                validate_write('PUT', 'hotkeys/listener', dict(enabled=True, bind_ip=addr, port=35892))
+        binding = dict(id='key1', modifiers=2, vk=65, action='step_next')
+        device = dict(device_id='d'*32, name='A', source_id='s1', version=1)
+        for bindings in ([binding, binding], [binding, dict(binding, id='key2')], 'bad', [None],
+                         [dict(binding, vk=123)], [dict(binding, modifiers=0)], [dict(binding, vk=True)],
+                         [dict(binding, action='arm')], [dict(binding, action='select_source')],
+                         [dict(binding, source_id='s1')], [dict(binding, desired_state={})]):
+            with self.assertRaises(ProxyError):
+                validate_write('PUT','hotkeys/devices',dict(device,bindings=bindings))
+
     def test_cast_panel_and_passphrase_cookie_only(self):
         self.login()
         r = self.get('/api/director/overview?panels=cast')

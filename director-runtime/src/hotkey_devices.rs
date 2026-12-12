@@ -332,6 +332,15 @@ impl HotkeyDevices {
         s.settings = next;
         Ok(())
     }
+    // The live desk needs a small summary, not every binding and log entry.
+    pub fn summary(&self, active: bool) -> Value {
+        let s = self.state.lock().unwrap();
+        let online = s.sessions.values().filter(|device| {
+            active && device.seen.is_some_and(|t| t.elapsed().as_secs() < 4)
+        }).count();
+        json!({"enabled":s.settings.listener.enabled,"active":active,"online":online,
+            "total":s.settings.devices.len(),"latest":s.log.front()})
+    }
     pub fn operator_status(&self) -> Value {
         let s = self.state.lock().unwrap();
         let devices:Vec<_>=s.settings.devices.iter().map(|(id, d)| {

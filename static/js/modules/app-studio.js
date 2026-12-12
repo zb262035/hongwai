@@ -38,6 +38,7 @@
     };
 
     const PREVIEWS = new Map();
+    let hotkeys = null;
     const reconnectSources = new Map();
     function preference(key, fallback) {
         try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
@@ -364,6 +365,7 @@
     }
 
     function renderUnlockBanner() {
+        hotkeys?.sync();
         const banner = $('director-unlock-banner');
         const text = $('director-unlock-text');
         const form = $('director-unlock-form');
@@ -1106,6 +1108,7 @@
         if (panels.sources && Array.isArray(panels.sources.data)) {
             STATE.sources = panels.sources.data;
         }
+        if (panels.status) hotkeys?.status(panels.status.stale ? null : panels.status.data);
         if (panels.layout && panels.layout.data) {
             const l = panels.layout.data;
             STATE.activeLayout = l.active || null;
@@ -1483,6 +1486,7 @@
     window.studioSwitchTab = function (tabId) {
         const mapped = (tabId === 'voiceprint' || tabId === 'usermanage') ? 'audio' : tabId;
         STATE.currentTab = mapped;
+        hotkeys?.sync();
         const pages = ['guide', 'main', 'video', 'audio', 'ppt', 'htmlctrl'];
         if (pages.includes(mapped)) {
             try { sessionStorage.setItem('studio_active_tab', mapped); } catch (_) {}
@@ -2671,6 +2675,10 @@
     };
 
     document.addEventListener('DOMContentLoaded', () => {
+        hotkeys = window.createHotkeyPanel?.({
+            state: STATE, fetch: studioFetch, refreshLive: refreshLivePanels, makeId: makeUuid,
+            showVideo: () => window.studioSwitchTab('video'), feedback,
+        });
         $('src-port')?.addEventListener('input', () => {
             const port = Number($('src-port').value);
             const hint = $('src-cast-port-hint');

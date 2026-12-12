@@ -48,7 +48,8 @@ class DirectorConsoleUI(unittest.TestCase):
         js = JS.read_text(encoding='utf-8-sig')
         parser = ShellParser()
         parser.feed(html)
-        self.assertEqual(parser.scripts, ['/static/js/director-console.js?v=20261206b'])
+        self.assertEqual(parser.scripts, ['/static/js/modules/app-hotkeys.js?v=20261212hk1',
+                                          '/static/js/director-console.js?v=20261212hk1'])
         self.assertEqual(parser.inline, [])
         for forbidden in ['localStorage', 'sessionStorage', 'innerHTML', 'console.log', 'console.debug']:
             self.assertNotIn(forbidden, js)
@@ -191,7 +192,7 @@ assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无
         js = JS.read_text(encoding='utf-8-sig')
         domain = (ROOT / 'director-runtime/src/domain_api.rs').read_text(encoding='utf-8')
         entries = re.findall(r"\['(GET|POST|PUT|DELETE)', '(/api/[^']+)'\]", js)
-        self.assertEqual(len(entries), 36)
+        self.assertEqual(len(entries), 42)
         self.assertEqual(set(re.findall(r"['\"](/api/[^'\"]+)['\"]", js)), {path for _, path in entries})
         # Parse the actual Rust role match arms, including grouped alternatives.
         allowed = domain.split('impl RequestHandler for DirectorApp', 1)[1]
@@ -256,13 +257,18 @@ assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无
                         if proc.poll() is not None or time.monotonic() > deadline:
                             self.fail('Director failed to start')
                         time.sleep(.1)
-                for path, content_type in [('/director.html', 'text/html'), ('/static/js/director-console.js?v=20261206b', 'application/javascript')]:
+                for path, content_type in [('/director.html', 'text/html'),
+                                           ('/static/js/modules/app-hotkeys.js?v=20261212hk1', 'application/javascript'),
+                                           ('/static/js/director-console.js?v=20261212hk1', 'application/javascript')]:
                     status, headers, body = request('GET', path)
                     self.assertEqual(status, 200)
                     self.assertEqual(headers['cache-control'], 'no-store')
                     self.assertEqual(headers['content-security-policy'], CSP)
                     self.assertTrue(headers['content-type'].startswith(content_type))
                     self.assertTrue(body)
+                    if path == '/director.html':
+                        self.assertIn(b'id="hk-editor"', body)
+                        self.assertNotIn(b'<!-- studio-hotkeys -->', body)
                 status, headers, _ = request('POST', '/auth/session', json.dumps({'token': token}), {'Origin': origin, 'Content-Type': 'application/json'})
                 self.assertEqual(status, 204)
                 cookie_header = headers['set-cookie']
@@ -270,7 +276,7 @@ assert.deepEqual($('program-sources').children.map(c => c.textContent), ['暂无
                     self.assertIn(flag, cookie_header)
                 self.assertNotIn('domain=', cookie_header.lower())
                 cookie = cookie_header.split(';')[0]
-                for path in ['/api/control/status', '/api/sources', '/api/layout', '/api/outputs/bindings', '/api/observations/presentation', '/api/preview/tv1.bmp']:
+                for path in ['/api/control/status', '/api/hotkeys', '/api/sources', '/api/layout', '/api/outputs/bindings', '/api/observations/presentation', '/api/preview/tv1.bmp']:
                     status, _, body = request('GET', path, headers={'Cookie': cookie, 'Sec-Fetch-Site': 'same-origin'})
                     self.assertEqual(status, 200, path)
                     if path.endswith('.bmp'):

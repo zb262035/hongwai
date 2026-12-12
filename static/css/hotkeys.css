@@ -1,0 +1,56 @@
+/* Windows sender controls share the desk's light/dark tokens. */
+#studio-hotkeys[hidden], #hk-live[hidden], .hk [hidden], .hk-bar [hidden] { display: none !important; }
+.hk-bar, .hk .hk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.hk-bar { margin: 0 0 12px; color: var(--text-secondary); font-size: .86rem; }
+#hk-latest { flex: 1 1 220px; overflow-wrap: anywhere; }
+#hk-resume, #hk-resume-panel { color: var(--warn); border-color: currentColor; }
+#studio-hotkeys { display: block; min-width: 0; scroll-margin-top: 100px; }
+.hk summary { cursor: pointer; font-size: 1.05rem; }
+.hk summary strong { margin: 0 14px 0 6px; }
+.hk summary span, .hk .hk-hint, .hk #hk-edit-state {
+    font-size: .84rem; color: var(--text-secondary); line-height: 1.6;
+}
+.hk fieldset { margin: 0; padding: 0; min-width: 0; border: 0; }
+.hk .hk-section { margin: 16px 0 10px; }
+.hk .hk-hint { margin: 6px 0; }
+.hk #hk-fingerprint { overflow-wrap: anywhere; margin-left: 6px; user-select: all; }
+.hk label { display: grid; gap: 5px; font-size: .84rem; color: var(--text-secondary); flex: 1 1 180px; min-width: 0; }
+.hk :is(select, input) { width: 100%; margin: 0; box-sizing: border-box; }
+.hk #hk-network, .hk .hk-rule { align-items: flex-end; }
+.hk #hk-network label { max-width: 300px; }
+.hk #hk-network label + label { flex: 0 0 105px; }
+.hk .hk-device-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px,100%), 1fr)); gap: 9px; }
+.hk .hk-device { display: grid; padding: 12px; text-align: left; gap: 4px; width: 100%; white-space: normal;
+    color: var(--text-primary); background: var(--bg-base); border: 1px solid var(--border); overflow-wrap: anywhere; }
+.hk .hk-device[aria-pressed="true"] { border-color: var(--accent-blue); box-shadow: inset 3px 0 0 var(--accent-blue); }
+.hk .hk-device small { color: var(--text-secondary); font-size: .8rem; }
+.hk .hk-pairing, .hk .hk-editor, .hk .hk-note {
+    margin: 12px 0; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+    background: var(--bg-base); font-size: .9rem; line-height: 1.6; overflow-wrap: anywhere;
+}
+.hk .hk-note { padding: 8px 12px; }
+.hk .hk-pairing { border-color: var(--warn); }
+.hk .hk-pairing p { margin: 6px 0 10px; color: var(--text-secondary); }
+.hk #hk-credential { flex: 1 1 250px; font-family: monospace; }
+.hk .hk-editor > .hk-row + .hk-row, .hk .hk-editor > .hk-row:last-child { margin-top: 12px; }
+.hk .hk-editor :is(select, input), .hk #hk-credential { background: var(--bg-surface); }
+.hk #hk-revoke { margin-left: auto; }
+.hk .hk-rule { border-bottom: 1px solid var(--border); padding: 10px 0 14px; gap: 8px; }
+.hk .hk-rule label { flex-basis: 128px; }
+.hk .hk-rule .hk-mods { display: flex; flex-wrap: wrap; gap: 7px; flex: 0 1 208px; padding: 7px 0; }
+.hk .hk-mods label { display: inline-flex; flex-direction: row; align-items: center; gap: 3px; flex: none; color: var(--text-primary); }
+.hk .hk-mods input { width: 15px; height: 15px; accent-color: var(--accent-blue); }
+.hk .hk-registration { flex: 1 1 115px; padding-bottom: 6px; font-size: .82rem; }
+.hk .hk-log { max-height: 330px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.hk .hk-log table { width: 100%; border-collapse: collapse; margin: 0; font-size: .84rem; }
+.hk .hk-log :is(th, td) { padding: 9px 12px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--border); }
+.hk .hk-log th { position: sticky; top: 0; background: var(--bg-elevated); color: var(--text-primary); }
+.hk #hk-no-events { text-align: center; padding: 10px; }
+.hk [data-tone="ok"], .hk-bar [data-tone="ok"] { color: var(--success) !important; }
+.hk [data-tone="warn"], .hk-bar [data-tone="warn"] { color: var(--warn) !important; }
+.hk [data-tone="err"], .hk-bar [data-tone="err"] { color: var(--danger) !important; }
+@media (max-width: 700px) {
+    .hk .hk-rule .hk-mods { flex-basis: 100%; }
+    .hk .hk-editor { padding: 10px; }
+    .hk summary span { display: block; margin-left: 20px; }
+}

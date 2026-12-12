@@ -138,6 +138,15 @@ async def preview_tv1(request:Request): return await _preview(request,'tv1')
 async def preview_tv2(request:Request): return await _preview(request,'tv2')
 
 
+@router.get('/hotkeys')
+async def hotkeys(request:Request):
+    try:
+        proxy,sid=_proxy(request)
+        if request.url.query: raise ProxyError('invalid_request',400)
+        return _response(await proxy.hotkeys(sid))
+    except ProxyError as exc: return _error(exc)
+
+
 async def _write(request,path):
     try:
         proxy,sid=_proxy(request)
@@ -162,6 +171,8 @@ for _method,_path in (
     ('POST','presentation/prev'),('POST','presentation/next'),
     ('POST','presentation/goto'),('POST','presentation/place'),
     ('POST','tv3/window/place'),('POST','tv3/window/restore'),
+    ('PUT','hotkeys/listener'),('POST','hotkeys/devices'),('PUT','hotkeys/devices'),
+    ('POST','hotkeys/revoke'),('POST','hotkeys/resume'),
 ):
     router.add_api_route('/'+_path,_fixed_handler(_path),methods=[_method])
 

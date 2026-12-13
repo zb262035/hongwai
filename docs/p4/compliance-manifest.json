@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "workspace": {
-    "path": "C:/hongwai-next/.hotkey-dev",
-    "branch": "codex/hotkey-v1",
+    "path": "C:/hongwai-next",
+    "branch": "develop/h0-isolated",
     "plan_commit": "1fe7f643b7f263f012a8344a9356fe779020fe79",
     "protocol_commit": "9c7ba5d16a73f2d5c6ee4f539ddfe2749e0b7dc2",
     "source_file_count": 256,
-    "source_tree_sha256": "5f5d73bf92e6bb837a6072f80b19e143e33c920199906a09777a9ff18f7df267",
+    "source_tree_sha256": "86923e0ef73e89fa593a8b71412acf58d25e240b9c49a3212621df1d6a8370ea",
     "metadata_scope": "Full tracked working-tree contents excluding docs/p4/compliance-manifest.json; non-self-referential and verifiable after commit",
     "sha256": {
-      "docs/MASTER_PLAN_V2.md": "da3d5c3756239da7d5cec611a3103a7afc4e71aee30939ec8b39d2f00fee8d06",
+      "docs/MASTER_PLAN_V2.md": "6195c3e71b812250f863293c735f5c1e60549945434b0a82169fe2bcbf553751",
       "docs/contracts/PROTOCOL_V1.md": "d590f58df260ef9a4b35a81839ae715031ec7e56e06aadc0eaeb8209dbeff09d",
       "docs/contracts/HOTKEY_V1.md": "bdc703baaa4de5edb4964a04720688a5d6b4128afdab1300836a8cb6155405e2",
       "docs/contracts/control_authority_vectors.json": "e0c0d6c7dc9f1908f25092890780609039517ef3ce5ea34a6f3a2318f85ebddc"
@@ -17,7 +17,7 @@
   },
   "rustdesk_p0": {
     "source_file_count": 1140,
-    "source_tree_sha256": "d5381810fc8747769f6dbf123e12c3c2278c7897ea300249bedbff73e3a2af30",
+    "source_tree_sha256": "e8c8ada4a2edbe5c7fbd20567eb87f7bb7eb462f57f9379411d9c30df6e4dcf7",
     "dirty": true,
     "branch": "infrared/p0-isolated-ui",
     "head_commit": "392fd487672c10f44936a5b99223e079dd6ccb9f",
@@ -55,7 +55,7 @@
   "director": {
     "pure_std": true,
     "external_crate_count": 0,
-    "cargo_toml_sha256": "b948206d6bad4eb24cc23d76e5976d9ea09d5568ec5463b4c13f17e0f13357a3"
+    "cargo_toml_sha256": "b41d86f2ef2b85b602925649762a04b9443c07116dd86e9a5b80794dea4459bc"
   },
   "director_runtime": {
     "cargo_toml_sha256": "8095ca405ca4774e1f6dfb91b4e1b8c069370f5918787468311a64ac507c3230",

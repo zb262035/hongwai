@@ -133,6 +133,60 @@ class ProgressTests(unittest.TestCase):
         self.assertFalse(p.handle_text('自检完成全部')[0])
         self.assertEqual(p.handle_text('对设计了一个前端管理页面')[1]['page'], 21)
 
+    def test_field_transcripts_with_partial_anchors_do_not_advance(self):
+        cases = (
+            ('工程师回到工位', 25, .30, '好采集完毕请智能体工程师去做模型微调知道'),
+            ('接下来进入', 33, .50, '接下来我再来讲解一下在安全方面是怎么做的'),
+            ('全程手语翻译', 9, .50, '三个就是双屏手语翻译终端'),
+            ('全程手语翻译', 9, .50, '手语翻译'),
+            ('一个里程碑', 10, .50, '这里手语转本是整个项目最难的地方我们把它拆解成三个里程'),
+            ('接下来进入', 33, .30, '接下来'),
+        )
+        for anchor, page, threshold, transcript in cases:
+            with self.subTest(anchor=anchor, transcript=transcript):
+                p = pres()
+                p._deck_page = page - 1
+                p._merged = [dict(anchor=anchor, page=page, click=0, threshold=threshold)]
+                for _ in range(2):
+                    self.assertEqual(p.handle_text(transcript), (False, None))
+                self.assertIsNone(p.confirm_near_miss(commit=False))
+                self.assertEqual((p._progress, p._deck_page), (-1, page - 1))
+                self.assertEqual(p.handle_text(anchor)[1]['page'], page)
+
+    def test_final_after_live_hit_requires_evidence_for_next_anchor(self):
+        transcript = '但我们认为技术不应该只算经济账更应该服务于社会于是在老师的支持下'
+        p = pres()
+        p._deck_page = 5
+        p._merged = [dict(anchor='老师的支持', page=6, click=0),
+                     dict(anchor='立项不是仅凭', page=7, click=0, threshold=.30)]
+        live = p.handle_live_text(transcript, commit=False)
+        self.assertEqual(live['page'], 6)
+        p.commit_hit(live['position'], live)
+        self.assertEqual(p.handle_text(transcript), (False, None))
+        self.assertEqual((p._progress, p._deck_page), (0, 6))
+        self.assertEqual(p.handle_text(transcript + '立项不是仅凭一时热情')[1]['page'], 7)
+
+    def test_omission_requires_compact_coverage_and_still_allows_one_missing_character(self):
+        p = pres()
+        p._merged = [dict(anchor='整体架构设计', page=2, click=0, threshold=.40)]
+        self.assertEqual(p.handle_text('整体稍后再说接下来讨论具体问题架构设'), (False, None))
+        self.assertEqual(p.handle_text('整体不同设计'), (False, None))
+        matched, hit = p.handle_text('我们整体新的架设计完成这部分内容')
+        self.assertTrue(matched)
+        self.assertTrue(hit['omit_hit'])
+        self.assertEqual(hit['omit_cover'], .833)
+
+    def test_low_configured_threshold_still_allows_single_substitution(self):
+        p = pres()
+        p._merged = [dict(anchor='一个里程碑', page=2, click=0, threshold=.50)]
+        self.assertEqual(p.handle_text('一个里程杯')[1]['page'], 2)
+
+    def test_omission_rejects_three_missing_characters_even_at_eighty_percent_coverage(self):
+        p = pres()
+        p._merged = [dict(anchor='甲乙丙丁戊己庚辛壬癸子丑寅卯辰', page=2, click=0, threshold=.30)]
+        self.assertEqual(p.handle_text('开头甲乙丙丁戊换庚辛壬换子丑寅换辰结尾其他无关内容'),
+                         (False, None))
+
     def test_short_single_homophone_is_bounded_to_waiting_next_page(self):
         p = pres()
         p._merged = [dict(anchor='模型微调', page=2, click=0, username='模型')]

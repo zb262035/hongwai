@@ -33,9 +33,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_FORWARD_WINDOW = 2
 DEFAULT_THRESHOLD = 0.65
 SUBSTRING_ONLY_MAX_LEN = 4
-# 漏字通道仅对 >=6 字的锚点启用——过短的锚点漏一字就面目全非, 极易误触。
-# 阈值统一控制错误预算: 可错字数 = 可漏字数 = floor(锚点字数 × (1 - 阈值))
+FUZZY_MIN_SCORE = 0.78
+MIN_ANCHOR_COVERAGE = 0.80
 OMIT_MIN_ANCHOR_LEN = 6
+OMIT_MAX_MISSING = 2
 
 # 轮询间隔(秒): 翻页事件捕获 + 漂移对齐共用; 漂移需连续两次一致防瞬态
 POLL_INTERVAL_S = 0.5
@@ -102,27 +103,29 @@ def _match_scores(text_n: str, anchor_n: str):
     """返回 (score, matched):
     - score 错字相似度: 子串=1.0; 否则 max(整句相似度, 锚点长度滑窗最高相似度)
       —— 台词嵌在更长自然语句里时整句比对被稀释, 滑窗补足;
-    - matched 说话文本按顺序覆盖的锚点字数 (漏字口径: 锚点字数 - matched
-      = 漏掉的锚点字数, 对句首句尾多余字免疫)。"""
+    - matched 局部片段按顺序覆盖的锚点字数，供漏字通道使用。"""
     if not anchor_n:
         return 0.0, 0
     if anchor_n in text_n:
         return 1.0, len(anchor_n)
     sm = SequenceMatcher(None, text_n, anchor_n)
     score = sm.ratio()
-    matched = sum(b.size for b in sm.get_matching_blocks())
-    if len(text_n) <= len(anchor_n) + 2:
+    la, lt = len(anchor_n), len(text_n)
+    blocks = sm.get_matching_blocks()[:-1]
+    matched = 0
+    if blocks and blocks[-1].a + blocks[-1].size - blocks[0].a <= la + 2:
+        matched = sum(b.size for b in blocks)
+    if lt <= la + 2:
         return score, matched  # 文本不比锚点长多少, 整句比对即可
     best = score
-    la, lt = len(anchor_n), len(text_n)
     step = max(1, la // 2)
     for i in range(0, max(1, lt - la + 1), step):
         window = text_n[i:i + la + 2]  # 略长于锚点的窗口容错
-        r = SequenceMatcher(None, window, anchor_n).ratio()
-        if r > best:
-            best = r
-            if best > 0.95:
-                break
+        sm = SequenceMatcher(None, window, anchor_n)
+        best = max(best, sm.ratio())
+        matched = max(matched, sum(b.size for b in sm.get_matching_blocks()))
+        if best > 0.95 and matched == la:
+            break
     return best, matched
 
 
@@ -1073,11 +1076,8 @@ class PresentationManager:
         - 子串命中 = 满分 1.0；跨过一页或更多页时须完整命中。
         - 当前待翻下一页的四字词可用单字同音命中。拼音相近仅提示人工确认；
           其他短词要求子串命中，长词用 SequenceMatcher 相似度。
-        - **统一字数预算**: 阈值 T 直接控制 可错字数 = 可漏字数 =
-          floor(锚点字数 × (1−T))。错字通道看相似度, 漏字通道看按顺序覆盖
-          字数, 共用同一预算, 任一在预算内即命中 (漏字通道仅 ≥6 字锚点启用
-          ——短锚点漏一字即面目全非)。漏字通道只在断句后的 pass-2 生效:
-          流式半句文本的覆盖虚高, 先行通道保持子串严格判定;
+        - 长词模糊和漏字直达都要求局部有序覆盖至少 80%；模糊分有固定下限，
+          漏字最多两字，并遵守段落阈值给出的漏字预算。
         - 严格逐段推进: 已用过的段不复燃; 目标页须在当前实际页前方
           0~window 页 (window=0 不限页仍只向前);
         - dry_run 模式: 照常命中/记分, 返回段带 dry_run 标志由调用方抑制跳转
@@ -1140,18 +1140,17 @@ class PresentationManager:
                 matched = len(anchor_n) if exact or homophone else 0
             else:
                 score, matched = (1.0, len(anchor_n)) if exact else _spoken_match_scores(text_n, anchor_n, text)
-            # 统一字数预算: 可错字数 = 可漏字数 = floor(锚点字数 × (1 - 阈值))。
-            # 错字通道看相似度, 漏字通道看按顺序覆盖字数, 共用同一预算 K,
-            # 任一通道在预算内即命中 (漏字通道仅长锚点启用, 防短锚误触)
-            omit_hit = False
-            passed = homophone or score >= threshold
             la = len(anchor_n)
-            budget = int(la * (1.0 - threshold))
-            if (not passed and la >= OMIT_MIN_ANCHOR_LEN
-                    and (la - matched) <= budget):
+            coverage = matched / la
+            passed = exact or homophone or (
+                coverage >= MIN_ANCHOR_COVERAGE and score >= max(threshold, FUZZY_MIN_SCORE)
+            )
+            budget = min(OMIT_MAX_MISSING, int(la * (1.0 - threshold)))
+            omit_hit = (not passed and la >= OMIT_MIN_ANCHOR_LEN
+                        and la - matched <= budget and coverage >= MIN_ANCHOR_COVERAGE)
+            if omit_hit:
                 passed = True
-                omit_hit = True
-                score = max(score, matched / la)  # 仅作排序分兜底
+                score = max(score, coverage)  # 仅作排序分兜底
             scored[idx] = score
             if passed and (best is None or score > best[0]):
                 seg_hit = dict(seg)
@@ -1160,7 +1159,7 @@ class PresentationManager:
                     seg_hit["homophone"] = True
                 if omit_hit:
                     seg_hit["omit_hit"] = True
-                    seg_hit["omit_cover"] = round(matched / la, 3)
+                    seg_hit["omit_cover"] = round(coverage, 3)
                 best = (score, seg_hit)
 
         if best is None:
@@ -1168,7 +1167,7 @@ class PresentationManager:
                 wseg = segs[waiting_idx]
                 wth = float(wseg.get("threshold", DEFAULT_THRESHOLD))
                 wscore = scored[waiting_idx]
-                if short_near or wth - NEAR_MISS_BAND <= wscore < wth:
+                if short_near or max(FUZZY_MIN_SCORE, wth - NEAR_MISS_BAND) <= wscore < wth:
                     with self._lock:
                         if (not self._active or self._voice_paused or revision != self._timeline_revision
                                 or final_seq != self._final_seq or waiting_idx != self._progress + 1

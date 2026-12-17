@@ -6,10 +6,16 @@ use std::{
     path::PathBuf,
 };
 
+fn normalize_password_line(line: &str) -> String {
+    line.trim_end_matches(&['\r', '\n'][..])
+        .trim_start_matches('\u{feff}')
+        .to_owned()
+}
+
 fn read_password() -> Result<String, String> {
     let mut line = String::new();
     io::stdin().read_line(&mut line).map_err(|_| "Unable to read password from stdin")?;
-    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_owned())
+    Ok(normalize_password_line(&line))
 }
 
 #[cfg(windows)]
@@ -135,5 +141,26 @@ async fn main() {
     if let Err(error) = run().await {
         eprintln!("hongwai-sender: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_password_line;
+
+    #[test]
+    fn password_line_removes_crlf() {
+        assert_eq!(normalize_password_line("123456\r\n"), "123456");
+    }
+
+    #[test]
+    fn password_line_removes_leading_bom() {
+        assert_eq!(normalize_password_line("\u{feff}123456\r\n"), "123456");
+    }
+
+    #[test]
+    fn password_line_preserves_spaces() {
+        assert_eq!(normalize_password_line(" 123 456  \r\n"), " 123 456  ");
+        assert_eq!(normalize_password_line("\u{feff}123 456  \r\n"), "123 456  ");
     }
 }

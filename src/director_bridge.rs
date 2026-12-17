@@ -12,6 +12,7 @@ use hbb_common::{
     rendezvous_proto::ConnType,
 };
 use std::{
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -142,6 +143,96 @@ impl CallbackGate {
 pub type FrameCallback = Arc<dyn Fn(&HongwaiVideoFrameV1) + Send + Sync>;
 pub type StatusCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+const MAX_CURSOR_SHAPES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct CursorDisplay {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    embedded: bool,
+    scale: f64,
+}
+
+#[derive(Default)]
+struct CursorState {
+    shapes: VecDeque<Arc<CursorData>>,
+    current_id: Option<u64>,
+    position: Option<CursorPosition>,
+    current_display: usize,
+    displays: HashMap<usize, CursorDisplay>,
+}
+
+impl CursorState {
+    fn select(&mut self, id: Option<u64>) {
+        self.current_id = id;
+        if let Some(index) = self.shapes.iter().position(|shape| Some(shape.id) == id) {
+            let shape = self.shapes.remove(index).unwrap();
+            self.shapes.push_back(shape);
+        }
+    }
+}
+
+impl CursorDisplay {
+    fn composite(
+        self,
+        frame: &HongwaiVideoFrameV1,
+        pixels: &[u8],
+        shape: &CursorData,
+        position: &CursorPosition,
+    ) -> Option<Vec<u8>> {
+        // Subtract the origin and hotspot in desktop units before mapping to
+        // frame pixels. macOS Retina reports points for the cursor and origin.
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        let x = f64::from(position.x) - f64::from(self.x) - f64::from(shape.hotx);
+        let y = f64::from(position.y) - f64::from(self.y) - f64::from(shape.hoty);
+        let left = (x * scale).round();
+        let top = (y * scale).round();
+        let right = ((x + f64::from(shape.width)) * scale)
+            .round()
+            .min(f64::from(frame.width).min(f64::from(self.width))) as usize;
+        let bottom = ((y + f64::from(shape.height)) * scale)
+            .round()
+            .min(f64::from(frame.height).min(f64::from(self.height))) as usize;
+        let start_x = left as usize;
+        let start_y = top as usize;
+        if start_x >= right || start_y >= bottom || !left.is_finite() || !top.is_finite() {
+            return None;
+        }
+
+        let channels = if frame.pixel_format == PIXEL_FORMAT_ABGR8 {
+            [0, 1, 2] // libyuv ABGR in memory is RGBA
+        } else {
+            [2, 1, 0] // libyuv ARGB in memory is BGRA
+        };
+        let mut output = pixels.to_vec();
+        for y in start_y..bottom {
+            let src_y = (((y as f64 - top) / scale) as usize).min(shape.height as usize - 1);
+            for x in start_x..right {
+                let src_x = (((x as f64 - left) / scale) as usize).min(shape.width as usize - 1);
+                let src = (src_y * shape.width as usize + src_x) * 4;
+                let dst = y * frame.stride as usize + x * 4;
+                let source = &shape.colors[src..src + 4];
+                let target = &mut output[dst..dst + 4];
+                // Straight RGBA over opaque video. The presenter treats video as
+                // opaque, so preserve the decoded frame's fourth byte.
+                let alpha = u16::from(source[3]);
+                for (dst_channel, src_channel) in channels.into_iter().enumerate() {
+                    let value = u16::from(source[src_channel]) * alpha
+                        + u16::from(target[dst_channel]) * (255 - alpha);
+                    target[dst_channel] = ((value + 127) / 255) as u8;
+                }
+            }
+        }
+        Some(output)
+    }
+}
+
 #[derive(Clone)]
 pub struct DirectorUiSession {
     session_id: u64,
@@ -149,6 +240,7 @@ pub struct DirectorUiSession {
     peer_id: String,
     pub lc: Arc<RwLock<LoginConfigHandler>>,
     gate: Arc<CallbackGate>,
+    cursor: Arc<Mutex<CursorState>>,
     on_frame: FrameCallback,
     on_status: Option<StatusCallback>,
     initial_display: Option<(i32, Arc<RwLock<Option<hbb_common::tokio::sync::mpsc::UnboundedSender<crate::client::Data>>>>)>,
@@ -183,6 +275,7 @@ impl DirectorUiSession {
             peer_id,
             lc,
             gate: Default::default(),
+            cursor: Default::default(),
             on_frame,
             on_status,
             initial_display: None,
@@ -242,6 +335,17 @@ impl DirectorUiSession {
             self.gate.try_dispatch(|| callback(kind, text));
         }
     }
+
+    fn cursor_overlay(&self, display: usize) -> Option<(CursorDisplay, Arc<CursorData>, CursorPosition)> {
+        let state = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let geometry = *state.displays.get(&display)?;
+        if geometry.embedded {
+            return None;
+        }
+        let id = state.current_id?;
+        let shape = state.shapes.back().filter(|shape| shape.id == id)?;
+        Some((geometry, shape.clone(), state.position.clone()?))
+    }
 }
 
 impl InvokeUiSession for DirectorUiSession {
@@ -279,7 +383,7 @@ impl InvokeUiSession for DirectorUiSession {
         ) else {
             return;
         };
-        let frame = HongwaiVideoFrameV1 {
+        let mut frame = HongwaiVideoFrameV1 {
             struct_size: std::mem::size_of::<HongwaiVideoFrameV1>() as u32,
             abi_version: HONGWAI_RX_ABI_VERSION,
             session_id: self.session_id,
@@ -293,6 +397,12 @@ impl InvokeUiSession for DirectorUiSession {
             data_len,
         };
         self.gate.try_dispatch(|| {
+            let composited = self.cursor_overlay(display).and_then(|(geometry, shape, position)| {
+                geometry.composite(&frame, &rgba.raw[..data_len], &shape, &position)
+            });
+            if let Some(ref pixels) = composited {
+                frame.data_ptr = pixels.as_ptr();
+            }
             (self.on_frame)(&frame);
             crate::p0_video_metrics::texture_upload_for(
                 &self.peer_id,
@@ -326,13 +436,56 @@ impl InvokeUiSession for DirectorUiSession {
     fn is_multi_ui_session(&self) -> bool {
         false
     }
-    fn set_cursor_data(&self, _cd: CursorData) {}
-    fn set_cursor_id(&self, _id: String) {}
-    fn set_cursor_position(&self, _cp: CursorPosition) {}
-    fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _cursor_embedded: bool, _scale: f64) {
+    fn set_cursor_data(&self, cd: CursorData) {
+        // The receive loop has already decompressed the cursor into straight RGBA.
+        let mut state = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        state.current_id = Some(cd.id);
+        state.shapes.retain(|shape| shape.id != cd.id);
+        if !(1..=512).contains(&cd.width)
+            || !(1..=512).contains(&cd.height)
+            || !(0..cd.width).contains(&cd.hotx)
+            || !(0..cd.height).contains(&cd.hoty)
+            || cd.colors.len() != cd.width as usize * cd.height as usize * 4
+        {
+            return;
+        }
+        if state.shapes.len() == MAX_CURSOR_SHAPES {
+            state.shapes.pop_front();
+        }
+        state.shapes.push_back(Arc::new(cd));
     }
-    fn switch_display(&self, _display: &SwitchDisplay) {}
+    fn set_cursor_id(&self, id: String) {
+        self.cursor.lock().unwrap_or_else(|e| e.into_inner()).select(id.parse().ok());
+    }
+    fn set_cursor_position(&self, cp: CursorPosition) {
+        self.cursor.lock().unwrap_or_else(|e| e.into_inner()).position = Some(cp);
+    }
+    fn set_display(&self, x: i32, y: i32, w: i32, h: i32, cursor_embedded: bool, scale: f64) {
+        let mut state = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let display = state.current_display;
+        state.displays.insert(display, CursorDisplay {
+            x, y, width: w, height: h, embedded: cursor_embedded, scale,
+        });
+    }
+    fn switch_display(&self, display: &SwitchDisplay) {
+        if let Ok(index) = usize::try_from(display.display) {
+            let mut state = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            state.current_display = index;
+            // The receive loop calls set_display next with the new geometry.
+            state.displays.remove(&index);
+        }
+    }
     fn set_peer_info(&self, peer_info: &PeerInfo) {
+        {
+            let mut state = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            state.current_display = peer_info.current_display as usize;
+            state.displays = peer_info.displays.iter().enumerate().map(|(index, display)| {
+                (index, CursorDisplay {
+                    x: display.x, y: display.y, width: display.width, height: display.height,
+                    embedded: display.cursor_embedded, scale: display.scale,
+                })
+            }).collect();
+        }
         if let Some((display, sender)) = &self.initial_display {
             if *display < 0 || (*display as usize) >= peer_info.displays.len() {
                 self.status("error", "Requested remote display out of range");
@@ -584,6 +737,108 @@ pub(crate) mod tests {
     };
 
     pub(crate) static PROFILE_TEST: Mutex<()> = Mutex::new(());
+
+    fn cursor_frame(
+        format: scrap::ImageFormat,
+        embedded: bool,
+        position: (i32, i32),
+        hotspot: (i32, i32),
+    ) -> (bool, Vec<u8>) {
+        cursor_frame_with_scale(format, embedded, position, hotspot, 1.0)
+    }
+
+    fn cursor_frame_with_scale(
+        format: scrap::ImageFormat,
+        embedded: bool,
+        position: (i32, i32),
+        hotspot: (i32, i32),
+        scale: f64,
+    ) -> (bool, Vec<u8>) {
+        let mut rgba = scrap::ImageRgb::new(format, 16);
+        rgba.w = 2;
+        rgba.h = 2;
+        rgba.raw = [10, 20, 30, 255, 10, 20, 30, 255, 99, 99, 99, 99, 99, 99, 99, 99].repeat(2);
+        let original = rgba.raw.clone();
+        let input_pointer = rgba.raw.as_ptr() as usize;
+        let output = Arc::new(Mutex::new(None));
+        let captured = output.clone();
+        let session = DirectorUiSession::new(
+            100, 1, String::new(), Default::default(),
+            Arc::new(move |frame| {
+                let pixels = unsafe { std::slice::from_raw_parts(frame.data_ptr, frame.data_len) };
+                *captured.lock().unwrap() = Some((frame.data_ptr as usize == input_pointer, pixels.to_vec()));
+            }),
+            None,
+        );
+        session.set_display(-100, 20, 2, 2, embedded, scale);
+        session.set_cursor_data(CursorData {
+            id: u64::MAX,
+            width: 2,
+            height: 2,
+            hotx: hotspot.0,
+            hoty: hotspot.1,
+            colors: vec![
+                210, 100, 50, 128, 200, 201, 202, 0,
+                210, 100, 50, 255, 100, 80, 60, 255,
+            ].into(),
+            ..Default::default()
+        });
+        session.set_cursor_id("123".into());
+        session.set_cursor_id(u64::MAX.to_string());
+        session.set_cursor_position(CursorPosition {
+            x: position.0,
+            y: position.1,
+            ..Default::default()
+        });
+        session.on_rgba(0, &mut rgba);
+        assert_eq!(rgba.raw, original);
+        let (borrowed, bytes) = output.lock().unwrap().take().unwrap();
+        if borrowed {
+            assert_eq!(bytes, original);
+        }
+        (borrowed, bytes)
+    }
+
+    #[test]
+    fn embedded_cursor_keeps_zero_copy() {
+        assert!(cursor_frame(scrap::ImageFormat::ABGR, true, (-100, 20), (0, 0)).0);
+    }
+
+    #[test]
+    fn separate_cursor_blends_rgba_without_mutating_input() {
+        let (borrowed, bytes) = cursor_frame(scrap::ImageFormat::ABGR, false, (-100, 20), (0, 0));
+        assert!(!borrowed);
+        assert_eq!(&bytes[..8], &[110, 60, 40, 255, 10, 20, 30, 255]);
+        assert_eq!(&bytes[8..16], &[99; 8]);
+        assert_eq!(&bytes[16..24], &[210, 100, 50, 255, 100, 80, 60, 255]);
+    }
+
+    #[test]
+    fn separate_cursor_blends_bgra() {
+        let (borrowed, bytes) = cursor_frame(scrap::ImageFormat::ARGB, false, (-100, 20), (0, 0));
+        assert!(!borrowed);
+        assert_eq!(&bytes[..8], &[30, 60, 120, 255, 10, 20, 30, 255]);
+        assert_eq!(&bytes[16..24], &[50, 100, 210, 255, 60, 80, 100, 255]);
+    }
+
+    #[test]
+    fn separate_cursor_clips_at_frame_edges() {
+        let (_, bytes) = cursor_frame(scrap::ImageFormat::ABGR, false, (-100, 20), (1, 1));
+        assert_eq!(&bytes[..8], &[100, 80, 60, 255, 10, 20, 30, 255]);
+        let (_, bytes) = cursor_frame(scrap::ImageFormat::ABGR, false, (-99, 21), (0, 0));
+        assert_eq!(&bytes[16..24], &[10, 20, 30, 255, 110, 60, 40, 255]);
+        assert_eq!(&bytes[24..32], &[99; 8]);
+        assert!(cursor_frame(scrap::ImageFormat::ABGR, false, (i32::MIN, i32::MAX), (1, 1)).0);
+    }
+
+    #[test]
+    fn separate_cursor_scales_retina_coordinates_and_shape() {
+        let (_, bytes) = cursor_frame_with_scale(scrap::ImageFormat::ABGR, false, (-99, 20), (1, 0), 2.0);
+        for row in bytes.chunks_exact(16) {
+            assert_eq!(&row[..8], &[110, 60, 40, 255, 110, 60, 40, 255]);
+        }
+        assert!(cursor_frame_with_scale(scrap::ImageFormat::ABGR, false, (-99, 20), (0, 0), 2.0).0);
+    }
 
     struct RestoreProfile(String, String, bool);
     impl RestoreProfile {
